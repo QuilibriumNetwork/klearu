@@ -263,7 +263,10 @@ fn classify_dir(dir: &Path) -> Option<DiscoveredModelFile> {
                     });
                 }
             }
-            if cfg.contains("qwen3_vl") || (cfg.contains("\"hidden_size\": 2560") && cfg.contains("qwen3")) {
+            let is_qwen35_cfg = cfg.contains("qwen3_5") || cfg.contains("\"vocab_size\": 248320");
+            if !is_qwen35_cfg
+                && (cfg.contains("qwen3_vl") || (cfg.contains("\"hidden_size\": 2560") && cfg.contains("qwen3")))
+            {
                 if dir_has_weights(dir) {
                     return Some(DiscoveredModelFile {
                         path,
@@ -324,17 +327,42 @@ fn classify_tokenizer_json(path: &Path) -> Option<DiscoveredModelFile> {
     let size_mb = meta.len() / (1024 * 1024);
 
     if text.contains("<|im_start|>") && text.contains("<|im_end|>") {
-        return Some(DiscoveredModelFile {
-            path: path.display().to_string(),
-            name,
-            setting_key: Some("image.krea2_tokenizer".into()),
-            category: "companion".into(),
-            family: "krea2".into(),
-            label: "Krea 2 tokenizer (Qwen)".into(),
-            detail: "Splits prompts into tokens for Krea 2's Qwen3-VL encoder.".into(),
-            append: false,
-            size_mb,
-        });
+        use klearu_diffusion::krea2::text::{inspect_qwen3_tokenizer_text, Qwen3TokenizerCheck};
+        return match inspect_qwen3_tokenizer_text(&text) {
+            Qwen3TokenizerCheck::Compatible => Some(DiscoveredModelFile {
+                path: path.display().to_string(),
+                name,
+                setting_key: Some("image.krea2_tokenizer".into()),
+                category: "companion".into(),
+                family: "krea2".into(),
+                label: "Krea 2 tokenizer (Qwen3 / Qwen3-VL 151k)".into(),
+                detail: "Splits prompts into tokens for Krea 2's Qwen3-VL-4B encoder.".into(),
+                append: false,
+                size_mb,
+            }),
+            Qwen3TokenizerCheck::Qwen35Incompatible { .. } => Some(DiscoveredModelFile {
+                path: path.display().to_string(),
+                name,
+                setting_key: None,
+                category: "other".into(),
+                family: "unknown".into(),
+                label: "Qwen 3.5 tokenizer (248k — not for Krea 2)".into(),
+                detail: "Qwen 3.5 uses a 248k vocab (<|im_start|>=248045); Krea 2 needs a Qwen3 / Qwen3-VL 151k tokenizer.json (<|im_start|>=151644).".into(),
+                append: false,
+                size_mb,
+            }),
+            Qwen3TokenizerCheck::Incompatible(reason) => Some(DiscoveredModelFile {
+                path: path.display().to_string(),
+                name,
+                setting_key: None,
+                category: "other".into(),
+                family: "unknown".into(),
+                label: "ChatML tokenizer (not Qwen3 151k)".into(),
+                detail: reason,
+                append: false,
+                size_mb,
+            }),
+        };
     }
     if text.contains("<|startoftext|>") && text.contains("<|endoftext|>") {
         let is_clip_g = lower_path.contains("clip_g")
@@ -500,11 +528,28 @@ fn classify_weight_file(path: &Path, ext: &str) -> Option<DiscoveredModelFile> {
     //    Check hidden_size == 2560 (when real-sized, > 64) so chat LLMs like
     //    Qwen3-8B (4096) in the same folder aren't assigned to Krea 2.
     if klearu_diffusion::krea2::text::has_qwen3_text(&comp) {
-        let hidden = comp
+        let embed_shape = comp
             .tensors
             .iter()
             .find(|(k, _)| k.ends_with("embed_tokens.weight") || k.ends_with("token_embd.weight"))
-            .and_then(|(_, r)| r.shape.last().copied());
+            .map(|(_, r)| r.shape.as_slice());
+        let vocab = embed_shape.and_then(|s| s.first().copied());
+        let hidden = embed_shape.and_then(|s| s.last().copied());
+        if let Some(v) = vocab {
+            if v > 64 && v != klearu_diffusion::krea2::text::QWEN3_VOCAB_SIZE {
+                return Some(DiscoveredModelFile {
+                    path: path_str,
+                    name,
+                    setting_key: None,
+                    category: "other".into(),
+                    family: "unknown".into(),
+                    label: format!("Qwen LLM (vocab={v}, not Qwen3-VL 151k)"),
+                    detail: "Krea 2 requires Qwen3-VL-4B (vocab=151936, hidden_size=2560); Qwen 3.5 (248k) is incompatible.".into(),
+                    append: false,
+                    size_mb,
+                });
+            }
+        }
         if let Some(h) = hidden {
             if h > 64 && h != 2560 {
                 return Some(DiscoveredModelFile {
@@ -798,11 +843,21 @@ mod tests {
             ],
         );
 
-        // Qwen tokenizer.json (padded > 10KB like a real tokenizer.json)
-        let mut qwen_tok = String::from(r#"{"added_tokens":[{"content":"<|im_start|>"},{"content":"<|im_end|>"}],"pad":""#);
+        // Qwen3 (151k) tokenizer.json (padded > 10KB like a real tokenizer.json)
+        let mut qwen_tok = String::from(
+            r#"{"added_tokens":[{"id":151644,"content":"<|im_start|>"},{"id":151645,"content":"<|im_end|>"}],"pad":""#,
+        );
         qwen_tok.push_str(&"a".repeat(12_000));
         qwen_tok.push_str(r#""}"#);
         std::fs::write(dir.join("qwen_tokenizer.json"), qwen_tok).unwrap();
+
+        // Qwen 3.5 (248k) tokenizer.json must NOT be assigned to Krea 2
+        let mut qwen35_tok = String::from(
+            r#"{"added_tokens":[{"id":248045,"content":"<|im_start|>"},{"id":248046,"content":"<|im_end|>"}],"pad":""#,
+        );
+        qwen35_tok.push_str(&"a".repeat(12_000));
+        qwen35_tok.push_str(r#""}"#);
+        std::fs::write(dir.join("qwen35_tokenizer.json"), qwen35_tok).unwrap();
 
         let found = scan_folder(&dir).unwrap();
         let by_name = |n: &str| found.iter().find(|f| f.name == n).unwrap_or_else(|| panic!("missing {n} in {found:?}"));
@@ -826,6 +881,8 @@ mod tests {
         assert!(by_name("qwen3_8b.safetensors").label.contains("not 4B"));
         assert_eq!(by_name("qwen_3_4b.safetensors").setting_key.as_deref(), Some("image.krea2_text_encoder"));
         assert_eq!(by_name("qwen_tokenizer.json").setting_key.as_deref(), Some("image.krea2_tokenizer"));
+        assert_eq!(by_name("qwen35_tokenizer.json").setting_key, None);
+        assert!(by_name("qwen35_tokenizer.json").label.contains("Qwen 3.5"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

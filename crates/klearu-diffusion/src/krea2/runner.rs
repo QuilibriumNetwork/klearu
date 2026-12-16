@@ -190,27 +190,11 @@ pub fn probe_krea2_companions(spec: &Krea2LoadSpec) -> Krea2CompanionStatus {
 
     let text_encoder = probe_slot(spec.text_encoder.as_ref(), bundled_te, "text_encoder", usable_text_encoder);
     let vae = probe_slot(spec.vae.as_ref(), bundled_vae, "vae", usable_vae);
-    let tokenizer = if let Some(p) = spec.tokenizer.as_ref() {
-        let usable = if p.is_dir() { p.join("tokenizer.json").is_file() } else { p.is_file() };
-        if usable {
-            CompanionResolution::Explicit(if p.is_dir() { p.join("tokenizer.json") } else { p.clone() })
-        } else {
-            CompanionResolution::Invalid(format!("{} is not a tokenizer.json or directory", p.display()))
-        }
-    } else if root.join("tokenizer.json").is_file() {
-        CompanionResolution::Beside(root.join("tokenizer.json"))
-    } else if root.join("tokenizer/tokenizer.json").is_file() {
-        CompanionResolution::Beside(root.join("tokenizer/tokenizer.json"))
-    } else if let Some(found) = hf_cache_dirs()
-        .into_iter()
-        .flat_map(|hub| krea2_snapshots(&hub))
-        .map(|snap| snap.join("tokenizer/tokenizer.json"))
-        .find(|p| p.is_file())
-    {
-        CompanionResolution::HfCache(found)
-    } else {
-        CompanionResolution::Missing
+    let te_hint = match &text_encoder {
+        CompanionResolution::Explicit(p) | CompanionResolution::Beside(p) | CompanionResolution::HfCache(p) => Some(p.as_path()),
+        _ => None,
     };
+    let tokenizer = probe_tokenizer_slot(spec.tokenizer.as_ref(), &root, te_hint);
 
     Krea2CompanionStatus { text_encoder, tokenizer, vae }
 }
@@ -290,7 +274,7 @@ impl Krea2Runner {
         } else {
             resolve_component(spec.text_encoder.as_ref(), Some(&root), "text_encoder", usable_text_encoder)?
         };
-        let tok = resolve_tokenizer(spec.tokenizer.as_ref(), Some(&root))?;
+        let tok = resolve_tokenizer(spec.tokenizer.as_ref(), Some(&root), Some(&te_path))?;
         let vae_path = if spec.vae.is_none() && bundled_vae {
             tracing::info!("krea2: using embedded Qwen-Image VAE from checkpoint");
             ck.clone()
@@ -661,19 +645,124 @@ fn usable_vae(p: &Path) -> bool {
     }
 }
 
-fn resolve_tokenizer(explicit: Option<&PathBuf>, dir: Option<&Path>) -> Result<PathBuf> {
-    if explicit.is_none() {
-        if let Some(d) = dir {
-            let direct = d.join("tokenizer.json");
-            if direct.is_file() {
-                return Ok(direct);
+fn tokenizer_file_path(p: &Path) -> PathBuf {
+    if p.is_dir() { p.join("tokenizer.json") } else { p.to_path_buf() }
+}
+
+fn usable_tokenizer(p: &Path) -> bool {
+    text::inspect_qwen3_tokenizer_file(p).is_compatible()
+}
+
+fn local_tokenizer_candidates(root: Option<&Path>, te_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(d) = root {
+        out.push(d.join("tokenizer.json"));
+        out.push(d.join("tokenizer/tokenizer.json"));
+    }
+    if let Some(te) = te_path {
+        if te.is_dir() {
+            out.push(te.join("tokenizer.json"));
+        } else if let Some(parent) = te.parent() {
+            out.push(parent.join("tokenizer.json"));
+        }
+    }
+    out
+}
+
+fn hf_cache_tokenizer() -> Option<PathBuf> {
+    // Prefer official Krea 2 snapshots first, then Qwen3 / Qwen3-VL snapshots
+    // (skipping Qwen 3.5 248k-vocab repos) — all verified for 151k Qwen3 IDs.
+    for hub in hf_cache_dirs() {
+        for snap in krea2_snapshots(&hub) {
+            let p = snap.join("tokenizer/tokenizer.json");
+            if usable_tokenizer(&p) {
+                return Some(p);
             }
         }
     }
-    let tok = resolve_component(explicit, dir, "tokenizer", |p| {
-        if p.is_dir() { p.join("tokenizer.json").is_file() } else { p.is_file() }
-    })?;
-    Ok(if tok.is_dir() { tok.join("tokenizer.json") } else { tok })
+    for hub in hf_cache_dirs() {
+        let Ok(rd) = std::fs::read_dir(&hub) else { continue };
+        let mut snaps = Vec::new();
+        for repo in rd.flatten() {
+            let name = repo.file_name().to_string_lossy().to_lowercase();
+            let is_qwen3 = (name.contains("qwen3") && !name.contains("qwen3.5") && !name.contains("qwen3_5") && !name.contains("qwen3-5"))
+                || name.contains("hidream");
+            if !is_qwen3 {
+                continue;
+            }
+            if let Ok(srd) = std::fs::read_dir(repo.path().join("snapshots")) {
+                snaps.extend(srd.flatten().map(|s| s.path()));
+            }
+        }
+        snaps.sort();
+        for snap in snaps {
+            for rel in ["tokenizer/tokenizer.json", "tokenizer.json"] {
+                let p = snap.join(rel);
+                if usable_tokenizer(&p) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_tokenizer_slot(
+    explicit: Option<&PathBuf>,
+    root: &Path,
+    te_path: Option<&Path>,
+) -> CompanionResolution {
+    if let Some(p) = explicit {
+        let file = tokenizer_file_path(p);
+        let check = text::inspect_qwen3_tokenizer_file(&file);
+        return if check.is_compatible() {
+            CompanionResolution::Explicit(file)
+        } else {
+            CompanionResolution::Invalid(format!("{}: {}", file.display(), check.reason()))
+        };
+    }
+    for cand in local_tokenizer_candidates(Some(root), te_path) {
+        if usable_tokenizer(&cand) {
+            return CompanionResolution::Beside(cand);
+        }
+    }
+    if let Some(found) = hf_cache_tokenizer() {
+        return CompanionResolution::HfCache(found);
+    }
+    CompanionResolution::Missing
+}
+
+fn resolve_tokenizer(
+    explicit: Option<&PathBuf>,
+    dir: Option<&Path>,
+    te_path: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        let file = tokenizer_file_path(p);
+        let check = text::inspect_qwen3_tokenizer_file(&file);
+        return if check.is_compatible() {
+            Ok(file)
+        } else {
+            Err(DiffusionError::Layout(format!(
+                "invalid Krea 2 tokenizer {}: {}",
+                file.display(),
+                check.reason()
+            )))
+        };
+    }
+    for cand in local_tokenizer_candidates(dir, te_path) {
+        if usable_tokenizer(&cand) {
+            return Ok(cand);
+        }
+    }
+    hf_cache_tokenizer().ok_or_else(|| {
+        DiffusionError::Layout(
+            "no compatible Krea 2 (Qwen3 / Qwen3-VL 151k) tokenizer.json found beside the \
+             checkpoint or in the Hugging Face cache; set image.krea2_tokenizer in image \
+             settings (CLI: --tokenizer)"
+                .into(),
+        )
+    })
 }
 
 /// Pick a component path (directory or single `.safetensors`/`.gguf` file):
@@ -901,10 +990,20 @@ mod tests {
         assert!(resolve_component(Some(&vae_file), Some(&fixture.0), "text_encoder", usable_text_encoder).is_err());
         assert!(resolve_component(Some(&te_file), Some(&fixture.0), "vae", usable_vae).is_err());
 
-        // 3. Direct sibling `tokenizer.json` without `tokenizer/` subfolder.
+        // 3. Direct sibling `tokenizer.json` without `tokenizer/` subfolder,
+        //    and rejection of incompatible Qwen 3.5 (248k) tokenizers.
+        let qwen3_tok_json = r#"{"added_tokens":[{"id":151644,"content":"<|im_start|>"},{"id":151645,"content":"<|im_end|>"}]}"#;
+        let qwen35_tok_json = r#"{"added_tokens":[{"id":248045,"content":"<|im_start|>"},{"id":248046,"content":"<|im_end|>"}]}"#;
+        let bad_tok = fixture.0.join("qwen35_tokenizer.json");
+        std::fs::write(&bad_tok, qwen35_tok_json).unwrap();
+        let err = resolve_tokenizer(Some(&bad_tok), Some(&fixture.0), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Qwen 3.5") && err.contains("248045"), "unexpected error: {err}");
+
         let direct_tok = fixture.0.join("tokenizer.json");
-        std::fs::write(&direct_tok, "{}").unwrap();
-        assert_eq!(resolve_tokenizer(None, Some(&fixture.0)).unwrap(), direct_tok);
+        std::fs::write(&direct_tok, qwen3_tok_json).unwrap();
+        assert_eq!(resolve_tokenizer(None, Some(&fixture.0), None).unwrap(), direct_tok);
 
         // 4. All-in-one bundled checkpoint exposes transformer, VAE, and text encoder.
         let bundled_path = fixture.0.join("krea2-all-in-one.safetensors");
