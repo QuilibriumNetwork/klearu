@@ -283,7 +283,7 @@ async fn prepare_cond_bias_inmem(
         use klearu_diffusion::weight::{SDFormat, SingleFileLoader};
         let loader = SingleFileLoader::open(&checkpoint)
             .map_err(|e| DesktopError::engine(format!("open checkpoint: {e}")))?;
-        match loader.metadata.architecture_variant() {
+        match loader.variant {
             SDFormat::Sd15 => Ok(Some(ClipFormat::Sd15)),
             SDFormat::Sdxl => Ok(Some(ClipFormat::Sdxl)),
             _ => Ok(None),

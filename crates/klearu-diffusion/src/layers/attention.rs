@@ -43,6 +43,38 @@ pub struct CachedKvGpu {
     pub v: metal::Buffer,
     pub n: usize,
     pub l_kv: usize,
+    /// Optional 64-bit content hash (`cross_kv_cache_key`) of the conditioning
+    /// tensor that produced `(k, v)`. Used by `forward_cross_cached_gpu` to
+    /// self-invalidate whenever the prompt, negative prompt, or batch changes.
+    pub key: Option<u64>,
+}
+
+/// Fast, deterministic 64-bit content hash for cross-attention conditioning
+/// tensors (`[n, l_kv, dim]`). Hashes shape + every f32 bit pattern so any
+/// prompt, negative prompt, or batch change produces a distinct cache key.
+pub fn cross_kv_cache_key(data: &[f32], n: usize, l_kv: usize) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    let mut h0 = (n as u64).wrapping_mul(P1) ^ (l_kv as u64).wrapping_mul(P2);
+    let mut h1 = (data.len() as u64).wrapping_mul(P3) ^ 0x243F_6A88_85A3_08D3;
+
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        let a = (c[0].to_bits() as u64) | ((c[1].to_bits() as u64) << 32);
+        let b = (c[2].to_bits() as u64) | ((c[3].to_bits() as u64) << 32);
+        h0 = (h0 ^ a).wrapping_mul(P1).rotate_left(31);
+        h1 = (h1 ^ b).wrapping_mul(P2).rotate_left(27);
+    }
+    for &v in chunks.remainder() {
+        h0 = (h0 ^ (v.to_bits() as u64)).wrapping_mul(P3).rotate_left(29);
+    }
+    let mut h = h0 ^ h1.rotate_left(17);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^ (h >> 33)
 }
 
 #[cfg(feature = "metal")]
@@ -157,7 +189,27 @@ impl Attention {
     /// ≈ 56G fp32 FLOPs ≈ ~50ms on AMX. Negligible vs. the 25-step UNet body.
     #[cfg(feature = "metal")]
     pub fn precompute_kv_gpu_from_f32(&self, kv_in_f32: &[f32], n: usize, l_kv: usize) {
+        let key = cross_kv_cache_key(kv_in_f32, n, l_kv);
+        self.precompute_kv_gpu_from_f32_with_key(kv_in_f32, n, l_kv, key);
+    }
+
+    /// Same as `precompute_kv_gpu_from_f32`, reusing a caller-computed
+    /// `cross_kv_cache_key` (avoids re-hashing across all 70 UNet blocks) and
+    /// skipping work if the cache already matches `(n, l_kv, key)`.
+    #[cfg(feature = "metal")]
+    pub fn precompute_kv_gpu_from_f32_with_key(
+        &self,
+        kv_in_f32: &[f32],
+        n: usize,
+        l_kv: usize,
+        key: u64,
+    ) {
         use crate::metal_backend::*;
+        if let Some(cached) = self.cached_kv_gpu.borrow().as_ref() {
+            if cached.n == n && cached.l_kv == l_kv && cached.key == Some(key) {
+                return;
+            }
+        }
         let h = self.num_heads;
         let d = self.head_dim;
         let inner = h * d;
@@ -177,6 +229,7 @@ impl Attention {
             v: v_gpu.into_buffer(),
             n,
             l_kv,
+            key: Some(key),
         });
     }
 
@@ -195,6 +248,7 @@ impl Attention {
             v: v_perm.into_buffer(),
             n,
             l_kv,
+            key: None,
         });
     }
 
@@ -510,6 +564,85 @@ impl Attention {
         drop(q_perm); drop(k_perm); drop(v_perm);
 
         // Permute back and output-project.
+        let o = permute_hl_to_lh_f16_gpu(&o_perm, n, l_q, h, d);
+        drop(o_perm);
+        self.to_out.forward_gpu(&o)
+    }
+
+    /// Self-invalidating GPU-resident cross-attention forward.
+    ///
+    /// Reuses pre-permuted `(K, V)` from `self.cached_kv_gpu` whenever
+    /// `(n, l_kv, Some(kv_key))` matches — covering both explicit
+    /// `precompute_kv_gpu_from_f32` warmup AND automatic step-0 caching on
+    /// direct UNet calls. Whenever `kv_key` changes (new prompt, negative
+    /// prompt, or batch size), K and V are projected, permuted, and cached
+    /// under `kv_key` automatically with zero stale-cache risk.
+    #[cfg(feature = "metal")]
+    pub fn forward_cross_cached_gpu(
+        &self,
+        q_in: &crate::metal_backend::GpuTensor,
+        kv_in: &crate::metal_backend::GpuTensor,
+        n: usize, l_q: usize, l_kv: usize,
+        kv_key: u64,
+    ) -> crate::metal_backend::GpuTensor {
+        use crate::metal_backend::*;
+
+        let h = self.num_heads;
+        let d = self.head_dim;
+
+        let q = self.to_q.forward_gpu(q_in);
+        let q_perm = permute_lh_to_hl_f16_gpu(&q, n, l_q, h, d);
+        drop(q);
+
+        let cached_hit = {
+            let cache_ref = self.cached_kv_gpu.borrow();
+            match &*cache_ref {
+                Some(cached) if cached.n == n && cached.l_kv == l_kv && cached.key == Some(kv_key) => {
+                    Some((
+                        GpuTensor::from_buffer(cached.k.clone(), vec![n, h, l_kv, d], GpuDtype::F16),
+                        GpuTensor::from_buffer(cached.v.clone(), vec![n, h, l_kv, d], GpuDtype::F16),
+                    ))
+                }
+                _ => None,
+            }
+        };
+
+        let (k_perm, v_perm) = match cached_hit {
+            Some(pair) => pair,
+            None => {
+                let k = self.to_k.forward_gpu(kv_in);
+                let v = self.to_v.forward_gpu(kv_in);
+                let k_p = permute_lh_to_hl_f16_gpu(&k, n, l_kv, h, d);
+                let v_p = permute_lh_to_hl_f16_gpu(&v, n, l_kv, h, d);
+                drop(k);
+                drop(v);
+                // Detach buffers from BUF_POOL before caching so no later
+                // scratch allocation can overwrite our cached K/V.
+                let k_buf = k_p.into_buffer();
+                let v_buf = v_p.into_buffer();
+                *self.cached_kv_gpu.borrow_mut() = Some(CachedKvGpu {
+                    k: k_buf.clone(),
+                    v: v_buf.clone(),
+                    n,
+                    l_kv,
+                    key: Some(kv_key),
+                });
+                (
+                    GpuTensor::from_buffer(k_buf, vec![n, h, l_kv, d], GpuDtype::F16),
+                    GpuTensor::from_buffer(v_buf, vec![n, h, l_kv, d], GpuDtype::F16),
+                )
+            }
+        };
+
+        let mut o_perm = GpuTensor::new_f16(vec![n, h, l_q, d]);
+        dispatch_sdpa_gpu(
+            &q_perm, &k_perm, &v_perm, &mut o_perm,
+            n, h, l_q, l_kv, d, self.scale,
+        );
+        drop(q_perm);
+        drop(k_perm);
+        drop(v_perm);
+
         let o = permute_hl_to_lh_f16_gpu(&o_perm, n, l_q, h, d);
         drop(o_perm);
         self.to_out.forward_gpu(&o)
@@ -924,5 +1057,74 @@ mod tests {
         // Token 0 must equal v[0] exactly (only one unmasked position).
         assert!((out[0] - 3.0).abs() < 1e-5);
         assert!((out[1] - 5.0).abs() < 1e-5);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn attention_forward_cross_cached_gpu_hits_and_invalidates() {
+        let q_dim = 32;
+        let kv_dim = 48;
+        let h = 4;
+        let d = 8;
+        let mut a = Attention::new(q_dim, kv_dim, h, d, true);
+        for (i, w) in a.to_q.weight.iter_mut().enumerate() {
+            *w = ((i * 31 + 3) % 17) as f32 / 17.0 - 0.5;
+        }
+        for (i, w) in a.to_k.weight.iter_mut().enumerate() {
+            *w = ((i * 23 + 5) % 19) as f32 / 19.0 - 0.5;
+        }
+        for (i, w) in a.to_v.weight.iter_mut().enumerate() {
+            *w = ((i * 29 + 7) % 13) as f32 / 13.0 - 0.5;
+        }
+        for (i, w) in a.to_out.weight.iter_mut().enumerate() {
+            *w = ((i * 37 + 1) % 11) as f32 / 11.0 - 0.5;
+        }
+        if let Some(b) = &mut a.to_out.bias {
+            for (i, v) in b.iter_mut().enumerate() {
+                *v = (i as f32 * 0.02) - 0.1;
+            }
+        }
+
+        let n = 2;
+        let l_q = 64;
+        let l_kv = 16;
+        let q_data: Vec<f32> = (0..n * l_q * q_dim)
+            .map(|i| ((i * 7 + 1) % 13) as f32 / 13.0 - 0.5)
+            .collect();
+        let kv1_data: Vec<f32> = (0..n * l_kv * kv_dim)
+            .map(|i| ((i * 11 + 2) % 19) as f32 / 19.0 - 0.5)
+            .collect();
+        let kv2_data: Vec<f32> = (0..n * l_kv * kv_dim)
+            .map(|i| ((i * 17 + 9) % 23) as f32 / 23.0 - 0.5)
+            .collect();
+
+        let key1 = cross_kv_cache_key(&kv1_data, n, l_kv);
+        let key2 = cross_kv_cache_key(&kv2_data, n, l_kv);
+        assert_ne!(key1, key2);
+
+        let q_gpu = crate::metal_backend::GpuTensor::upload_f32_as_f16(vec![n, l_q, q_dim], &q_data);
+        let kv1_gpu = crate::metal_backend::GpuTensor::upload_f32_as_f16(vec![n, l_kv, kv_dim], &kv1_data);
+        let kv2_gpu = crate::metal_backend::GpuTensor::upload_f32_as_f16(vec![n, l_kv, kv_dim], &kv2_data);
+
+        // Uncached references (with empty cache).
+        let ref1 = a.forward_gpu(&q_gpu, &kv1_gpu, n, l_q, l_kv, false).download_to_f32();
+        let ref2 = a.forward_gpu(&q_gpu, &kv2_gpu, n, l_q, l_kv, false).download_to_f32();
+        let diff_prompts: f32 = ref1.iter().zip(ref2.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        assert!(diff_prompts > 1e-2, "test setup needs distinct outputs for distinct prompts");
+
+        // 1. First cached call: miss -> populates cache under key1, matches ref1 bit-for-bit.
+        let out_miss = a.forward_cross_cached_gpu(&q_gpu, &kv1_gpu, n, l_q, l_kv, key1).download_to_f32();
+        assert_eq!(out_miss, ref1, "first cached call (miss) must match uncached forward_gpu bit-for-bit");
+        assert_eq!(a.cached_kv_gpu.borrow().as_ref().and_then(|c| c.key), Some(key1));
+
+        // 2. Second cached call with key1: cache hit! Pass kv2_gpu with key1 to
+        // prove K/V are reused from cache rather than re-projected from kv_in.
+        let out_hit = a.forward_cross_cached_gpu(&q_gpu, &kv2_gpu, n, l_q, l_kv, key1).download_to_f32();
+        assert_eq!(out_hit, ref1, "cache hit must reuse cached K/V bit-for-bit");
+
+        // 3. New prompt (key2): auto-invalidates and refreshes cache, matches ref2 bit-for-bit.
+        let out_refresh = a.forward_cross_cached_gpu(&q_gpu, &kv2_gpu, n, l_q, l_kv, key2).download_to_f32();
+        assert_eq!(out_refresh, ref2, "refreshed cache call must match new prompt bit-for-bit");
+        assert_eq!(a.cached_kv_gpu.borrow().as_ref().and_then(|c| c.key), Some(key2));
     }
 }

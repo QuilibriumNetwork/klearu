@@ -29,6 +29,18 @@ pub trait X0Predictor {
         h_patches: usize,
         w_patches: usize,
     ) -> Vec<f32>;
+
+    /// Precompute per-prompt state once before the denoise loop (e.g. GPU
+    /// prefix KV cache + suffix RoPE buffers). Returns a per-step predictor
+    /// `Fn(z, timestep) -> x0`.
+    fn prepare_t2i<'a>(
+        &'a self,
+        text_ids: &'a [u32],
+        h_patches: usize,
+        w_patches: usize,
+    ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
+        Box::new(move |z, ts| self.predict_x0(text_ids, z, ts, h_patches, w_patches))
+    }
 }
 
 impl X0Predictor for super::model::HiDreamModel {
@@ -41,6 +53,16 @@ impl X0Predictor for super::model::HiDreamModel {
 impl X0Predictor for super::gpu::GpuHiDreamModel {
     fn predict_x0(&self, t: &[u32], z: &[f32], ts: f32, hp: usize, wp: usize) -> Vec<f32> {
         self.forward_t2i(t, z, ts, hp, wp)
+    }
+
+    fn prepare_t2i<'a>(
+        &'a self,
+        text_ids: &'a [u32],
+        h_patches: usize,
+        w_patches: usize,
+    ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
+        let prep = self.prepare_t2i(text_ids, h_patches, w_patches);
+        Box::new(move |z, ts| self.forward_t2i_prepared(&prep, z, ts))
     }
 }
 
@@ -72,6 +94,16 @@ pub trait RefX0Predictor {
     /// `z_target` is the current noised target `[tgt_len, PATCH_DIM]`; returns
     /// predicted x₀ for the target (same shape).
     fn predict_x0_ref(&self, ctx: &RefContext, z_target: &[f32], timestep: f32) -> Vec<f32>;
+
+    /// Precompute per-prompt reference state once before the denoise loop
+    /// (e.g. GPU prefix KV cache with DeepStack, cached RoPE, pre-embedded
+    /// clean reference patches). Returns a per-step predictor `Fn(z_target, timestep) -> x0`.
+    fn prepare_ref<'a>(
+        &'a self,
+        ctx: &'a RefContext,
+    ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
+        Box::new(move |z_target, ts| self.predict_x0_ref(ctx, z_target, ts))
+    }
 }
 
 fn ref_vinputs(ctx: &RefContext, z_target: &[f32]) -> (Vec<f32>, usize) {
@@ -101,6 +133,23 @@ impl RefX0Predictor for super::gpu::GpuHiDreamModel {
             &ctx.text_ids, &ctx.vision_embeds, &ctx.deepstack, &vinputs, gen_len, ctx.tgt_len,
             &ctx.positions, timestep, ctx.image_token_id, ctx.tms_token_id,
         )
+    }
+
+    fn prepare_ref<'a>(
+        &'a self,
+        ctx: &'a RefContext,
+    ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
+        let prep = self.prepare_ref(
+            &ctx.text_ids,
+            &ctx.vision_embeds,
+            &ctx.deepstack,
+            &ctx.ref_patches,
+            ctx.tgt_len,
+            &ctx.positions,
+            ctx.image_token_id,
+            ctx.tms_token_id,
+        );
+        Box::new(move |z_target, ts| self.forward_ref_prepared(&prep, z_target, ts))
     }
 }
 
@@ -137,45 +186,54 @@ pub fn generate_ref_cb<M: RefX0Predictor>(
         stats("ref init z", &z);
     }
 
-    for step in 0..n_steps {
-        let step_t = scheduler.timesteps()[step];
-        let t_pixeldit = 1.0 - step_t / NUM_TRAIN_TIMESTEPS;
-        let sigma = scheduler.velocity_sigma(step);
-
-        let x0_cond = model.predict_x0_ref(cond, &z, t_pixeldit);
-        if debug && step < 2 {
-            stats(&format!("ref step {step} x0"), &x0_cond);
-        }
-        let v_guided: Vec<f32> = if do_cfg {
-            let x0_uncond = model.predict_x0_ref(uncond.unwrap(), &z, t_pixeldit);
-            x0_cond
-                .iter()
-                .zip(&x0_uncond)
-                .zip(&z)
-                .map(|((&c, &u), &zi)| {
-                    let vc = (c - zi) / sigma;
-                    let vu = (u - zi) / sigma;
-                    vu + params.guidance_scale * (vc - vu)
-                })
-                .collect()
+    if n_steps > 0 {
+        let cond_step = model.prepare_ref(cond);
+        let uncond_step = if do_cfg {
+            Some(model.prepare_ref(uncond.unwrap()))
         } else {
-            x0_cond.iter().zip(&z).map(|(&c, &zi)| (c - zi) / sigma).collect()
+            None
         };
-        let model_output: Vec<f32> = v_guided.iter().map(|&v| -v).collect();
 
-        let s_noise = if n_steps > 1 {
-            params.noise_scale_start
-                + (params.noise_scale_end - params.noise_scale_start) * step as f32
-                    / (n_steps - 1) as f32
-        } else {
-            params.noise_scale_start
-        };
-        let step_noise = if scheduler.needs_noise() { Some(noise_fn(z.len())) } else { None };
-        z = scheduler.step(step, &model_output, &z, step_noise.as_deref(), s_noise, params.noise_clip_std);
+        for step in 0..n_steps {
+            let step_t = scheduler.timesteps()[step];
+            let t_pixeldit = 1.0 - step_t / NUM_TRAIN_TIMESTEPS;
+            let sigma = scheduler.velocity_sigma(step);
 
-        on_step(step + 1, n_steps);
-        if abort.load(Ordering::Relaxed) {
-            break;
+            let x0_cond = cond_step(&z, t_pixeldit);
+            if debug && step < 2 {
+                stats(&format!("ref step {step} x0"), &x0_cond);
+            }
+            let v_guided: Vec<f32> = if do_cfg {
+                let x0_uncond = uncond_step.as_ref().unwrap()(&z, t_pixeldit);
+                x0_cond
+                    .iter()
+                    .zip(&x0_uncond)
+                    .zip(&z)
+                    .map(|((&c, &u), &zi)| {
+                        let vc = (c - zi) / sigma;
+                        let vu = (u - zi) / sigma;
+                        vu + params.guidance_scale * (vc - vu)
+                    })
+                    .collect()
+            } else {
+                x0_cond.iter().zip(&z).map(|(&c, &zi)| (c - zi) / sigma).collect()
+            };
+            let model_output: Vec<f32> = v_guided.iter().map(|&v| -v).collect();
+
+            let s_noise = if n_steps > 1 {
+                params.noise_scale_start
+                    + (params.noise_scale_end - params.noise_scale_start) * step as f32
+                        / (n_steps - 1) as f32
+            } else {
+                params.noise_scale_start
+            };
+            let step_noise = if scheduler.needs_noise() { Some(noise_fn(z.len())) } else { None };
+            z = scheduler.step(step, &model_output, &z, step_noise.as_deref(), s_noise, params.noise_clip_std);
+
+            on_step(step + 1, n_steps);
+            if abort.load(Ordering::Relaxed) {
+                break;
+            }
         }
     }
     if debug {
@@ -291,7 +349,7 @@ pub fn generate_t2i_cb<M: X0Predictor>(
     let n_steps = scheduler.timesteps().len();
 
     // Fresh noise in patch layout (matches `z` / input patches).
-    let mut patch_noise = |nf: &mut dyn FnMut(usize) -> Vec<f32>| patchify(&nf(n_pix), h, w);
+    let patch_noise = |nf: &mut dyn FnMut(usize) -> Vec<f32>| patchify(&nf(n_pix), h, w);
 
     // Initial latent. txt2img: scale·N(0,1). img2img/inpaint: blend the input
     // toward the forward trajectory at the starting σ, and start partway in.
@@ -323,67 +381,76 @@ pub fn generate_t2i_cb<M: X0Predictor>(
         stats("init z", &z);
     }
 
-    for step in start_step..n_steps {
-        let step_t = scheduler.timesteps()[step];
-        let t_pixeldit = 1.0 - step_t / NUM_TRAIN_TIMESTEPS;
-        let sigma = scheduler.velocity_sigma(step);
-
-        let x0_cond = model.predict_x0(cond_ids, &z, t_pixeldit, hp, wp);
-        if debug && step < 2 {
-            stats(&format!("step {step} x0"), &x0_cond);
-        }
-        let v_guided: Vec<f32> = if do_cfg {
-            let x0_uncond = model.predict_x0(uncond_ids.unwrap(), &z, t_pixeldit, hp, wp);
-            // v = (x0 − z)/σ for each branch; CFG on velocity.
-            x0_cond
-                .iter()
-                .zip(&x0_uncond)
-                .zip(&z)
-                .map(|((&c, &u), &zi)| {
-                    let vc = (c - zi) / sigma;
-                    let vu = (u - zi) / sigma;
-                    vu + params.guidance_scale * (vc - vu)
-                })
-                .collect()
+    if start_step < n_steps {
+        let cond_step = model.prepare_t2i(cond_ids, hp, wp);
+        let uncond_step = if do_cfg {
+            Some(model.prepare_t2i(uncond_ids.unwrap(), hp, wp))
         } else {
-            x0_cond.iter().zip(&z).map(|(&c, &zi)| (c - zi) / sigma).collect()
+            None
         };
-        let model_output: Vec<f32> = v_guided.iter().map(|&v| -v).collect();
 
-        // Flash re-noising scale ramps start→end across the schedule.
-        let s_noise = if n_steps > 1 {
-            params.noise_scale_start
-                + (params.noise_scale_end - params.noise_scale_start) * step as f32
-                    / (n_steps - 1) as f32
-        } else {
-            params.noise_scale_start
-        };
-        let step_noise = if scheduler.needs_noise() { Some(noise_fn(z.len())) } else { None };
-        z = scheduler.step(
-            step,
-            &model_output,
-            &z,
-            step_noise.as_deref(),
-            s_noise,
-            params.noise_clip_std,
-        );
+        for step in start_step..n_steps {
+            let step_t = scheduler.timesteps()[step];
+            let t_pixeldit = 1.0 - step_t / NUM_TRAIN_TIMESTEPS;
+            let sigma = scheduler.velocity_sigma(step);
 
-        // Inpaint (RePaint): pin the known region to the forward trajectory at
-        // the next σ so it stays consistent while the model fills the mask.
-        if let Some(init) = init {
-            if let Some(mask) = &init.mask {
-                let sigma_next = scheduler.sigma_at(step + 1);
-                let noise_k = patch_noise(&mut noise_fn);
-                for i in 0..z.len() {
-                    let known = (1.0 - sigma_next) * init.patches[i] + sigma_next * scale * noise_k[i];
-                    z[i] = mask[i] * z[i] + (1.0 - mask[i]) * known;
+            let x0_cond = cond_step(&z, t_pixeldit);
+            if debug && step < 2 {
+                stats(&format!("step {step} x0"), &x0_cond);
+            }
+            let v_guided: Vec<f32> = if do_cfg {
+                let x0_uncond = uncond_step.as_ref().unwrap()(&z, t_pixeldit);
+                // v = (x0 − z)/σ for each branch; CFG on velocity.
+                x0_cond
+                    .iter()
+                    .zip(&x0_uncond)
+                    .zip(&z)
+                    .map(|((&c, &u), &zi)| {
+                        let vc = (c - zi) / sigma;
+                        let vu = (u - zi) / sigma;
+                        vu + params.guidance_scale * (vc - vu)
+                    })
+                    .collect()
+            } else {
+                x0_cond.iter().zip(&z).map(|(&c, &zi)| (c - zi) / sigma).collect()
+            };
+            let model_output: Vec<f32> = v_guided.iter().map(|&v| -v).collect();
+
+            // Flash re-noising scale ramps start→end across the schedule.
+            let s_noise = if n_steps > 1 {
+                params.noise_scale_start
+                    + (params.noise_scale_end - params.noise_scale_start) * step as f32
+                        / (n_steps - 1) as f32
+            } else {
+                params.noise_scale_start
+            };
+            let step_noise = if scheduler.needs_noise() { Some(noise_fn(z.len())) } else { None };
+            z = scheduler.step(
+                step,
+                &model_output,
+                &z,
+                step_noise.as_deref(),
+                s_noise,
+                params.noise_clip_std,
+            );
+
+            // Inpaint (RePaint): pin the known region to the forward trajectory at
+            // the next σ so it stays consistent while the model fills the mask.
+            if let Some(init) = init {
+                if let Some(mask) = &init.mask {
+                    let sigma_next = scheduler.sigma_at(step + 1);
+                    let noise_k = patch_noise(&mut noise_fn);
+                    for i in 0..z.len() {
+                        let known = (1.0 - sigma_next) * init.patches[i] + sigma_next * scale * noise_k[i];
+                        z[i] = mask[i] * z[i] + (1.0 - mask[i]) * known;
+                    }
                 }
             }
-        }
 
-        on_step(step + 1, n_steps);
-        if abort.load(Ordering::Relaxed) {
-            break;
+            on_step(step + 1, n_steps);
+            if abort.load(Ordering::Relaxed) {
+                break;
+            }
         }
     }
 
@@ -472,5 +539,195 @@ mod tests {
         let img = generate_t2i(&model, &cond_ids, None, &params, &mut schedule, noise_fn);
         assert_eq!(img.len(), 3 * h * w);
         assert!(img.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn gpu_prepared_denoise_loops_match_cpu() {
+        use crate::hidream::config::PATCH_DIM;
+        use crate::hidream::gpu::GpuHiDreamModel;
+        use std::sync::atomic::AtomicBool;
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0, 0.0, 0.0);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += x as f64 * y as f64;
+                na += x as f64 * x as f64;
+                nb += y as f64 * y as f64;
+            }
+            dot / (na.sqrt() * nb.sqrt() + 1e-12)
+        };
+
+        const IMG: u32 = 151655;
+        let cfg = HiDreamConfig {
+            image_token_id: IMG,
+            video_token_id: 151656,
+            vision_start_token_id: 151652,
+            text_config: TextConfig {
+                hidden_size: 128,
+                num_hidden_layers: 2,
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
+                head_dim: 32,
+                intermediate_size: 256,
+                vocab_size: 152000,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10000.0,
+                attention_bias: false,
+                rope_scaling: Some(RopeScaling { mrope_section: Some(vec![8, 4, 4]), rope_type: None }),
+                max_position_embeddings: 4096,
+            },
+        };
+        let hidden = cfg.text_config.hidden_size;
+        let mut cpu = HiDreamModel::new(cfg);
+        for (i, w) in cpu.embed_tokens.iter_mut().enumerate() {
+            *w = ((i % 11) as f32 - 5.0) * 0.01;
+        }
+        for layer in cpu.layers.iter_mut() {
+            fill(&mut layer.self_attn.q_proj, 0.11);
+            fill(&mut layer.self_attn.k_proj, 0.22);
+            fill(&mut layer.self_attn.v_proj, 0.33);
+            fill(&mut layer.self_attn.o_proj, 0.44);
+            fill(&mut layer.mlp.gate_proj, 0.5);
+            fill(&mut layer.mlp.up_proj, 0.6);
+            fill(&mut layer.mlp.down_proj, 0.7);
+        }
+        fill(&mut cpu.x_embedder.proj1, 0.8);
+        fill(&mut cpu.x_embedder.proj2, 0.9);
+        fill(&mut cpu.final_layer2.linear, 0.15);
+        fill(&mut cpu.t_embedder1.lin1, 0.25);
+        fill(&mut cpu.t_embedder1.lin2, 0.35);
+        let gpu = GpuHiDreamModel::from_cpu(&cpu);
+
+        let make_noise = || {
+            let mut seed = 12345u64;
+            move |len: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((seed >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+                    })
+                    .collect()
+            }
+        };
+
+        // Compare GPU prepared (default) vs GPU uncached (full forward every step) vs CPU!
+        struct UncachedGpu<'a>(&'a GpuHiDreamModel);
+        impl X0Predictor for UncachedGpu<'_> {
+            fn predict_x0(&self, t: &[u32], z: &[f32], ts: f32, hp: usize, wp: usize) -> Vec<f32> {
+                self.0.forward_t2i(t, z, ts, hp, wp)
+            }
+        }
+        impl RefX0Predictor for UncachedGpu<'_> {
+            fn predict_x0_ref(&self, ctx: &RefContext, z_target: &[f32], timestep: f32) -> Vec<f32> {
+                let (vinputs, gen_len) = ref_vinputs(ctx, z_target);
+                self.0.forward_ref(
+                    &ctx.text_ids, &ctx.vision_embeds, &ctx.deepstack, &vinputs, gen_len, ctx.tgt_len,
+                    &ctx.positions, timestep, ctx.image_token_id, ctx.tms_token_id,
+                )
+            }
+        }
+
+        // --- 1. t2i with CFG (different cond/uncond prefix lengths) ---
+        let (h, w) = (PATCH_SIZE * 2, PATCH_SIZE * 2);
+        let mut params = GenParams::dev(h, w);
+        params.guidance_scale = 3.0;
+        let cond_ids = vec![5u32, 9, 17, 23, TMS_TOKEN_ID];
+        let uncond_ids = vec![5u32, 9, TMS_TOKEN_ID];
+
+        let mut sched_cpu = super::super::scheduler::Schedule::from_timesteps(
+            super::super::scheduler::SchedulerKind::Flash,
+            &[999.0, 500.0, 8.0],
+        );
+        let mut sched_gpu = super::super::scheduler::Schedule::from_timesteps(
+            super::super::scheduler::SchedulerKind::Flash,
+            &[999.0, 500.0, 8.0],
+        );
+        let mut sched_uncached = super::super::scheduler::Schedule::from_timesteps(
+            super::super::scheduler::SchedulerKind::Flash,
+            &[999.0, 500.0, 8.0],
+        );
+        let img_cpu = generate_t2i(&cpu, &cond_ids, Some(&uncond_ids), &params, &mut sched_cpu, make_noise());
+        let img_gpu = generate_t2i(&gpu, &cond_ids, Some(&uncond_ids), &params, &mut sched_gpu, make_noise());
+        let img_uncached = generate_t2i(&UncachedGpu(&gpu), &cond_ids, Some(&uncond_ids), &params, &mut sched_uncached, make_noise());
+        let cos_t2i_cpu = cosine(&img_cpu, &img_gpu);
+        let cos_t2i_uncached = cosine(&img_uncached, &img_gpu);
+        let max_diff_t2i = img_uncached
+            .iter()
+            .zip(&img_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!(
+            "pipeline t2i (CFG): prep_vs_uncached={cos_t2i_uncached:.6} max_diff={max_diff_t2i:.6} prep_vs_cpu={cos_t2i_cpu:.6}"
+        );
+        assert!(cos_t2i_uncached >= 0.9999, "pipeline prepared vs uncached t2i too low: {cos_t2i_uncached}");
+        assert!(max_diff_t2i < 1e-4, "pipeline prepared vs uncached t2i diff too large: {max_diff_t2i}");
+        assert!(cos_t2i_cpu >= 0.98, "pipeline gpu/cpu t2i (CFG) cosine too low: {cos_t2i_cpu}");
+
+        // --- 2. ref editing with CFG + DeepStack ---
+        let tgt_len = 4usize;
+        let ref_len = 2usize;
+        let ref_ids_cond = vec![5u32, IMG, IMG, 9, 12, TMS_TOKEN_ID];
+        let ref_ids_uncond = vec![5u32, IMG, IMG, 7, 8, TMS_TOKEN_ID];
+        let seq = ref_ids_cond.len() + tgt_len + ref_len;
+        let mut positions = vec![0i64; 3 * seq];
+        for ax in 0..3 {
+            for i in 0..seq {
+                positions[ax * seq + i] = i as i64;
+            }
+        }
+        let vision_embeds: Vec<f32> = (0..2 * hidden).map(|i| (i as f32 * 0.03).sin() * 0.1).collect();
+        let deepstack: Vec<Vec<f32>> = (0..2)
+            .map(|l| (0..2 * hidden).map(|i| ((i + l) as f32 * 0.05).cos() * 0.1).collect())
+            .collect();
+        let ref_patches: Vec<f32> = (0..ref_len * PATCH_DIM).map(|i| (i as f32 * 0.01).cos() * 0.2).collect();
+        let make_ctx = |text_ids: Vec<u32>| RefContext {
+            text_ids,
+            vision_embeds: vision_embeds.clone(),
+            deepstack: deepstack.clone(),
+            ref_patches: ref_patches.clone(),
+            positions: positions.clone(),
+            tgt_len,
+            image_token_id: IMG,
+            tms_token_id: TMS_TOKEN_ID,
+        };
+        let cond_ctx = make_ctx(ref_ids_cond);
+        let uncond_ctx = make_ctx(ref_ids_uncond);
+
+        let mut sched_rc = super::super::scheduler::Schedule::from_timesteps(
+            super::super::scheduler::SchedulerKind::Flash,
+            &[999.0, 500.0, 8.0],
+        );
+        let mut sched_rg = super::super::scheduler::Schedule::from_timesteps(
+            super::super::scheduler::SchedulerKind::Flash,
+            &[999.0, 500.0, 8.0],
+        );
+        let mut sched_ru = super::super::scheduler::Schedule::from_timesteps(
+            super::super::scheduler::SchedulerKind::Flash,
+            &[999.0, 500.0, 8.0],
+        );
+        let abort = AtomicBool::new(false);
+        let ref_cpu = generate_ref_cb(
+            &cpu, &cond_ctx, Some(&uncond_ctx), &params, &mut sched_rc, make_noise(), |_, _| {}, &abort,
+        );
+        let ref_gpu = generate_ref_cb(
+            &gpu, &cond_ctx, Some(&uncond_ctx), &params, &mut sched_rg, make_noise(), |_, _| {}, &abort,
+        );
+        let ref_uncached = generate_ref_cb(
+            &UncachedGpu(&gpu), &cond_ctx, Some(&uncond_ctx), &params, &mut sched_ru, make_noise(), |_, _| {}, &abort,
+        );
+        let cos_ref_cpu = cosine(&ref_cpu, &ref_gpu);
+        let cos_ref_uncached = cosine(&ref_uncached, &ref_gpu);
+        let max_diff_ref = ref_uncached
+            .iter()
+            .zip(&ref_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!(
+            "pipeline ref (CFG): prep_vs_uncached={cos_ref_uncached:.6} max_diff={max_diff_ref:.6} prep_vs_cpu={cos_ref_cpu:.6}"
+        );
+        assert!(cos_ref_uncached >= 0.9999, "pipeline prepared vs uncached ref too low: {cos_ref_uncached}");
+        assert!(max_diff_ref < 1e-4, "pipeline prepared vs uncached ref diff too large: {max_diff_ref}");
+        assert!(cos_ref_cpu >= 0.98, "pipeline gpu/cpu ref (CFG) cosine too low: {cos_ref_cpu}");
     }
 }

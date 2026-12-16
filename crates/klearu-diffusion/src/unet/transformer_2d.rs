@@ -15,9 +15,38 @@
 //!   - Linear or Conv 1×1 output projection
 //!   - residual + input
 
+use std::sync::OnceLock;
+
 use crate::error::Result;
 use crate::layers::{Attention, GroupNorm, LayerNorm, Linear, Conv2d, gelu_inplace};
 use crate::weight::{ComponentTensors, load_conv2d, load_group_norm, load_layer_norm, load_linear};
+
+#[inline]
+fn btb_trace() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_BTB_TRACE").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+fn disable_fused_norms() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+fn enable_mpsgraph_geglu() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_ENABLE_MPSGRAPH_GEGLU").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+pub(crate) fn disable_gpu_transformer() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_GPU_TRANSFORMER").is_some())
+}
 
 /// Reshape [N, C, H*W] → [N, H*W, C]. Spatially transposes the (C, HW) slab
 /// for each batch. Parallelised across batches.
@@ -84,7 +113,7 @@ impl BasicTransformerBlock {
         text_emb: &[f32],
         text_seq: usize,
     ) {
-        let trace = std::env::var_os("KLEARU_BTB_TRACE").is_some();
+        let trace = btb_trace();
         // When n==2 (CFG batch), also logs the per-element mean|batch1 - batch0|
         // — the cond-vs-uncond signal at this point in the network. Should
         // grow at each cross-attn site (where text gets mixed in) and
@@ -159,12 +188,29 @@ impl BasicTransformerBlock {
         text_emb_gpu: &crate::metal_backend::GpuTensor,
         text_seq: usize,
     ) -> crate::metal_backend::GpuTensor {
+        let mut x = x_gpu.clone_data();
+        self.forward_gpu_inplace(&mut x, n, seq, text_emb_gpu, text_seq, None);
+        x
+    }
+
+    /// In-place GPU-resident forward. Avoids a redundant `clone_data()` blit
+    /// between stacked transformer blocks and, when `text_emb_key` is `Some`,
+    /// uses `Attention::forward_cross_cached_gpu` to reuse K/V across steps.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_inplace(
+        &self,
+        x: &mut crate::metal_backend::GpuTensor,
+        n: usize,
+        seq: usize,
+        text_emb_gpu: &crate::metal_backend::GpuTensor,
+        text_seq: usize,
+        text_emb_key: Option<u64>,
+    ) {
         use crate::metal_backend::*;
         let dim = self.norm1.normalized_shape;
         // KLEARU_DISABLE_FUSED_NORMS=1 reverts to a clone + in-place LN
         // (separate buffers); default uses the fused out-of-place kernel.
-        let disable_fused = std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some();
-        let mut x = x_gpu.clone_data();
+        let disable_fused = disable_fused_norms();
 
         // norm1 + self-attn + residual.
         let n1_g = weight_f16_buffer(&self.norm1.gamma);
@@ -174,10 +220,10 @@ impl BasicTransformerBlock {
             layer_norm_f16_gpu(&mut t, &n1_g, &n1_b, dim, self.norm1.eps);
             t
         } else {
-            layer_norm_f16_gpu_out(&x, &n1_g, &n1_b, dim, self.norm1.eps)
+            layer_norm_f16_gpu_out(x, &n1_g, &n1_b, dim, self.norm1.eps)
         };
         let sa_out = self.self_attn.forward_gpu_self(&x_norm, n, seq);
-        eadd_f16_gpu(&mut x, &sa_out);
+        eadd_f16_gpu(x, &sa_out);
         drop(sa_out); drop(x_norm);
 
         // norm2 + cross-attn + residual.
@@ -188,10 +234,15 @@ impl BasicTransformerBlock {
             layer_norm_f16_gpu(&mut t, &n2_g, &n2_b, dim, self.norm2.eps);
             t
         } else {
-            layer_norm_f16_gpu_out(&x, &n2_g, &n2_b, dim, self.norm2.eps)
+            layer_norm_f16_gpu_out(x, &n2_g, &n2_b, dim, self.norm2.eps)
         };
-        let ca_out = self.cross_attn.forward_gpu(&x_norm, text_emb_gpu, n, seq, text_seq, false);
-        eadd_f16_gpu(&mut x, &ca_out);
+        let ca_out = match text_emb_key {
+            Some(key) => self.cross_attn.forward_cross_cached_gpu(
+                &x_norm, text_emb_gpu, n, seq, text_seq, key,
+            ),
+            None => self.cross_attn.forward_gpu(&x_norm, text_emb_gpu, n, seq, text_seq, false),
+        };
+        eadd_f16_gpu(x, &ca_out);
         drop(ca_out); drop(x_norm);
 
         // norm3 + GeGLU FF + residual.
@@ -202,14 +253,14 @@ impl BasicTransformerBlock {
             layer_norm_f16_gpu(&mut t, &n3_g, &n3_b, dim, self.norm3.eps);
             t
         } else {
-            layer_norm_f16_gpu_out(&x, &n3_g, &n3_b, dim, self.norm3.eps)
+            layer_norm_f16_gpu_out(x, &n3_g, &n3_b, dim, self.norm3.eps)
         };
         let n_rows = n * seq;
         // KLEARU_ENABLE_MPSGRAPH_GEGLU=1 routes the feed-forward through
         // an MPSGraph-fused FFN. The default split-kernel path is faster
         // at this scale (per-call MPSGraph dispatch overhead exceeds the
         // fusion benefit) and more numerically stable.
-        let ff_out = if std::env::var_os("KLEARU_ENABLE_MPSGRAPH_GEGLU").is_some() {
+        let ff_out = if enable_mpsgraph_geglu() {
             mpsgraph_geglu_ffn_f16_gpu(
                 &x_norm,
                 &self.ff.proj_in.weight, self.ff.proj_in.bias.as_deref(),
@@ -222,8 +273,7 @@ impl BasicTransformerBlock {
             self.ff.proj_out.forward_gpu(&gated)
         };
         drop(x_norm);
-        eadd_f16_gpu(&mut x, &ff_out);
-        x
+        eadd_f16_gpu(x, &ff_out);
     }
 }
 
@@ -297,7 +347,7 @@ impl FeedForwardGeGLU {
     }
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
-        let trace = std::env::var_os("KLEARU_BTB_TRACE").is_some();
+        let trace = btb_trace();
         let stat = |label: &str, v: &[f32]| {
             if trace {
                 let mut mn = f32::INFINITY; let mut mx = f32::NEG_INFINITY;
@@ -511,9 +561,30 @@ impl Transformer2DModel {
         text_emb: &[f32],
         text_seq: usize,
     ) -> crate::metal_backend::GpuTensor {
-        if std::env::var_os("KLEARU_DISABLE_GPU_TRANSFORMER").is_some() {
+        if disable_gpu_transformer() {
             return self.forward_gpu_via_cpu_bridge(input, n, h, w, text_emb, text_seq);
         }
+        use crate::metal_backend::GpuTensor;
+        let text_emb_key = crate::layers::attention::cross_kv_cache_key(text_emb, n, text_seq);
+        let text_emb_gpu = GpuTensor::upload_f32_as_f16_cached(
+            vec![n, text_seq, text_emb.len() / (n.max(1) * text_seq.max(1))],
+            text_emb,
+        );
+        self.forward_gpu_with_text(input, n, h, w, &text_emb_gpu, text_seq, text_emb_key)
+    }
+
+    /// Full GPU-resident forward taking a pre-uploaded `text_emb_gpu` and its
+    /// content hash `text_emb_key`. Eliminates per-block `text_emb` uploads
+    /// and enables self-invalidating cross-attention KV caching across steps.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_with_text(
+        &self,
+        input: &crate::metal_backend::GpuTensor,
+        n: usize, h: usize, w: usize,
+        text_emb_gpu: &crate::metal_backend::GpuTensor,
+        text_seq: usize,
+        text_emb_key: u64,
+    ) -> crate::metal_backend::GpuTensor {
         use crate::metal_backend::*;
         let c = self.channels;
         let hw = h * w;
@@ -542,16 +613,8 @@ impl Transformer2DModel {
             }
         };
 
-        // Upload text_emb via the cached path. text_emb is stable across all
-        // ~25 timesteps and is referenced by every Transformer2DModel — the
-        // cache turns this into a single conversion + reuse.
-        let text_emb_gpu = GpuTensor::upload_f32_as_f16_cached(
-            vec![n, text_seq, text_emb.len() / (n.max(1) * text_seq.max(1))],
-            text_emb,
-        );
-
         for block in &self.blocks {
-            seq = block.forward_gpu(&seq, n, hw, &text_emb_gpu, text_seq);
+            block.forward_gpu_inplace(&mut seq, n, hw, text_emb_gpu, text_seq, Some(text_emb_key));
         }
 
         // proj_out: Linear runs directly in NHWC followed by ONE NHWC→NCHW

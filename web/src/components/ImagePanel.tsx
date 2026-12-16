@@ -39,6 +39,7 @@ const SETTING_KEYS = [
   'image.krea2_loras',
   'image.krea2_variant',
   'image.krea2_offload_text_encoder',
+  'image.hidream_snap_2048',
   'image.output_dir',
   'image.motion_adapter',
   'image.wan_root',
@@ -61,6 +62,7 @@ interface ImageSettings {
   'image.krea2_loras'?: string;
   'image.krea2_variant'?: string;
   'image.krea2_offload_text_encoder'?: string;
+  'image.hidream_snap_2048'?: string;
   'image.output_dir'?: string;
   'image.motion_adapter'?: string;
   'image.wan_root'?: string;
@@ -317,6 +319,7 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
   const native = isTauri();
   const badge = formatCheckpointBadge(checkpointInfo);
   const offloadOn = settings['image.krea2_offload_text_encoder'] === 'true';
+  const hidreamSnap2048 = settings['image.hidream_snap_2048'] === 'true';
 
   const [scanResults, setScanResults] = useState<DiscoveredModelFile[] | null>(null);
   const [scanLabel, setScanLabel] = useState<string>('');
@@ -672,8 +675,17 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
 
       {/* Step 2: Only the companion files THIS model needs */}
       {checkpointInfo && checkpointInfo.family === 'hidream' && (
-        <div className="border border-emerald-900/70 bg-emerald-950/20 rounded-lg px-3 py-2 text-xs text-emerald-200">
-          ✓ HiDream-O1 is self-contained — no companion VAE, text encoder, or tokenizer files needed.
+        <div className="border border-emerald-900/70 bg-emerald-950/20 rounded-lg px-3 py-2 space-y-2 text-xs text-emerald-200">
+          <div>✓ HiDream-O1 is self-contained — no companion VAE, text encoder, or tokenizer files needed.</div>
+          <label className="flex items-center gap-2 text-gray-200 cursor-pointer pt-1 border-t border-emerald-900/50">
+            <input
+              type="checkbox"
+              checked={hidreamSnap2048}
+              onChange={(e) => onSet('image.hidream_snap_2048', e.target.checked ? 'true' : '')}
+              className="rounded border-gray-700 bg-gray-800"
+            />
+            <span>Snap to HiDream-O1 native 2048² resolution (~4× slower, sharper detail)</span>
+          </label>
         </div>
       )}
 

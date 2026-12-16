@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::config::{Krea2Config, LATENT_CHANNELS, PIXELS_PER_TOKEN};
-use super::gpu::GpuKrea2Transformer;
+use super::gpu::{GpuKrea2Transformer, Krea2CfgContext, Krea2Context, Krea2TeaCache};
 use super::lora::{self, Krea2LoraSpec};
 use super::model::{pack_latents, unpack_latents};
 use super::names;
@@ -381,11 +381,17 @@ impl Krea2Runner {
         let t0 = std::time::Instant::now();
         let (cond, n, uncond) = self.text_tokens(opts, use_cfg)?;
         let d = self.transformer.cfg.hidden();
-        // Both branches padded to one length so the second reuses the
-        // first's buffers (padding is masked out exactly; see `gpu`).
+        // Both branches padded to one length so CFG runs as a single batched
+        // `groups = 2` forward (padding is masked out exactly; see `gpu`).
         let n_max = (cond.len() / d).max(uncond.as_ref().map_or(0, |u| u.len() / d));
-        let ctx_c = self.transformer.prepare(&cond, grid, n_max);
-        let ctx_u = uncond.as_ref().map(|u| self.transformer.prepare(u, grid, n_max));
+        let (single_ctx, cfg_ctx): (Option<Krea2Context>, Option<Krea2CfgContext>) = match &uncond {
+            Some(u) => {
+                let ctx_c = self.transformer.prepare(&cond, grid, n_max);
+                let ctx_u = self.transformer.prepare(u, grid, n_max);
+                (None, Some(self.transformer.prepare_cfg(&ctx_c, &ctx_u)))
+            }
+            None => (Some(self.transformer.prepare(&cond, grid, n_max)), None),
+        };
         tracing::info!(
             tokens = n, cfg = use_cfg, secs = t0.elapsed().as_secs_f32(),
             "krea2 prompt encoded"
@@ -431,16 +437,29 @@ impl Krea2Runner {
         }
 
         // ---- Euler on the flow ODE ----
+        // Opt-in TeaCache (`KLEARU_KREA2_TEACACHE=<f32>`, off by default).
+        let mut teacache = Krea2TeaCache::from_env();
+        let total_denoise = steps.saturating_sub(start);
         let t_loop = std::time::Instant::now();
         for i in start..steps {
             let (s, s_next) = (sigmas[i], sigmas[i + 1]);
-            let mut v = self.transformer.forward(&x, s, &ctx_c);
-            finite_at("velocity", i, &v)?;
-            if let Some(cu) = &ctx_u {
-                let vu = self.transformer.forward(&x, s, cu);
+            let step_idx = i - start;
+            let can_skip = step_idx > 0 && step_idx + 1 < total_denoise;
+            let v = if let Some(cfg_ctx) = &cfg_ctx {
+                let (mut vc, vu) = self.transformer.forward_cfg_prepared_with_cache(
+                    &x, s, cfg_ctx, teacache.as_mut(), can_skip,
+                );
+                finite_at("velocity", i, &vc)?;
                 finite_at("unconditional velocity", i, &vu)?;
-                v.iter_mut().zip(&vu).for_each(|(a, b)| *a += guidance * (*a - b));
-            }
+                vc.iter_mut().zip(&vu).for_each(|(a, b)| *a += guidance * (*a - b));
+                vc
+            } else {
+                let vc = self.transformer.forward_with_cache(
+                    &x, s, single_ctx.as_ref().unwrap(), teacache.as_mut(), can_skip,
+                );
+                finite_at("velocity", i, &vc)?;
+                vc
+            };
             x.iter_mut().zip(&v).for_each(|(a, b)| *a += (s_next - s) * b);
 
             if let (Some(x0), Some(m)) = (&x0, &mask) {
@@ -455,6 +474,12 @@ impl Krea2Runner {
             if abort.load(Ordering::Relaxed) {
                 break;
             }
+        }
+        if let Some(tc) = &teacache {
+            tracing::info!(
+                hits = tc.hits, total = tc.total, threshold = tc.threshold,
+                "krea2 teacache summary"
+            );
         }
         tracing::info!(
             steps = steps - start, secs = t_loop.elapsed().as_secs_f32(), w, h,

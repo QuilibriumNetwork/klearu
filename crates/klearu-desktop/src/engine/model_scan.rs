@@ -424,71 +424,12 @@ fn classify_weight_file(path: &Path, ext: &str) -> Option<DiscoveredModelFile> {
         });
     }
 
-    // 2. Krea 2 LoRA / DoRA
-    if klearu_diffusion::krea2::lora::is_krea2_lora(&comp) {
-        return Some(DiscoveredModelFile {
-            path: path_str,
-            name,
-            setting_key: Some("image.krea2_loras".into()),
-            category: "lora".into(),
-            family: "krea2".into(),
-            label: "Krea 2 LoRA / DoRA".into(),
-            detail: "Style/concept adapter merged into Krea 2 before GPU upload.".into(),
-            append: true,
-            size_mb,
-        });
-    }
-
-    // 3. Qwen3-VL-4B text encoder (standalone safetensors or llama.cpp GGUF)
-    if klearu_diffusion::krea2::text::has_qwen3_text(&comp) {
-        let quant = if is_gguf { "GGUF" } else if has_fp8_scales { "scaled FP8" } else { "safetensors" };
-        return Some(DiscoveredModelFile {
-            path: path_str,
-            name,
-            setting_key: Some("image.krea2_text_encoder".into()),
-            category: "companion".into(),
-            family: "krea2".into(),
-            label: format!("Krea 2 text encoder (Qwen3-VL · {quant})"),
-            detail: "Encodes text prompts for Krea 2.".into(),
-            append: false,
-            size_mb,
-        });
-    }
-
-    // 4. Qwen-Image / Wan 2.1 VAE (Diffusers or ComfyUI naming)
-    if klearu_diffusion::vae3d::weight::has_qwen_vae(&comp) {
-        return Some(DiscoveredModelFile {
-            path: path_str,
-            name,
-            setting_key: Some("image.krea2_vae".into()),
-            category: "companion".into(),
-            family: "krea2".into(),
-            label: "Krea 2 VAE (Qwen-Image)".into(),
-            detail: "Decodes Krea 2 latents into RGB images (works in Diffusers & ComfyUI naming).".into(),
-            append: false,
-            size_mb,
-        });
-    }
-
-    // 5. AnimateDiff motion adapter
-    if comp.tensors.keys().any(|k| k.contains(".motion_modules.")) {
-        return Some(DiscoveredModelFile {
-            path: path_str,
-            name,
-            setting_key: Some("image.motion_adapter".into()),
-            category: "video".into(),
-            family: "sd".into(),
-            label: "AnimateDiff motion adapter".into(),
-            detail: "Adds temporal motion for SD 1.5 / SDXL video mode.".into(),
-            append: false,
-            size_mb,
-        });
-    }
-
-    // 6. Flux / SDXL / SD 1.5 single-file checkpoints (safetensors)
+    // 2. Flux / SDXL / SD 1.5 single-file checkpoints (safetensors) — check full
+    //    diffusion checkpoints BEFORE standalone companions so a bundled model's
+    //    embedded VAE or text encoder is never mistaken for a standalone companion.
     if !is_gguf {
         if let Ok(loader) = klearu_diffusion::weight::SingleFileLoader::open(path) {
-            match loader.metadata.architecture_variant() {
+            match loader.variant {
                 klearu_diffusion::weight::SDFormat::Flux => {
                     let has_vae = comp.has("ae.encoder.conv_in.weight") || comp.has("vae.encoder.conv_in.weight");
                     let has_t5 = comp.tensors.keys().any(|k| k.starts_with("text_encoders.t5xxl."));
@@ -538,6 +479,107 @@ fn classify_weight_file(path: &Path, ext: &str) -> Option<DiscoveredModelFile> {
                 _ => {}
             }
         }
+    }
+
+    // 3. Krea 2 LoRA / DoRA
+    if klearu_diffusion::krea2::lora::is_krea2_lora(&comp) {
+        return Some(DiscoveredModelFile {
+            path: path_str,
+            name,
+            setting_key: Some("image.krea2_loras".into()),
+            category: "lora".into(),
+            family: "krea2".into(),
+            label: "Krea 2 LoRA / DoRA".into(),
+            detail: "Style/concept adapter merged into Krea 2 before GPU upload.".into(),
+            append: true,
+            size_mb,
+        });
+    }
+
+    // 4. Qwen3-VL-4B text encoder (standalone safetensors or llama.cpp GGUF).
+    //    Check hidden_size == 2560 (when real-sized, > 64) so chat LLMs like
+    //    Qwen3-8B (4096) in the same folder aren't assigned to Krea 2.
+    if klearu_diffusion::krea2::text::has_qwen3_text(&comp) {
+        let hidden = comp
+            .tensors
+            .iter()
+            .find(|(k, _)| k.ends_with("embed_tokens.weight") || k.ends_with("token_embd.weight"))
+            .and_then(|(_, r)| r.shape.last().copied());
+        if let Some(h) = hidden {
+            if h > 64 && h != 2560 {
+                return Some(DiscoveredModelFile {
+                    path: path_str,
+                    name,
+                    setting_key: None,
+                    category: "other".into(),
+                    family: "unknown".into(),
+                    label: format!("Qwen3 LLM (hidden_size={h}, not 4B)"),
+                    detail: "Krea 2 requires Qwen3-VL-4B (hidden_size=2560); use this in Local Chat instead.".into(),
+                    append: false,
+                    size_mb,
+                });
+            }
+        }
+        let quant = if is_gguf { "GGUF" } else if has_fp8_scales { "scaled FP8" } else { "safetensors" };
+        return Some(DiscoveredModelFile {
+            path: path_str,
+            name,
+            setting_key: Some("image.krea2_text_encoder".into()),
+            category: "companion".into(),
+            family: "krea2".into(),
+            label: format!("Krea 2 text encoder (Qwen3-VL-4B · {quant})"),
+            detail: "Encodes text prompts for Krea 2.".into(),
+            append: false,
+            size_mb,
+        });
+    }
+
+    // 5. Qwen-Image / Wan 2.1 VAE (Diffusers or ComfyUI naming)
+    if klearu_diffusion::vae3d::weight::has_qwen_vae(&comp) {
+        return Some(DiscoveredModelFile {
+            path: path_str,
+            name,
+            setting_key: Some("image.krea2_vae".into()),
+            category: "companion".into(),
+            family: "krea2".into(),
+            label: "Krea 2 VAE (Qwen-Image)".into(),
+            detail: "Decodes Krea 2 latents into RGB images (works in Diffusers & ComfyUI naming).".into(),
+            append: false,
+            size_mb,
+        });
+    }
+
+    // 6. AnimateDiff motion adapter
+    if comp.tensors.keys().any(|k| k.contains(".motion_modules.")) {
+        return Some(DiscoveredModelFile {
+            path: path_str,
+            name,
+            setting_key: Some("image.motion_adapter".into()),
+            category: "video".into(),
+            family: "sd".into(),
+            label: "AnimateDiff motion adapter".into(),
+            detail: "Adds temporal motion for SD 1.5 / SDXL video mode.".into(),
+            append: false,
+            size_mb,
+        });
+    }
+
+    // 7. Standalone 2D SD / SDXL VAE (4 latent channels — checkpoints already bundle one)
+    if comp.has("encoder.conv_in.weight")
+        && comp.has("decoder.conv_in.weight")
+        && comp.shape("decoder.conv_in.weight").is_some_and(|s| s.len() == 4 && s[1] == 4)
+    {
+        return Some(DiscoveredModelFile {
+            path: path_str,
+            name,
+            setting_key: None,
+            category: "other".into(),
+            family: "sd".into(),
+            label: "SD / SDXL standalone VAE".into(),
+            detail: "4-channel 2D VAE (SD 1.5 & SDXL checkpoints already include their own VAE).".into(),
+            append: false,
+            size_mb,
+        });
     }
 
     // 7. Flux standalone companion weights (AE VAE, T5-XXL, CLIP-L)
@@ -713,6 +755,40 @@ mod tests {
             ],
         );
 
+        // SDXL checkpoint containing embedded 2D `first_stage_model.*` VAE with
+        // 4D `quant_conv.weight` — must classify as SDXL checkpoint, NOT Krea 2 VAE!
+        write_st(
+            &dir.join("sdxl_base.safetensors"),
+            &[
+                ("model.diffusion_model.label_emb.0.0.weight", vec![2, 2]),
+                ("conditioner.embedders.1.model.token_embedding.weight", vec![2, 2]),
+                ("first_stage_model.encoder.conv_in.weight", vec![2, 3, 3, 3]),
+                ("first_stage_model.decoder.conv_in.weight", vec![2, 4, 3, 3]),
+                ("first_stage_model.quant_conv.weight", vec![8, 8, 1, 1]),
+                ("first_stage_model.encoder.norm_out.weight", vec![2]),
+            ],
+        );
+
+        // Standalone 2D SDXL VAE — must NOT match Krea 2 VAE!
+        write_st(
+            &dir.join("sdxl_vae.safetensors"),
+            &[
+                ("encoder.conv_in.weight", vec![2, 3, 3, 3]),
+                ("decoder.conv_in.weight", vec![2, 4, 3, 3]),
+                ("quant_conv.weight", vec![8, 8, 1, 1]),
+                ("encoder.norm_out.weight", vec![2]),
+            ],
+        );
+
+        // Qwen3-8B chat LLM (hidden_size=4096) — must NOT match Krea 2's 4B (2560) text encoder!
+        write_st(
+            &dir.join("qwen3_8b.safetensors"),
+            &[
+                ("model.embed_tokens.weight", vec![2, 4096]),
+                ("model.layers.0.self_attn.q_proj.weight", vec![2, 4096]),
+            ],
+        );
+
         // Standalone Qwen3-VL text encoder
         write_st(
             &dir.join("qwen_3_4b.safetensors"),
@@ -742,6 +818,12 @@ mod tests {
 
         assert_eq!(by_name("qwen_image_vae.safetensors").setting_key.as_deref(), Some("image.krea2_vae"));
         assert_eq!(by_name("ae.safetensors").setting_key.as_deref(), Some("image.flux_vae"));
+        assert_eq!(by_name("sdxl_base.safetensors").setting_key.as_deref(), Some("image.checkpoint"));
+        assert_eq!(by_name("sdxl_base.safetensors").family, "sdxl");
+        assert_eq!(by_name("sdxl_vae.safetensors").setting_key, None);
+        assert!(by_name("sdxl_vae.safetensors").label.contains("SD / SDXL"));
+        assert_eq!(by_name("qwen3_8b.safetensors").setting_key, None);
+        assert!(by_name("qwen3_8b.safetensors").label.contains("not 4B"));
         assert_eq!(by_name("qwen_3_4b.safetensors").setting_key.as_deref(), Some("image.krea2_text_encoder"));
         assert_eq!(by_name("qwen_tokenizer.json").setting_key.as_deref(), Some("image.krea2_tokenizer"));
 

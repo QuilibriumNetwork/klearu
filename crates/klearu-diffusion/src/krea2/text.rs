@@ -323,60 +323,13 @@ mod gpu_encoder {
 
     /// One Qwen3-VL decoder layer with fully causal attention on the GPU.
     ///
-    /// HiDream's `GpuDecoderLayer::forward` serves a hybrid mask — causal text
-    /// rows recomputed on the CPU after a bidirectional SDPA — which is exact
-    /// here too (`txt_len = seq`), but its scalar per-row loop is O(n²) per
-    /// layer: ~1 s at 62 tokens, tens of seconds at the 546-token maximum.
-    /// This reuses that layer's weights and runs the attention through the
-    /// causal flash kernel instead.
+    /// Delegates to `GpuDecoderLayer::forward_causal`, which uses the fused
+    /// QKV / Gate+Up projections, out-of-place RMSNorm, and causal GQA flash
+    /// attention directly on the GPU.
     fn causal_layer_forward(
         layer: &GpuDecoderLayer, hidden: &mut GpuTensor, n: usize, cos: &metal::Buffer, sin: &metal::Buffer,
     ) {
-        use crate::metal_backend::{
-            begin_batch, eadd_f16_gpu, flash_attention_causal_metal, flash_attention_gqa_f16_gpu,
-            gqa_repeat_f16_gpu, permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu,
-            rms_norm_f16_gpu, rope_apply_f16_gpu, AttentionMask,
-        };
-        let a = &layer.self_attn;
-        let (nh, nkv, dh) = (a.num_heads, a.num_kv_heads, a.head_dim);
-        let scale = 1.0 / (dh as f32).sqrt();
-
-        let mut normed = hidden.clone_data();
-        rms_norm_f16_gpu(&mut normed, &layer.input_ln_buf, n, layer.hidden, layer.rms_eps);
-        let mut q = a.q_proj.forward(&normed, n);
-        let mut k = a.k_proj.forward(&normed, n);
-        let v = a.v_proj.forward(&normed, n);
-        rms_norm_f16_gpu(&mut q, &a.q_norm_buf, n * nh, dh, a.rms_eps);
-        rms_norm_f16_gpu(&mut k, &a.k_norm_buf, n * nkv, dh, a.rms_eps);
-        rope_apply_f16_gpu(&mut q, cos, sin, n, nh, dh);
-        rope_apply_f16_gpu(&mut k, cos, sin, n, nkv, dh);
-
-        let qh = permute_lh_to_hl_f16_gpu(&q, 1, n, nh, dh);
-        let kh0 = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh);
-        let vh0 = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
-        let mut oh = GpuTensor::new_f16(vec![nh * n * dh]);
-        if !flash_attention_gqa_f16_gpu(
-            &qh, &kh0, &vh0, &mut oh, 1, nh, nkv, n, n, n, dh, scale, AttentionMask::Causal,
-        ) {
-            // Fallback for unsupported head dims.
-            let mut kh = GpuTensor::new_f16(vec![nh * n * dh]);
-            let mut vh = GpuTensor::new_f16(vec![nh * n * dh]);
-            gqa_repeat_f16_gpu(&kh0, &mut kh, nh / nkv, n * dh);
-            gqa_repeat_f16_gpu(&vh0, &mut vh, nh / nkv, n * dh);
-            let (qf, kf, vf) = (qh.download_to_f32(), kh.download_to_f32(), vh.download_to_f32());
-            let mut of = vec![0.0_f32; nh * n * dh];
-            flash_attention_causal_metal(&qf, &kf, &vf, &mut of, 1, nh, n, n, dh, scale);
-            oh = GpuTensor::upload_f32_as_f16(vec![nh * n * dh], &of);
-            begin_batch();
-        }
-        let ctx = permute_hl_to_lh_f16_gpu(&oh, 1, n, nh, dh);
-        let attn = a.o_proj.forward(&ctx, n);
-        eadd_f16_gpu(hidden, &attn);
-
-        let mut normed2 = hidden.clone_data();
-        rms_norm_f16_gpu(&mut normed2, &layer.post_ln_buf, n, layer.hidden, layer.rms_eps);
-        let mlp = layer.mlp.forward(&normed2, n);
-        eadd_f16_gpu(hidden, &mlp);
+        layer.forward_causal(hidden, n, cos, sin);
     }
 
     /// Parse `text_config` from a Qwen3-VL `config.json`, accepting both the

@@ -729,12 +729,21 @@ pub fn generate(
         (text_emb.clone(), pooled_g.clone(), 1usize)
     };
     let _ = n_batch;
-    residents.unet.precompute_text_kv(&text_emb_run, text_seq_cond);
-    // Also warm the GPU-resident KV cache so the GPU forward path can
-    // skip per-step K/V matmuls (matching what sd_generate does inline).
+    // Warm only the KV cache used by the active execution backend: on GPU
+    // residence (unless KLEARU_DISABLE_GPU_TRANSFORMER falls back to CPU),
+    // skip the redundant CPU precompute (saves ~140 large fp32 matmuls + RAM).
     #[cfg(feature = "metal")]
     if residents.gpu_residence {
         residents.unet.precompute_text_kv_gpu(&text_emb_run, text_seq_cond);
+        if crate::unet::transformer_2d::disable_gpu_transformer() {
+            residents.unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+        }
+    } else {
+        residents.unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+    }
+    #[cfg(not(feature = "metal"))]
+    {
+        residents.unet.precompute_text_kv(&text_emb_run, text_seq_cond);
     }
 
     let single_latent_floats = latent_c * latent_h * latent_w;
@@ -1190,14 +1199,14 @@ pub fn generate_video(
     };
 
     // KV cache: GPU unified path processes n = cfg_batch * nf samples
-    // simultaneously, so precompute for the full batch size.
+    // simultaneously, so precompute only the active backend's cache.
     #[cfg(feature = "metal")]
     if residents.gpu_residence {
-        residents.unet.precompute_text_kv(&text_emb_full, text_seq);
         residents.unet.precompute_text_kv_gpu(&text_emb_full, text_seq);
-    }
-    #[cfg(feature = "metal")]
-    if !residents.gpu_residence {
+        if crate::unet::transformer_2d::disable_gpu_transformer() {
+            residents.unet.precompute_text_kv(&text_emb_full, text_seq);
+        }
+    } else {
         residents.unet.precompute_text_kv(&text_emb_full, text_seq);
     }
     #[cfg(not(feature = "metal"))]

@@ -181,9 +181,14 @@ impl SingleFileLoader {
                     // (ComfyUI / A1111 / Civitai) packagings; the loader
                     // strips it during the mapping pass.
                     SDFormat::Flux
-                } else if raw_tensors.contains_key("conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight") {
+                } else if raw_tensors.contains_key("conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight")
+                    || raw_tensors.contains_key("model.diffusion_model.label_emb.0.0.weight")
+                {
                     SDFormat::Sdxl
-                } else if raw_tensors.contains_key("cond_stage_model.transformer.text_model.encoder.layers.0.self_attn.q_proj.weight") {
+                } else if raw_tensors.contains_key("cond_stage_model.transformer.text_model.encoder.layers.0.self_attn.q_proj.weight")
+                    || (raw_tensors.contains_key("model.diffusion_model.input_blocks.0.0.weight")
+                        && raw_tensors.contains_key("first_stage_model.encoder.conv_in.weight"))
+                {
                     SDFormat::Sd15
                 } else {
                     SDFormat::Unknown

@@ -216,11 +216,17 @@ impl WanRunner {
             opts.seed,
         );
 
+        let teacache_thresh = std::env::var("KLEARU_WAN_TEACACHE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         let cfg = WanGenConfig {
             num_steps: opts.steps,
             flow_shift: self.flow_shift,
             guidance_scale: opts.guidance_scale,
             cfg_interval: opts.cfg_interval,
+            teacache_thresh,
         };
         let t0 = std::time::Instant::now();
         let mut aborted = false;

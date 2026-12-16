@@ -273,6 +273,167 @@ mod gpu {
         println!("text head (dh=128, 12 taps) cos={c:.6}");
         assert!(c > 0.999, "text head cos {c}");
     }
+
+    /// Batched CFG (`groups = 2`) must match two separate `forward` calls for
+    /// both equal (`n_txt_c == n_txt_u`) and unequal (`n_txt_c != n_txt_u`)
+    /// prompt lengths, including when contexts have different padded lengths
+    /// and under head-split FlashAttention.
+    #[test]
+    fn forward_cfg_matches_separate_forwards() {
+        let cfg = Krea2Config::tiny();
+        let comp = synth_checkpoint(&cfg, 31);
+        let gpu = GpuKrea2Transformer::load(cfg.clone(), &comp, |_, _| {}).unwrap();
+        let d = cfg.hidden();
+        let (gh, gw) = (6, 5);
+        let mut rng = Lcg(37);
+        let img = rng.vec(gh * gw * cfg.in_channels, 1.0);
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+
+        // (label, n_txt_c, n_txt_u, pre_pad_equal)
+        let cases = [
+            ("equal_len", 7usize, 7usize, true),
+            ("unequal_pre_padded", 13usize, 3usize, true),
+            ("unequal_unpadded", 13usize, 3usize, false),
+        ];
+
+        for (label, nc, nu, pre_pad) in cases {
+            let txt_c = rng.vec(nc * d, 3.0);
+            let txt_u = rng.vec(nu * d, 3.0);
+            let pad_c = if pre_pad { nc.max(nu) } else { nc };
+            let pad_u = if pre_pad { nc.max(nu) } else { nu };
+            let ctx_c = gpu.prepare(&txt_c, (gh, gw), pad_c);
+            let ctx_u = gpu.prepare(&txt_u, (gh, gw), pad_u);
+
+            for t in [0.95_f32, 0.35] {
+                let want_c = gpu.forward(&img, t, &ctx_c);
+                let want_u = gpu.forward(&img, t, &ctx_u);
+                let (got_c, got_u) = gpu.forward_cfg(&img, t, &ctx_c, &ctx_u);
+
+                let cc = cos_sim(&want_c, &got_c);
+                let cu = cos_sim(&want_u, &got_u);
+                let dc = max_diff(&want_c, &got_c);
+                let du = max_diff(&want_u, &got_u);
+                let delta_want: Vec<f32> = want_c.iter().zip(&want_u).map(|(a, b)| a - b).collect();
+                let delta_got: Vec<f32> = got_c.iter().zip(&got_u).map(|(a, b)| a - b).collect();
+                let c_delta = cos_sim(&delta_want, &delta_got);
+                let sep = max_diff(&got_c, &got_u);
+                println!(
+                    "{label} t={t}: cond cos={cc:.7} max|Δ|={dc:.5}, uncond cos={cu:.7} max|Δ|={du:.5}, guidance-delta cos={c_delta:.6} sep={sep:.5}"
+                );
+                assert!(got_c.iter().all(|v| v.is_finite()));
+                assert!(got_u.iter().all(|v| v.is_finite()));
+                assert!(cc >= 0.9999 && dc < 0.05, "{label} t={t}: cond diverged cos={cc} max|Δ|={dc}");
+                assert!(cu >= 0.9999 && du < 0.05, "{label} t={t}: uncond diverged cos={cu} max|Δ|={du}");
+                assert!(sep > 1e-4 && c_delta >= 0.999, "{label} t={t}: CFG guidance delta diverged (sep={sep}, cos={c_delta})");
+            }
+        }
+
+        // Also exercise head-chunked FlashAttention with groups = 2 (both equal and unequal).
+        let txt_c = rng.vec(11 * d, 3.0);
+        let txt_u_eq = rng.vec(11 * d, 3.0);
+        let txt_u_ne = rng.vec(4 * d, 3.0);
+        let ctx_c = gpu.prepare(&txt_c, (gh, gw), 11);
+        let ctx_u_eq = gpu.prepare(&txt_u_eq, (gh, gw), 11);
+        let ctx_u_ne = gpu.prepare(&txt_u_ne, (gh, gw), 11);
+        let ref_eq = gpu.forward_cfg(&img, 0.6, &ctx_c, &ctx_u_eq);
+        let ref_ne = gpu.forward_cfg(&img, 0.6, &ctx_c, &ctx_u_ne);
+        let cfg_eq = gpu.prepare_cfg(&ctx_c, &ctx_u_eq);
+        let cfg_ne = gpu.prepare_cfg(&ctx_c, &ctx_u_ne);
+        let img_clone = img.clone();
+        let (split_eq, split_ne) = std::thread::spawn(move || {
+            std::env::set_var("KLEARU_KREA2_ATTN_FLOPS", "1");
+            let a = gpu.forward_cfg_prepared(&img_clone, 0.6, &cfg_eq);
+            let b = gpu.forward_cfg_prepared(&img_clone, 0.6, &cfg_ne);
+            std::env::remove_var("KLEARU_KREA2_ATTN_FLOPS");
+            (a, b)
+        })
+        .join()
+        .unwrap();
+        assert!(cos_sim(&ref_eq.0, &split_eq.0) >= 0.99999);
+        assert!(cos_sim(&ref_eq.1, &split_eq.1) >= 0.99999);
+        assert!(cos_sim(&ref_ne.0, &split_ne.0) >= 0.99999);
+        assert!(cos_sim(&ref_ne.1, &split_ne.1) >= 0.99999);
+    }
+
+    /// Opt-in TeaCache skips interior blocks when `temb` changes less than the
+    /// threshold, always runs step 0 and the final step, refreshes on large
+    /// timestep jumps, and works for both single-branch and batched CFG.
+    #[test]
+    fn teacache_reuses_residual_for_single_and_cfg() {
+        use crate::krea2::gpu::Krea2TeaCache;
+        if std::env::var_os("KLEARU_KREA2_TEACACHE").is_none() {
+            assert!(Krea2TeaCache::from_env().is_none());
+        }
+
+        let cfg = Krea2Config::tiny();
+        let comp = synth_checkpoint(&cfg, 41);
+        let gpu = GpuKrea2Transformer::load(cfg.clone(), &comp, |_, _| {}).unwrap();
+        let d = cfg.hidden();
+        let (gh, gw) = (4, 4);
+        let mut rng = Lcg(43);
+        let img = rng.vec(gh * gw * cfg.in_channels, 1.0);
+        let txt_c = rng.vec(9 * d, 2.0);
+        let txt_u = rng.vec(4 * d, 2.0);
+        let ctx_c = gpu.prepare(&txt_c, (gh, gw), 9);
+        let ctx_u = gpu.prepare(&txt_u, (gh, gw), 9);
+        let cfg_ctx = gpu.prepare_cfg(&ctx_c, &ctx_u);
+
+        // On random (untrained) TimeEmbed weights, sinusoidal phase scales by
+        // 1000*t, so Δt = 1e-4 gives a small rel-L1 delta (~0.05) while Δt = 0.2
+        // forces a cache miss. Final step uses Δt = 5e-5 to verify can_skip=false.
+        let ts = [0.90_f32, 0.8999, 0.70, 0.6999, 0.69985];
+        let n_steps = ts.len();
+
+        // Single-branch TeaCache
+        let mut tc_single = Krea2TeaCache::new(0.20);
+        for (i, &t) in ts.iter().enumerate() {
+            let can_skip = i > 0 && i + 1 < n_steps;
+            let hits_before = tc_single.hits;
+            let got = gpu.forward_with_cache(&img, t, &ctx_c, Some(&mut tc_single), can_skip);
+            assert!(got.iter().all(|v| v.is_finite()));
+            let hit = tc_single.hits > hits_before;
+            match i {
+                0 | 2 | 4 => assert!(!hit, "single step {i} (t={t}) should miss"),
+                1 | 3 => {
+                    assert!(hit, "single step {i} (t={t}) should hit TeaCache");
+                    let exact = gpu.forward(&img, t, &ctx_c);
+                    let c = cos_sim(&got, &exact);
+                    println!("single teacache hit step {i} cos={c:.6}");
+                    assert!(c > 0.99, "single teacache output drifted at step {i}: cos={c}");
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(tc_single.total, n_steps);
+        assert_eq!(tc_single.hits, 2);
+
+        // Batched CFG TeaCache
+        let mut tc_cfg = Krea2TeaCache::new(0.20);
+        for (i, &t) in ts.iter().enumerate() {
+            let can_skip = i > 0 && i + 1 < n_steps;
+            let hits_before = tc_cfg.hits;
+            let (gc, gu) = gpu.forward_cfg_prepared_with_cache(&img, t, &cfg_ctx, Some(&mut tc_cfg), can_skip);
+            assert!(gc.iter().all(|v| v.is_finite()) && gu.iter().all(|v| v.is_finite()));
+            let hit = tc_cfg.hits > hits_before;
+            match i {
+                0 | 2 | 4 => assert!(!hit, "cfg step {i} (t={t}) should miss"),
+                1 | 3 => {
+                    assert!(hit, "cfg step {i} (t={t}) should hit TeaCache");
+                    let (ec, eu) = gpu.forward_cfg_prepared(&img, t, &cfg_ctx);
+                    let cc = cos_sim(&gc, &ec);
+                    let cu = cos_sim(&gu, &eu);
+                    println!("cfg teacache hit step {i} cond cos={cc:.6}, uncond cos={cu:.6}");
+                    assert!(cc > 0.99 && cu > 0.99, "cfg teacache drifted at step {i}: {cc}, {cu}");
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(tc_cfg.total, n_steps);
+        assert_eq!(tc_cfg.hits, 2);
+    }
 }
 
 /// Checks against tensors dumped by `scripts/dump_krea2_reference.py`.

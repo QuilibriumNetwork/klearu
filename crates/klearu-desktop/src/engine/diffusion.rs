@@ -74,6 +74,10 @@ pub struct DiffusionConfig {
     /// Load Qwen3-VL on demand and drop it before denoising (~7 GB less peak RAM).
     #[serde(default)]
     pub krea2_offload_text_encoder: bool,
+    /// Snap HiDream-O1 requests up to its 2048²-native resolution (~4× slower,
+    /// sharper detail). When false, honors the requested width/height directly.
+    #[serde(default)]
+    pub hidream_snap_2048: bool,
     /// Output directory. Defaults to `~/.klearu/images/`.
     pub output_dir: Option<PathBuf>,
     /// Path to an AnimateDiff motion adapter `.safetensors` for video
@@ -116,6 +120,7 @@ impl DiffusionConfig {
             krea2_loras: get("image.krea2_loras"),
             krea2_variant: get("image.krea2_variant"),
             krea2_offload_text_encoder: get_bool("image.krea2_offload_text_encoder"),
+            hidream_snap_2048: get_bool("image.hidream_snap_2048"),
             output_dir: get("image.output_dir").map(PathBuf::from),
             motion_adapter: get("image.motion_adapter").map(PathBuf::from),
             wan_root: get("image.wan_root").map(PathBuf::from),
@@ -487,7 +492,7 @@ pub fn probe_checkpoint(cfg: &DiffusionConfig) -> CheckpointInfo {
     let family = if format == "safetensors" {
         klearu_diffusion::weight::SingleFileLoader::open(ck)
             .ok()
-            .map(|l| match l.metadata.architecture_variant() {
+            .map(|l| match l.variant {
                 klearu_diffusion::weight::SDFormat::Sd15 => "sd15",
                 klearu_diffusion::weight::SDFormat::Sdxl => "sdxl",
                 _ => "unknown",
@@ -1007,7 +1012,14 @@ impl DiffusionEngine {
         if klearu_diffusion::hidream::runner::is_hidream_dir(&checkpoint) {
             let signature = checkpoint.display().to_string();
             return self
-                .generate_hidream_in_process(checkpoint, signature, req, job_id, events)
+                .generate_hidream_in_process(
+                    checkpoint,
+                    signature,
+                    cfg.hidream_snap_2048,
+                    req,
+                    job_id,
+                    events,
+                )
                 .await;
         }
 
@@ -1179,6 +1191,7 @@ impl DiffusionEngine {
         &self,
         checkpoint: PathBuf,
         signature: String,
+        snap_resolution: bool,
         req: InProcessRequest,
         job_id: u64,
         events: mpsc::UnboundedSender<GenEvent>,
@@ -1221,9 +1234,8 @@ impl DiffusionEngine {
                 mask_bytes: req.mask_bytes,
                 strength: req.strength,
                 ref_image_bytes: req.ref_image_bytes,
-                // Snap to the model's 2048²-native resolution for sharp output
-                // (the 1024² request above only sets the square aspect ratio).
-                snap_resolution: true,
+                // Optional snap to the model's 2048²-native resolution (~4× slower).
+                snap_resolution,
             };
             let t0 = std::time::Instant::now();
             let img = runner

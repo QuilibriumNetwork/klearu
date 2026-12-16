@@ -391,10 +391,10 @@ fn detect_qwen_vae(comp: &ComponentTensors) -> Option<(&'static str, bool)> {
     for prefix in QWEN_VAE_PREFIXES {
         let diff_enc = format!("{prefix}encoder.conv_in.weight");
         let diff_dec = format!("{prefix}decoder.conv_in.weight");
-        // Require a Wan/Qwen 3D VAE signal (RMSNorm `.gamma`, `quant_conv`, or
-        // 5D conv kernel) so 2D VAEs like Flux `ae.safetensors` never match.
+        // Require a Wan/Qwen 3D VAE signal (RMSNorm `.gamma` or 5D causal 3D
+        // conv kernel) so 2D VAEs like SD 1.5 / SDXL (`first_stage_model.*`
+        // with 4D `quant_conv.weight`) and Flux (`ae.safetensors`) never match.
         let is_wan_vae = comp.has(&format!("{prefix}encoder.norm_out.gamma"))
-            || comp.has(&format!("{prefix}quant_conv.weight"))
             || comp.shape(&diff_enc).is_some_and(|s| s.len() == 5);
         if comp.has(&diff_enc) && comp.has(&diff_dec) && is_wan_vae {
             return Some((prefix, false));

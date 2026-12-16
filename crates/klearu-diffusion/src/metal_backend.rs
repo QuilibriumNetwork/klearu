@@ -4538,6 +4538,444 @@ kernel void sgemm_bf16_btrans(
     (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)align_ok;
     (void)tgid; (void)ntg; (void)tid; (void)sgid;
 }
+
+// ============================================================================
+// Shared fused kernels for HiDream, Wan 2.2, Krea 2, and SDXL
+// ============================================================================
+
+// Out-of-place RMSNorm (bf16 & half): eliminates clone_data() before RMSNorm.
+template <typename T>
+inline void rms_norm_out_impl(
+    const device T* src,
+    device T*       dst,
+    const device T* weight,
+    uint            dim,
+    float           eps,
+    threadgroup float* partial,
+    uint            row,
+    uint            tid,
+    uint            tpg,
+    uint            lane,
+    uint            sg
+) {
+    ulong base = ulong(row) * dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(src[base + i]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt(partial[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += tpg) {
+        dst[base + i] = T(float(src[base + i]) * inv * float(weight[i]));
+    }
+}
+
+kernel void rms_norm_f16_out(
+    const device bfloat* src    [[buffer(0)]],
+    device bfloat*       dst    [[buffer(1)]],
+    const device bfloat* weight [[buffer(2)]],
+    constant uint&       dim    [[buffer(3)]],
+    constant float&      eps    [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_out_impl<bfloat>(src, dst, weight, dim, eps, partial, row, tid, tpg, lane, sg);
+}
+
+kernel void rms_norm_h16_out(
+    const device half* src    [[buffer(0)]],
+    device half*       dst    [[buffer(1)]],
+    const device half* weight [[buffer(2)]],
+    constant uint&     dim    [[buffer(3)]],
+    constant float&    eps    [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_out_impl<half>(src, dst, weight, dim, eps, partial, row, tid, tpg, lane, sg);
+}
+
+// Fused out-of-place RMSNorm(f32 weight) + row modulation:
+//   dst[r, i] = (src[r, i] * rsqrt(mean(src^2)+eps) * weight[i]) * (1 + scale) + shift
+// Replaces clone_data() + rms_norm_wf32 + modulate_rows (3 passes -> 1 pass).
+template <typename T>
+inline void rms_norm_wf32_modulate_out_impl(
+    const device T*     src,
+    device T*           dst,
+    const device float* weight,
+    const device T*     table,
+    const device T*     temb,
+    uint                dim,
+    float               eps,
+    uint                temb_str,
+    uint                scale_i,
+    uint                shift_i,
+    threadgroup float*  partial,
+    uint                row,
+    uint                tid,
+    uint                tpg,
+    uint                lane,
+    uint                sg
+) {
+    ulong base = ulong(row) * dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(src[base + i]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt(partial[0] / float(dim) + eps);
+    ulong tbase = ulong(row) * temb_str;
+    uint s_off = scale_i * dim;
+    uint h_off = shift_i * dim;
+    for (uint i = tid; i < dim; i += tpg) {
+        float normed = float(src[base + i]) * inv * weight[i];
+        float scale = float(table[s_off + i]) + float(temb[tbase + s_off + i]);
+        float shift = float(table[h_off + i]) + float(temb[tbase + h_off + i]);
+        dst[base + i] = T(normed * (1.0f + scale) + shift);
+    }
+}
+
+kernel void rms_norm_wf32_modulate_f16_out(
+    const device bfloat* src      [[buffer(0)]],
+    device bfloat*       dst      [[buffer(1)]],
+    const device float*  weight   [[buffer(2)]],
+    const device bfloat* table    [[buffer(3)]],
+    const device bfloat* temb     [[buffer(4)]],
+    constant uint&       dim      [[buffer(5)]],
+    constant float&      eps      [[buffer(6)]],
+    constant uint&       temb_str [[buffer(7)]],
+    constant uint&       scale_i  [[buffer(8)]],
+    constant uint&       shift_i  [[buffer(9)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_wf32_modulate_out_impl<bfloat>(
+        src, dst, weight, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+kernel void rms_norm_wf32_modulate_h16_out(
+    const device half*  src      [[buffer(0)]],
+    device half*        dst      [[buffer(1)]],
+    const device float* weight   [[buffer(2)]],
+    const device half*  table    [[buffer(3)]],
+    const device half*  temb     [[buffer(4)]],
+    constant uint&      dim      [[buffer(5)]],
+    constant float&     eps      [[buffer(6)]],
+    constant uint&      temb_str [[buffer(7)]],
+    constant uint&      scale_i  [[buffer(8)]],
+    constant uint&      shift_i  [[buffer(9)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_wf32_modulate_out_impl<half>(
+        src, dst, weight, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+// Fused out-of-place non-affine LayerNorm + row modulation (Wan 2.2 blocks):
+//   dst[r, i] = ((src[r, i] - mean) * inv_std) * (1 + scale) + shift
+// Replaces layer_norm_f16_gpu_out + modulate_rows_f16_gpu (2 full passes -> 1 pass).
+template <typename T>
+inline void layer_norm_modulate_out_impl(
+    const device T* src,
+    device T*       dst,
+    const device T* table,
+    const device T* temb,
+    uint            dim,
+    float           eps,
+    uint            temb_str,
+    uint            scale_i,
+    uint            shift_i,
+    threadgroup float* partial,
+    uint            row,
+    uint            tid,
+    uint            tpg,
+    uint            lane,
+    uint            sg
+) {
+    ulong base = ulong(row) * dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) sum += float(src[base + i]);
+    sum = simd_sum(sum);
+    if (lane == 0) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = partial[0] / float(dim);
+
+    float var = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float d = float(src[base + i]) - mean;
+        var += d * d;
+    }
+    var = simd_sum(var);
+    if (lane == 0) partial[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = rsqrt(partial[0] / float(dim) + eps);
+
+    ulong tbase = ulong(row) * temb_str;
+    uint s_off = scale_i * dim;
+    uint h_off = shift_i * dim;
+    for (uint i = tid; i < dim; i += tpg) {
+        float normed = (float(src[base + i]) - mean) * inv_std;
+        float scale = float(table[s_off + i]) + float(temb[tbase + s_off + i]);
+        float shift = float(table[h_off + i]) + float(temb[tbase + h_off + i]);
+        dst[base + i] = T(normed * (1.0f + scale) + shift);
+    }
+}
+
+kernel void layer_norm_modulate_f16_out(
+    const device bfloat* src      [[buffer(0)]],
+    device bfloat*       dst      [[buffer(1)]],
+    const device bfloat* table    [[buffer(2)]],
+    const device bfloat* temb     [[buffer(3)]],
+    constant uint&       dim      [[buffer(4)]],
+    constant float&      eps      [[buffer(5)]],
+    constant uint&       temb_str [[buffer(6)]],
+    constant uint&       scale_i  [[buffer(7)]],
+    constant uint&       shift_i  [[buffer(8)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    layer_norm_modulate_out_impl<bfloat>(
+        src, dst, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+kernel void layer_norm_modulate_h16_out(
+    const device half* src      [[buffer(0)]],
+    device half*       dst      [[buffer(1)]],
+    const device half* table    [[buffer(2)]],
+    const device half* temb     [[buffer(3)]],
+    constant uint&     dim      [[buffer(4)]],
+    constant float&    eps      [[buffer(5)]],
+    constant uint&     temb_str [[buffer(6)]],
+    constant uint&     scale_i  [[buffer(7)]],
+    constant uint&     shift_i  [[buffer(8)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    layer_norm_modulate_out_impl<half>(
+        src, dst, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+// Fused SwiGLU split: input [n_rows, 2*hidden] ([gate | up]) -> out [n_rows, hidden]
+// out[r, j] = silu(in[r, j]) * in[r, hidden + j].
+kernel void swiglu_split_f16(
+    const device bfloat* in_buf [[buffer(0)]],
+    device bfloat*       out    [[buffer(1)]],
+    constant uint&       hidden [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong r = ulong(gid) / hidden;
+    ulong j = ulong(gid) % hidden;
+    ulong base = r * (ulong(hidden) * 2u);
+    float g = float(in_buf[base + j]);
+    float u = float(in_buf[base + hidden + j]);
+    out[gid] = bfloat((g / (1.0f + exp(-g))) * u);
+}
+
+kernel void swiglu_split_h16(
+    const device half* in_buf [[buffer(0)]],
+    device half*       out    [[buffer(1)]],
+    constant uint&     hidden [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong r = ulong(gid) / hidden;
+    ulong j = ulong(gid) % hidden;
+    ulong base = r * (ulong(hidden) * 2u);
+    float g = float(in_buf[base + j]);
+    float u = float(in_buf[base + hidden + j]);
+    out[gid] = half((g / (1.0f + exp(-g))) * u);
+}
+
+// Single-dispatch 3-way column split [rows, ca + cb + cc] -> a[rows, ca], b[rows, cb], c[rows, cc].
+// Works on both bfloat and half (raw 16-bit elements).
+kernel void split_3_u16(
+    const device ushort* src [[buffer(0)]],
+    device ushort*       a   [[buffer(1)]],
+    device ushort*       b   [[buffer(2)]],
+    device ushort*       c   [[buffer(3)]],
+    constant uint&       ca  [[buffer(4)]],
+    constant uint&       cb  [[buffer(5)]],
+    constant uint&       cc  [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = ca + cb + cc;
+    ulong row = ulong(gid) / total;
+    uint col = uint(ulong(gid) % total);
+    ushort v = src[gid];
+    if (col < ca) {
+        a[row * ca + col] = v;
+    } else if (col < ca + cb) {
+        b[row * cb + (col - ca)] = v;
+    } else {
+        c[row * cc + (col - ca - cb)] = v;
+    }
+}
+
+// Single-dispatch 4-way column split [rows, ca + cb + cc + cd] -> a, b, c, d.
+kernel void split_4_u16(
+    const device ushort* src [[buffer(0)]],
+    device ushort*       a   [[buffer(1)]],
+    device ushort*       b   [[buffer(2)]],
+    device ushort*       c   [[buffer(3)]],
+    device ushort*       d   [[buffer(4)]],
+    constant uint&       ca  [[buffer(5)]],
+    constant uint&       cb  [[buffer(6)]],
+    constant uint&       cc  [[buffer(7)]],
+    constant uint&       cd  [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = ca + cb + cc + cd;
+    ulong row = ulong(gid) / total;
+    uint col = uint(ulong(gid) % total);
+    ushort v = src[gid];
+    if (col < ca) {
+        a[row * ca + col] = v;
+    } else if (col < ca + cb) {
+        b[row * cb + (col - ca)] = v;
+    } else if (col < ca + cb + cc) {
+        c[row * cc + (col - ca - cb)] = v;
+    } else {
+        d[row * cd + (col - ca - cb - cc)] = v;
+    }
+}
+
+// Single-dispatch per-head sequence concatenation:
+//   prefix [h, l_pre, dh] ++ suffix [h, l_suf, dh] -> out [h, l_pre + l_suf, dh]
+kernel void concat_seq_hl_u16(
+    const device ushort* pre [[buffer(0)]],
+    const device ushort* suf [[buffer(1)]],
+    device ushort*       out [[buffer(2)]],
+    constant uint&       l_pre [[buffer(3)]],
+    constant uint&       l_suf [[buffer(4)]],
+    constant uint&       dh    [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint l_tot = l_pre + l_suf;
+    uint elem = gid % dh;
+    ulong tok = ulong(gid) / dh;
+    uint t = uint(tok % l_tot);
+    ulong h = tok / l_tot;
+    if (t < l_pre) {
+        out[gid] = pre[(h * l_pre + t) * dh + elem];
+    } else {
+        out[gid] = suf[(h * l_suf + (t - l_pre)) * dh + elem];
+    }
+}
+
+// Batched im2col producing row-major [N * H_out * W_out, C_in * kH * kW]
+// so a single sgemm_a_btrans computes Conv2d across all batches (e.g. N=2 CFG)
+// reading conv weights once instead of N times.
+kernel void im2col_batched_nhwc_f16(
+    const device bfloat* inp   [[buffer(0)]],  // [N, C_in, H_in, W_in]
+    device bfloat*       col   [[buffer(1)]],  // [N * H_out * W_out, C_in * kH * kW]
+    constant uint&       c_in  [[buffer(2)]],
+    constant uint&       h_in  [[buffer(3)]],
+    constant uint&       w_in  [[buffer(4)]],
+    constant uint&       kh    [[buffer(5)]],
+    constant uint&       kw    [[buffer(6)]],
+    constant uint&       stride [[buffer(7)]],
+    constant uint&       pad   [[buffer(8)]],
+    constant uint&       h_out [[buffer(9)]],
+    constant uint&       w_out [[buffer(10)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint kk = c_in * kh * kw;
+    uint hw_out = h_out * w_out;
+    uint col_idx = gid % kk;
+    ulong row_idx = ulong(gid) / kk;
+    uint n_idx = uint(row_idx / hw_out);
+    uint spatial = uint(row_idx % hw_out);
+    uint oh = spatial / w_out;
+    uint ow = spatial % w_out;
+    uint kh_kw = kh * kw;
+    uint ci = col_idx / kh_kw;
+    uint kpos = col_idx % kh_kw;
+    uint ky = kpos / kw;
+    uint kx = kpos % kw;
+    int ih = int(oh * stride + ky) - int(pad);
+    int iw = int(ow * stride + kx) - int(pad);
+    if (ih >= 0 && ih < int(h_in) && iw >= 0 && iw < int(w_in)) {
+        ulong src_off = ((ulong(n_idx) * c_in + ci) * h_in + uint(ih)) * w_in + uint(iw);
+        col[gid] = inp[src_off];
+    } else {
+        col[gid] = bfloat(0.0f);
+    }
+}
+
+// Fused NHWC -> NCHW + optional per-channel bias:
+//   src [N, HW, C] -> dst [N, C, HW], dst[n, c, j] = src[n, j, c] + bias[c]
+kernel void nhwc_to_nchw_bias_f16(
+    const device bfloat* src  [[buffer(0)]],
+    device bfloat*       dst  [[buffer(1)]],
+    const device bfloat* bias [[buffer(2)]],
+    constant uint&       c    [[buffer(3)]],
+    constant uint&       hw   [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint chw = c * hw;
+    uint ni = gid / chw;
+    uint pos = gid % chw;
+    uint ci = pos / hw;
+    uint j  = pos % hw;
+    ulong src_idx = (ulong(ni) * hw + j) * c + ci;
+    dst[gid] = bfloat(float(src[src_idx]) + float(bias[ci]));
+}
 "#;
 
 struct MetalBackend {
@@ -4679,6 +5117,20 @@ struct MetalBackend {
     gate_mul_f16_pipe: ComputePipelineState,
     slice_cols_f16_pipe: ComputePipelineState,
     copy_matrix_u16_pipe: ComputePipelineState,
+    // Shared fused optimization kernels (HiDream, Wan 2.2, Krea 2, SDXL).
+    rms_norm_f16_out_pipe: ComputePipelineState,
+    rms_norm_h16_out_pipe: ComputePipelineState,
+    rms_norm_wf32_modulate_f16_out_pipe: ComputePipelineState,
+    rms_norm_wf32_modulate_h16_out_pipe: ComputePipelineState,
+    layer_norm_modulate_f16_out_pipe: ComputePipelineState,
+    layer_norm_modulate_h16_out_pipe: ComputePipelineState,
+    swiglu_split_f16_pipe: ComputePipelineState,
+    swiglu_split_h16_pipe: ComputePipelineState,
+    split_3_u16_pipe: ComputePipelineState,
+    split_4_u16_pipe: ComputePipelineState,
+    concat_seq_hl_u16_pipe: ComputePipelineState,
+    im2col_batched_nhwc_f16_pipe: ComputePipelineState,
+    nhwc_to_nchw_bias_f16_pipe: ComputePipelineState,
 }
 
 unsafe impl Send for MetalBackend {}
@@ -4851,6 +5303,19 @@ fn get_metal() -> &'static MetalBackend {
             gate_mul_f16_pipe: make_pipe("gate_mul_f16"),
             slice_cols_f16_pipe: make_pipe("slice_cols_f16"),
             copy_matrix_u16_pipe: make_pipe("copy_matrix_u16"),
+            rms_norm_f16_out_pipe: make_pipe("rms_norm_f16_out"),
+            rms_norm_h16_out_pipe: make_pipe("rms_norm_h16_out"),
+            rms_norm_wf32_modulate_f16_out_pipe: make_pipe("rms_norm_wf32_modulate_f16_out"),
+            rms_norm_wf32_modulate_h16_out_pipe: make_pipe("rms_norm_wf32_modulate_h16_out"),
+            layer_norm_modulate_f16_out_pipe: make_pipe("layer_norm_modulate_f16_out"),
+            layer_norm_modulate_h16_out_pipe: make_pipe("layer_norm_modulate_h16_out"),
+            swiglu_split_f16_pipe: make_pipe("swiglu_split_f16"),
+            swiglu_split_h16_pipe: make_pipe("swiglu_split_h16"),
+            split_3_u16_pipe: make_pipe("split_3_u16"),
+            split_4_u16_pipe: make_pipe("split_4_u16"),
+            concat_seq_hl_u16_pipe: make_pipe("concat_seq_hl_u16"),
+            im2col_batched_nhwc_f16_pipe: make_pipe("im2col_batched_nhwc_f16"),
+            nhwc_to_nchw_bias_f16_pipe: make_pipe("nhwc_to_nchw_bias_f16"),
             device,
             queue,
         }
@@ -9958,6 +10423,327 @@ pub fn swiglu_f16_gpu(gate: &mut GpuTensor, up: &GpuTensor) {
     });
 }
 
+/// Out-of-place RMSNorm over `n_rows` rows of `dim` (bf16 or half).
+/// Eliminates the `clone_data()` + in-place norm pattern in residual blocks.
+pub fn rms_norm_f16_gpu_out(
+    src: &GpuTensor, weight: &Buffer, n_rows: usize, dim: usize, eps: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(src.elements() >= n_rows * dim);
+    let dst = if src.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, dim])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, dim])
+    };
+    let pipe = if src.dtype.is_half() {
+        &get_metal().rms_norm_h16_out_pipe
+    } else {
+        &get_metal().rms_norm_f16_out_pipe
+    };
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
+    let d_u = dim as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(weight), 0);
+        enc.set_bytes(3, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &eps as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused out-of-place RMSNorm (f32 weight) + row modulation (`(1 + scale) * norm + shift`).
+/// Replaces `clone_data() + rms_norm_wf32_f16_gpu + modulate_rows_f16_gpu` in Krea 2 blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_wf32_modulate_f16_gpu_out(
+    src: &GpuTensor,
+    weight: &Buffer,
+    table: &Buffer,
+    temb: &Buffer,
+    n_rows: usize,
+    dim: usize,
+    eps: f32,
+    layout: ModLayout,
+    scale_i: usize,
+    shift_i: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(src.elements() >= n_rows * dim);
+    let dst = if src.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, dim])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, dim])
+    };
+    let pipe = if src.dtype.is_half() {
+        &get_metal().rms_norm_wf32_modulate_h16_out_pipe
+    } else {
+        &get_metal().rms_norm_wf32_modulate_f16_out_pipe
+    };
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
+    let d_u = dim as u32;
+    let temb_str: u32 = match layout {
+        ModLayout::PerSample => 0,
+        ModLayout::PerToken => (6 * dim) as u32,
+    };
+    let si = scale_i as u32;
+    let hi = shift_i as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(weight), 0);
+        enc.set_buffer(3, Some(table), 0);
+        enc.set_buffer(4, Some(temb), 0);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &eps as *const _ as *const _);
+        enc.set_bytes(7, 4, &temb_str as *const _ as *const _);
+        enc.set_bytes(8, 4, &si as *const _ as *const _);
+        enc.set_bytes(9, 4, &hi as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused out-of-place non-affine LayerNorm + row modulation (`(1 + scale) * norm + shift`).
+/// Replaces `layer_norm_f16_gpu_out + modulate_rows_f16_gpu` in Wan 2.2 blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm_modulate_f16_gpu_out(
+    src: &GpuTensor,
+    table: &Buffer,
+    temb: &Buffer,
+    n_rows: usize,
+    dim: usize,
+    eps: f32,
+    layout: ModLayout,
+    scale_i: usize,
+    shift_i: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(src.elements() >= n_rows * dim);
+    let dst = if src.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, dim])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, dim])
+    };
+    let pipe = if src.dtype.is_half() {
+        &get_metal().layer_norm_modulate_h16_out_pipe
+    } else {
+        &get_metal().layer_norm_modulate_f16_out_pipe
+    };
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
+    let d_u = dim as u32;
+    let temb_str: u32 = match layout {
+        ModLayout::PerSample => 0,
+        ModLayout::PerToken => (6 * dim) as u32,
+    };
+    let si = scale_i as u32;
+    let hi = shift_i as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(table), 0);
+        enc.set_buffer(3, Some(temb), 0);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &eps as *const _ as *const _);
+        enc.set_bytes(6, 4, &temb_str as *const _ as *const _);
+        enc.set_bytes(7, 4, &si as *const _ as *const _);
+        enc.set_bytes(8, 4, &hi as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused SwiGLU split: `input [n_rows, 2 * hidden]` (`[gate | up]`) -> `[n_rows, hidden]`.
+pub fn swiglu_split_f16_gpu(input: &GpuTensor, n_rows: usize, hidden: usize) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(input.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(input.elements() >= n_rows * hidden * 2);
+    let out = if input.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, hidden])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, hidden])
+    };
+    let pipe = if input.dtype.is_half() {
+        &get_metal().swiglu_split_h16_pipe
+    } else {
+        &get_metal().swiglu_split_f16_pipe
+    };
+    let hu = hidden as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&input.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &hu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n_rows * hidden) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Single-dispatch 3-way column split: `[rows, ca + cb + cc]` -> `([rows, ca], [rows, cb], [rows, cc])`.
+pub fn split_3_f16_gpu(
+    src: &GpuTensor, rows: usize, ca: usize, cb: usize, cc: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let total = ca + cb + cc;
+    debug_assert!(src.elements() >= rows * total);
+    let make = |cols: usize| {
+        if src.dtype.is_half() {
+            GpuTensor::new_half(vec![rows, cols])
+        } else {
+            GpuTensor::new_f16(vec![rows, cols])
+        }
+    };
+    let (a, b, c) = (make(ca), make(cb), make(cc));
+    let (cau, cbu, ccu) = (ca as u32, cb as u32, cc as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().split_3_u16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&a.buffer), 0);
+        enc.set_buffer(2, Some(&b.buffer), 0);
+        enc.set_buffer(3, Some(&c.buffer), 0);
+        enc.set_bytes(4, 4, &cau as *const _ as *const _);
+        enc.set_bytes(5, 4, &cbu as *const _ as *const _);
+        enc.set_bytes(6, 4, &ccu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((rows * total) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    (a, b, c)
+}
+
+/// Single-dispatch 4-way column split: `[rows, ca + cb + cc + cd]` -> 4 tensors.
+pub fn split_4_f16_gpu(
+    src: &GpuTensor, rows: usize, ca: usize, cb: usize, cc: usize, cd: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let total = ca + cb + cc + cd;
+    debug_assert!(src.elements() >= rows * total);
+    let make = |cols: usize| {
+        if src.dtype.is_half() {
+            GpuTensor::new_half(vec![rows, cols])
+        } else {
+            GpuTensor::new_f16(vec![rows, cols])
+        }
+    };
+    let (a, b, c, d) = (make(ca), make(cb), make(cc), make(cd));
+    let (cau, cbu, ccu, cdu) = (ca as u32, cb as u32, cc as u32, cd as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().split_4_u16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&a.buffer), 0);
+        enc.set_buffer(2, Some(&b.buffer), 0);
+        enc.set_buffer(3, Some(&c.buffer), 0);
+        enc.set_buffer(4, Some(&d.buffer), 0);
+        enc.set_bytes(5, 4, &cau as *const _ as *const _);
+        enc.set_bytes(6, 4, &cbu as *const _ as *const _);
+        enc.set_bytes(7, 4, &ccu as *const _ as *const _);
+        enc.set_bytes(8, 4, &cdu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((rows * total) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    (a, b, c, d)
+}
+
+/// Concatenate head-major `[h, l_pre, dh]` and `[h, l_suf, dh]` -> `[h, l_pre + l_suf, dh]`.
+pub fn concat_seq_hl_f16_gpu(
+    prefix_hl: &GpuTensor, suffix_hl: &GpuTensor, n_heads: usize, l_pre: usize, l_suf: usize, dh: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(prefix_hl.dtype, suffix_hl.dtype);
+    let l_tot = l_pre + l_suf;
+    let out = if prefix_hl.dtype.is_half() {
+        GpuTensor::new_half(vec![n_heads * l_tot * dh])
+    } else {
+        GpuTensor::new_f16(vec![n_heads * l_tot * dh])
+    };
+    let (lp, ls, dhu) = (l_pre as u32, l_suf as u32, dh as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().concat_seq_hl_u16_pipe);
+        enc.set_buffer(0, Some(&prefix_hl.buffer), 0);
+        enc.set_buffer(1, Some(&suffix_hl.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &lp as *const _ as *const _);
+        enc.set_bytes(4, 4, &ls as *const _ as *const _);
+        enc.set_bytes(5, 4, &dhu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n_heads * l_tot * dh) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Batched im2col producing `[N * H_out * W_out, C_in * kH * kW]` (bf16).
+#[allow(clippy::too_many_arguments)]
+pub fn im2col_batched_nhwc_f16_gpu(
+    input_buf: &Buffer, col_buf: &Buffer,
+    n: usize, c_in: usize, h_in: usize, w_in: usize,
+    kh: usize, kw: usize, stride: usize, pad: usize,
+    h_out: usize, w_out: usize,
+) {
+    use metal::MTLSize;
+    let total = n * h_out * w_out * c_in * kh * kw;
+    let (c_u, hi_u, wi_u, kh_u, kw_u, st_u, pd_u, ho_u, wo_u) = (
+        c_in as u32, h_in as u32, w_in as u32, kh as u32, kw as u32,
+        stride as u32, pad as u32, h_out as u32, w_out as u32,
+    );
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().im2col_batched_nhwc_f16_pipe);
+        enc.set_buffer(0, Some(input_buf), 0);
+        enc.set_buffer(1, Some(col_buf), 0);
+        enc.set_bytes(2, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &hi_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &wi_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &kh_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &kw_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &st_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &pd_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &ho_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &wo_u as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new(total as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
+/// Fused NHWC `[N, HW, C]` -> NCHW `[N, C, HW]` + per-channel bias (bf16).
+pub fn nhwc_to_nchw_bias_f16_gpu(
+    src: &GpuTensor, bias: &Buffer, n: usize, c: usize, hw: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(src.dtype, GpuDtype::F16);
+    let dst = GpuTensor::new_f16(vec![n, c, hw]);
+    let (cu, hwu) = (c as u32, hw as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().nhwc_to_nchw_bias_f16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(bias), 0);
+        enc.set_bytes(3, 4, &cu as *const _ as *const _);
+        enc.set_bytes(4, 4, &hwu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n * c * hw) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
 /// Fused gated residual add: `dst[t, d] += src[t, d] * gate[gate_off + d]` (bf16).
 pub fn gate_add_f16_gpu(dst: &mut GpuTensor, src: &GpuTensor, gate: &Buffer, gate_off: usize, n: usize, d: usize) {
     use metal::MTLSize;
@@ -12909,6 +13695,116 @@ mod matmul_truth {
                     "FlashAttention GQA (half={half_io}, mask={mask:?}) max_err={max_err} >= {tol}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fused_opt_kernels_match_unfused_reference() {
+        let rows = 12usize;
+        let dim = 64usize;
+        let x: Vec<f32> = (0..rows * dim).map(|i| ((i * 17) % 29) as f32 * 0.07 - 0.9).collect();
+        let w: Vec<f32> = (0..dim).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+        let table: Vec<f32> = (0..6 * dim).map(|i| ((i * 13) % 19) as f32 * 0.03 - 0.25).collect();
+        let temb: Vec<f32> = (0..6 * dim).map(|i| ((i * 7) % 11) as f32 * 0.04 - 0.2).collect();
+
+        // 1. rms_norm_f16_gpu_out vs in-place rms_norm_f16_gpu
+        for half_io in [false, true] {
+            let (gx, gw) = if half_io {
+                (GpuTensor::upload_f32_as_half(vec![rows, dim], &x), upload_f32_as_half_buffer(&w))
+            } else {
+                (GpuTensor::upload_f32_as_f16(vec![rows, dim], &x), upload_f32_as_f16_buffer(&w))
+            };
+            let mut ref_x = gx.clone_data();
+            rms_norm_f16_gpu(&mut ref_x, &gw, rows, dim, 1e-6);
+            let got = rms_norm_f16_gpu_out(&gx, &gw, rows, dim, 1e-6).download_to_f32();
+            let want = ref_x.download_to_f32();
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 1e-3, "rms_norm_out half={half_io} err={err}");
+        }
+
+        // 2. rms_norm_wf32_modulate_f16_gpu_out vs clone + rms_norm_wf32 + modulate_rows
+        {
+            let gx = GpuTensor::upload_f32_as_f16(vec![rows, dim], &x);
+            let gw = upload_f32_buffer(&w);
+            let gt = upload_f32_as_f16_buffer(&table);
+            let ge = upload_f32_as_f16_buffer(&temb);
+            let mut ref_x = gx.clone_data();
+            rms_norm_wf32_f16_gpu(&mut ref_x, &gw, rows, dim, 1e-6);
+            modulate_rows_f16_gpu(&mut ref_x, &gt, &ge, rows, dim, ModLayout::PerSample, 0, 1);
+            let got = rms_norm_wf32_modulate_f16_gpu_out(
+                &gx, &gw, &gt, &ge, rows, dim, 1e-6, ModLayout::PerSample, 0, 1,
+            ).download_to_f32();
+            let want = ref_x.download_to_f32();
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 3e-2, "rms_norm_wf32_modulate err={err}");
+        }
+
+        // 3. layer_norm_modulate_f16_gpu_out vs layer_norm_out(1, 0) + modulate_rows (both bf16 & half)
+        for half_io in [false, true] {
+            let (gx, gt, ge, ones, zeros) = if half_io {
+                (
+                    GpuTensor::upload_f32_as_half(vec![rows, dim], &x),
+                    upload_f32_as_half_buffer(&table),
+                    upload_f32_as_half_buffer(&temb),
+                    upload_f32_as_half_buffer(&vec![1.0; dim]),
+                    upload_f32_as_half_buffer(&vec![0.0; dim]),
+                )
+            } else {
+                (
+                    GpuTensor::upload_f32_as_f16(vec![rows, dim], &x),
+                    upload_f32_as_f16_buffer(&table),
+                    upload_f32_as_f16_buffer(&temb),
+                    upload_f32_as_f16_buffer(&vec![1.0; dim]),
+                    upload_f32_as_f16_buffer(&vec![0.0; dim]),
+                )
+            };
+            let mut ref_x = layer_norm_f16_gpu_out(&gx, &ones, &zeros, dim, 1e-6);
+            modulate_rows_f16_gpu(&mut ref_x, &gt, &ge, rows, dim, ModLayout::PerSample, 1, 0);
+            let got = layer_norm_modulate_f16_gpu_out(
+                &gx, &gt, &ge, rows, dim, 1e-6, ModLayout::PerSample, 1, 0,
+            ).download_to_f32();
+            let want = ref_x.download_to_f32();
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 3e-2, "layer_norm_modulate half={half_io} err={err}");
+        }
+
+        // 4. swiglu_split_f16_gpu + split_3 + split_4 + concat_seq_hl
+        {
+            let hidden = 32usize;
+            let gu: Vec<f32> = (0..rows * hidden * 2).map(|i| ((i * 11) % 23) as f32 * 0.1 - 1.0).collect();
+            let ggu = GpuTensor::upload_f32_as_f16(vec![rows, hidden * 2], &gu);
+            let got = swiglu_split_f16_gpu(&ggu, rows, hidden).download_to_f32();
+            for r in 0..rows {
+                for j in 0..hidden {
+                    let g = gu[r * 2 * hidden + j];
+                    let u = gu[r * 2 * hidden + hidden + j];
+                    let want = (g / (1.0 + (-g).exp())) * u;
+                    assert!((got[r * hidden + j] - want).abs() < 3e-2);
+                }
+            }
+
+            let fused: Vec<f32> = (0..rows * (16 + 8 + 8 + 16)).map(|i| (i % 97) as f32 * 0.25).collect();
+            let gf = GpuTensor::upload_f32_as_f16(vec![rows, 48], &fused);
+            let (a, b, c, d) = split_4_f16_gpu(&gf, rows, 16, 8, 8, 16);
+            assert_eq!(a.download_to_f32()[0..16], fused[0..16]);
+            assert_eq!(b.download_to_f32()[0..8], fused[16..24]);
+            assert_eq!(c.download_to_f32()[0..8], fused[24..32]);
+            assert_eq!(d.download_to_f32()[0..16], fused[32..48]);
+
+            let (a3, b3, c3) = split_3_f16_gpu(&gf, rows, 16, 16, 16);
+            assert_eq!(a3.download_to_f32()[0..16], fused[0..16]);
+            assert_eq!(b3.download_to_f32()[0..16], fused[16..32]);
+            assert_eq!(c3.download_to_f32()[0..16], fused[32..48]);
+
+            let pre: Vec<f32> = (0..2 * 3 * 4).map(|i| i as f32).collect();
+            let suf: Vec<f32> = (0..2 * 2 * 4).map(|i| 100.0 + i as f32).collect();
+            let gp = GpuTensor::upload_f32_as_f16(vec![2, 3, 4], &pre);
+            let gs = GpuTensor::upload_f32_as_f16(vec![2, 2, 4], &suf);
+            let cat = concat_seq_hl_f16_gpu(&gp, &gs, 2, 3, 2, 4).download_to_f32();
+            assert_eq!(&cat[0..12], &pre[0..12]);
+            assert_eq!(&cat[12..20], &suf[0..8]);
+            assert_eq!(&cat[20..32], &pre[12..24]);
+            assert_eq!(&cat[32..40], &suf[8..16]);
         }
     }
 }
