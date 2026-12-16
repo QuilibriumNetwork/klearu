@@ -253,11 +253,62 @@ export interface InpaintRequest {
   seed?: number;
   strength?: number;
   conversation_id?: number;
+  width?: number;
+  height?: number;
   /** PNG bytes of the source image (whatever the user dropped/picked). */
   input_bytes: Uint8Array;
   /** PNG bytes of the mask (white = regenerate, black = keep).
    *  Omit to regenerate the whole image (img2img mode). */
   mask_bytes?: Uint8Array;
+}
+
+export interface SlotStatus {
+  key: string;
+  label: string;
+  why: string;
+  state: 'ok' | 'auto' | 'missing' | 'invalid' | 'optional' | string;
+  status_text: string;
+  placeholder: string;
+  accepts_file: boolean;
+  accepts_dir: boolean;
+  append: boolean;
+}
+
+export interface CheckpointInfo {
+  family: 'krea2' | 'flux' | 'hidream' | 'sd15' | 'sdxl' | 'unknown' | 'none' | string;
+  format: 'dir' | 'safetensors' | 'gguf' | 'missing' | 'none' | string;
+  krea2_variant: 'turbo' | 'raw' | string | null;
+  has_embedded_vae: boolean;
+  has_embedded_text_encoder: boolean;
+  has_scaled_fp8: boolean;
+  lora_count: number;
+  lora_error: string | null;
+  ready: boolean;
+  slots: SlotStatus[];
+}
+
+export interface DiscoveredModelFile {
+  path: string;
+  name: string;
+  setting_key: string | null;
+  category: 'checkpoint' | 'companion' | 'lora' | 'video' | 'other' | string;
+  family: string;
+  label: string;
+  detail: string;
+  append: boolean;
+  size_mb: number;
+}
+
+export async function imageCheckpointInfo(): Promise<CheckpointInfo> {
+  return invoke<CheckpointInfo>('image_checkpoint_info');
+}
+
+export async function imageScanFolder(path: string): Promise<DiscoveredModelFile[]> {
+  return invoke<DiscoveredModelFile[]>('image_scan_folder', { path });
+}
+
+export async function imageClassifyPaths(paths: string[]): Promise<DiscoveredModelFile[]> {
+  return invoke<DiscoveredModelFile[]>('image_classify_paths', { paths });
 }
 
 export type GenEvent =

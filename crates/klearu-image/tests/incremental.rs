@@ -274,3 +274,196 @@ fn stable_position_flag_survives_checkpoint() {
     assert!(loaded.config.stable_image_positions);
     assert_eq!(m.forward(&[32,3,33,35]).unwrap(),loaded.forward(&[32,3,33,35]).unwrap());
 }
+
+#[test]
+fn rope_2d_coords_and_cache_equivalence() {
+    use klearu_image::model::RopeState;
+    let mut m = model();
+    m.config.use_rope_2d = true;
+    m.config.stable_image_positions = true;
+    let short = vec![32, 3, 33, 35, 36, 37, 38, 39, 40];
+    let long = vec![32, 3, 5, 7, 33, 35, 36, 37, 38, 39, 40];
+    let (sc, _) = m.config.rope_2d_coords(&short, 0, RopeState::default()).unwrap();
+    let (lc, _) = m.config.rope_2d_coords(&long, 0, RopeState::default()).unwrap();
+    // Image grid is 2x3; SEP at (9,9); image tokens start at base 10: (10,10)..(11,12)
+    let expected_img = vec![(9, 9), (10, 10), (10, 11), (10, 12), (11, 10), (11, 11), (11, 12)];
+    assert_eq!(&sc[2..], expected_img.as_slice());
+    assert_eq!(&lc[4..], expected_img.as_slice());
+
+    for seq in [&short, &long] {
+        for chunk_size in [1, 2, 3, 4, 9] {
+            let mut session = m.decode_session();
+            let mut seen = 0;
+            for chunk in seq.chunks(chunk_size) {
+                let cached = session.forward(chunk).unwrap();
+                seen += chunk.len();
+                let full = m.forward(&seq[..seen]).unwrap();
+                for (a, b) in cached.iter().zip(&full[full.len() - 16..]) {
+                    assert!((a - b).abs() < 2e-5, "{a} vs {b}, chunk={chunk_size}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rope_2d_gradients_match_finite_difference_and_checkpointed() {
+    use klearu_image::{
+        backward::{backward, backward_checkpointed, forward_train, forward_train_checkpointed},
+        distributed::flatten_grad,
+        grad::Gradients,
+        train::{assemble_batch, cross_entropy_loss, TrainExample},
+    };
+    let mut m = model();
+    m.config.use_rope_2d = true;
+    m.config.stable_image_positions = true;
+    let batch = assemble_batch(
+        &m.config,
+        &TrainExample {
+            text_tokens: vec![3, 5],
+            image_tokens: vec![1, 2, 3, 4, 5, 6],
+        },
+    )
+    .unwrap();
+    let cache = forward_train(&m, &batch.token_ids).unwrap();
+    let full = m.forward(&batch.token_ids).unwrap();
+    for (a, b) in cache.logits.iter().zip(&full) {
+        assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+    }
+    let mut grad = Gradients::zeros_for(&m);
+    let loss = backward(&m, &cache, &batch.predict_at, &batch.targets, &mut grad).unwrap();
+
+    // Checkpointed backward must match standard backward bit-closely under 2D RoPE.
+    let ck_cache = forward_train_checkpointed(&m, &batch.token_ids).unwrap();
+    let mut ck_grad = Gradients::zeros_for(&m);
+    let ck_loss =
+        backward_checkpointed(&m, &ck_cache, &batch.predict_at, &batch.targets, &mut ck_grad)
+            .unwrap();
+    assert!((loss - ck_loss).abs() < 1e-6);
+    for (a, b) in flatten_grad(&grad).iter().zip(flatten_grad(&ck_grad)) {
+        assert!((a - b).abs() < 2e-5, "checkpointed grad mismatch: {a} vs {b}");
+    }
+
+    // Additive pos_embed must receive zero gradient when use_rope_2d is active.
+    assert!(grad.pos_embed.iter().all(|&g| g == 0.0));
+
+    // Finite-difference check on q_proj, k_proj, and embed (exercises RoPE backward!).
+    let eps = 1e-3_f32;
+    for idx in [0, 17, 63] {
+        let orig = m.blocks[0].q_proj.weight[idx];
+        m.blocks[0].q_proj.weight[idx] = orig + eps;
+        let plus = cross_entropy_loss(&m, &m.forward(&batch.token_ids).unwrap(), &batch).unwrap().0;
+        m.blocks[0].q_proj.weight[idx] = orig - eps;
+        let minus = cross_entropy_loss(&m, &m.forward(&batch.token_ids).unwrap(), &batch).unwrap().0;
+        m.blocks[0].q_proj.weight[idx] = orig;
+        let num = (plus - minus) / (2.0 * eps);
+        assert!(
+            (num - grad.blocks[0].q_proj_w[idx]).abs() < 5e-4,
+            "q_proj[{idx}]: num={num} analytic={}",
+            grad.blocks[0].q_proj_w[idx]
+        );
+
+        let orig = m.blocks[0].k_proj.weight[idx];
+        m.blocks[0].k_proj.weight[idx] = orig + eps;
+        let plus = cross_entropy_loss(&m, &m.forward(&batch.token_ids).unwrap(), &batch).unwrap().0;
+        m.blocks[0].k_proj.weight[idx] = orig - eps;
+        let minus = cross_entropy_loss(&m, &m.forward(&batch.token_ids).unwrap(), &batch).unwrap().0;
+        m.blocks[0].k_proj.weight[idx] = orig;
+        let num = (plus - minus) / (2.0 * eps);
+        assert!(
+            (num - grad.blocks[0].k_proj_w[idx]).abs() < 5e-4,
+            "k_proj[{idx}]: num={num} analytic={}",
+            grad.blocks[0].k_proj_w[idx]
+        );
+    }
+    let eidx = 3 * m.config.hidden_size + 5;
+    let orig = m.embed[eidx];
+    m.embed[eidx] = orig + eps;
+    let plus = cross_entropy_loss(&m, &m.forward(&batch.token_ids).unwrap(), &batch).unwrap().0;
+    m.embed[eidx] = orig - eps;
+    let minus = cross_entropy_loss(&m, &m.forward(&batch.token_ids).unwrap(), &batch).unwrap().0;
+    m.embed[eidx] = orig;
+    let num = (plus - minus) / (2.0 * eps);
+    assert!(
+        (num - grad.embed[eidx]).abs() < 5e-4,
+        "embed[{eidx}]: num={num} analytic={}",
+        grad.embed[eidx]
+    );
+}
+
+#[test]
+fn cfg_sampling_matches_uncached_guided_reference() {
+    let mut m = model();
+    m.config.use_rope_2d = true;
+    m.config.stable_image_positions = true;
+    let cfg_scale = 3.0_f32;
+    let text = vec![3_u32, 5];
+    let mut cond_seq = vec![32, 3, 5, 33];
+    let mut uncond_seq = vec![32, 33];
+    let mut expected = Vec::new();
+    for _ in 0..6 {
+        let lc = m.forward(&cond_seq).unwrap();
+        let lu = m.forward(&uncond_seq).unwrap();
+        let rc = &lc[lc.len() - 16..];
+        let ru = &lu[lu.len() - 16..];
+        let guided: Vec<f32> = rc
+            .iter()
+            .zip(ru)
+            .map(|(&c, &u)| u + cfg_scale * (c - u))
+            .collect();
+        let id = guided
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        expected.push(id);
+        let uid = m.image_token_to_id(id);
+        cond_seq.push(uid);
+        uncond_seq.push(uid);
+    }
+    let actual = sample_image_tokens(
+        &m,
+        &text,
+        &SampleConfig {
+            top_k: 1,
+            cfg_scale,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn rope_2d_and_cosine_schedule_survive_checkpoint() {
+    use klearu_image::{
+        checkpoint::{load_with_optimizer, save_with_optimizer},
+        optim::{AdamW, AdamWConfig, LrSchedule},
+    };
+    let mut m = model();
+    m.config.use_rope_2d = true;
+    m.config.stable_image_positions = true;
+    let sched = LrSchedule::Cosine {
+        base_lr: 3e-4,
+        min_lr: 3e-5,
+        warmup_steps: 50,
+        total_steps: 1000,
+    };
+    let opt = AdamW::with_schedule(&m, AdamWConfig::default(), sched.clone());
+    let path = std::env::temp_dir().join(format!(
+        "klearu-rope-sched-{}.safetensors",
+        std::process::id()
+    ));
+    save_with_optimizer(&m, &opt, &path).unwrap();
+    let (loaded_m, loaded_opt) = load_with_optimizer(&path).unwrap();
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_file(path.with_extension("optim.safetensors")).ok();
+    assert!(loaded_m.config.use_rope_2d);
+    assert!(loaded_m.config.stable_image_positions);
+    assert_eq!(loaded_opt.schedule, sched);
+    assert_eq!(
+        m.forward(&[32, 3, 33, 35]).unwrap(),
+        loaded_m.forward(&[32, 3, 33, 35]).unwrap()
+    );
+}

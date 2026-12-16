@@ -7251,7 +7251,7 @@ pub fn rms_norm_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, dim: 
 pub fn rms_norm_wf32_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, dim: usize, eps: f32) {
     use metal::MTLSize;
     debug_assert!(matches!(x.dtype, GpuDtype::F16 | GpuDtype::Half));
-    debug_assert_eq!(x.elements(), n_rows * dim);
+    debug_assert!(x.elements() >= n_rows * dim);
     let pipe = if x.dtype.is_half() {
         &get_metal().rms_norm_wf32_h16_pipe
     } else {

@@ -15,7 +15,10 @@
 
 use crate::error::{ImageGenError, Result};
 use crate::grad::Gradients;
-use crate::model::{ImageBlock, ImageTransformer, ImageTransformerConfig, RmsNorm, LinearNoBias};
+use crate::model::{
+    apply_rope_pairs_backward_inplace, apply_rope_pairs_inplace, ImageBlock, ImageTransformer,
+    ImageTransformerConfig, LinearNoBias, RmsNorm, RopeState,
+};
 
 // ============================================================================
 // Forward cache (activations needed during backward)
@@ -102,8 +105,14 @@ pub fn forward_train(
     }
     let unified = cfg.unified_vocab_size();
     let (positions, _) = cfg.position_indices(token_ids, 0, None)?;
+    let rope_cs = if cfg.use_rope_2d {
+        let (coords, _) = cfg.rope_2d_coords(token_ids, 0, RopeState::default())?;
+        Some(cfg.rope_2d_cos_sin(&coords)?)
+    } else {
+        None
+    };
 
-    // 1. Embed + position add.
+    // 1. Embed (+ position add when not using 2D RoPE).
     let mut x = vec![0.0_f32; n * d];
     for (i, &tid) in token_ids.iter().enumerate() {
         if (tid as usize) >= unified {
@@ -113,10 +122,14 @@ pub fn forward_train(
             });
         }
         let eoff = (tid as usize) * d;
-        let poff = positions[i] * d;
         let dst = &mut x[i * d..(i + 1) * d];
-        for k in 0..d {
-            dst[k] = model.embed[eoff + k] + model.pos_embed[poff + k];
+        if cfg.use_rope_2d {
+            dst.copy_from_slice(&model.embed[eoff..eoff + d]);
+        } else {
+            let poff = positions[i] * d;
+            for k in 0..d {
+                dst[k] = model.embed[eoff + k] + model.pos_embed[poff + k];
+            }
         }
     }
     let x_after_embed = x.clone();
@@ -124,7 +137,7 @@ pub fn forward_train(
     // 2. Per-layer forward.
     let mut layers = Vec::with_capacity(model.blocks.len());
     for blk in &model.blocks {
-        let cache = layer_forward(blk, &x, n, cfg);
+        let cache = layer_forward(blk, &x, n, cfg, rope_cs.as_ref());
         x = cache.attn_residual.clone();
         // mlp output goes into x via residual.
         let mut mlp_down_out = vec![0.0_f32; n * d];
@@ -157,19 +170,25 @@ fn layer_forward(
     x_in: &[f32],
     n: usize,
     cfg: &ImageTransformerConfig,
+    rope_cs: Option<&(Vec<f32>, Vec<f32>)>,
 ) -> LayerCache {
     let d = cfg.hidden_size;
     // Pre-attention norm.
     let mut xn1 = x_in.to_vec();
     let _ = rms_norm_forward_collect_inv(&mut xn1, &blk.norm_attn, n);
 
-    // Q, K, V.
+    // Q, K, V (+ optional 2D RoPE on Q and K).
     let mut q = vec![0.0_f32; n * d];
     let mut k = vec![0.0_f32; n * d];
     let mut v = vec![0.0_f32; n * d];
     linear_forward(&blk.q_proj, &xn1, n, &mut q);
     linear_forward(&blk.k_proj, &xn1, n, &mut k);
     linear_forward(&blk.v_proj, &xn1, n, &mut v);
+    if let Some((cos, sin)) = rope_cs {
+        let dh = cfg.head_dim();
+        apply_rope_pairs_inplace(&mut q, cos, sin, n, cfg.num_heads, dh);
+        apply_rope_pairs_inplace(&mut k, cos, sin, n, cfg.num_heads, dh);
+    }
 
     let (attn_weights, attn_out_pre_o) = crate::attention::forward(cfg, &q, &k, &v, n);
 
@@ -292,6 +311,7 @@ fn backward_layer(
     lc: &LayerCache,
     cfg: &ImageTransformerConfig,
     n: usize,
+    rope_cs: Option<&(Vec<f32>, Vec<f32>)>,
     bg: &mut crate::grad::BlockGrad,
     grad_x_layer_out: Vec<f32>,
 ) -> Vec<f32> {
@@ -358,8 +378,8 @@ fn backward_layer(
         &mut grad_attn_out_pre_o,
     );
 
-    // --- 4g. Attention SDPA backward (per head).
-    let (grad_q, grad_k, grad_v) = crate::attention::backward(
+    // --- 4g. Attention SDPA backward (per head) + optional 2D RoPE transpose.
+    let (mut grad_q, mut grad_k, grad_v) = crate::attention::backward(
         cfg,
         &lc.q,
         &lc.k,
@@ -368,6 +388,11 @@ fn backward_layer(
         &grad_attn_out_pre_o,
         n,
     );
+    if let Some((cos, sin)) = rope_cs {
+        let dh = cfg.head_dim();
+        apply_rope_pairs_backward_inplace(&mut grad_q, cos, sin, n, cfg.num_heads, dh);
+        apply_rope_pairs_backward_inplace(&mut grad_k, cos, sin, n, cfg.num_heads, dh);
+    }
 
     // --- 4h. Q/K/V projections backward (all consume xn1).
     let mut grad_xn1 = vec![0.0_f32; n * d];
@@ -493,6 +518,7 @@ fn backward_embed(
     let n = token_ids.len();
     let d = model.config.hidden_size;
     let (positions, _) = model.config.position_indices(token_ids, 0, None)?;
+    let add_pos = !model.config.use_rope_2d;
     for i in 0..n {
         let tid = token_ids[i] as usize;
         let eoff = tid * d;
@@ -500,7 +526,9 @@ fn backward_embed(
         let src = &grad_x_in[i * d..(i + 1) * d];
         for k in 0..d {
             grad.embed[eoff + k] += src[k];
-            grad.pos_embed[poff + k] += src[k];
+            if add_pos {
+                grad.pos_embed[poff + k] += src[k];
+            }
         }
     }
     Ok(())
@@ -516,6 +544,12 @@ pub fn backward(
 ) -> Result<f32> {
     let cfg = &model.config;
     let n = cache.token_ids.len();
+    let rope_cs = if cfg.use_rope_2d {
+        let (coords, _) = cfg.rope_2d_coords(&cache.token_ids, 0, RopeState::default())?;
+        Some(cfg.rope_2d_cos_sin(&coords)?)
+    } else {
+        None
+    };
 
     let (mean_loss, mut grad_x_layer_out) = backward_head(
         model,
@@ -534,6 +568,7 @@ pub fn backward(
             &cache.layers[li],
             cfg,
             n,
+            rope_cs.as_ref(),
             &mut grad.blocks[li],
             grad_x_layer_out,
         );
@@ -662,6 +697,12 @@ pub fn forward_train_checkpointed(
     }
     let unified = cfg.unified_vocab_size();
     let (positions, _) = cfg.position_indices(token_ids, 0, None)?;
+    let rope_cs = if cfg.use_rope_2d {
+        let (coords, _) = cfg.rope_2d_coords(token_ids, 0, RopeState::default())?;
+        Some(cfg.rope_2d_cos_sin(&coords)?)
+    } else {
+        None
+    };
 
     let mut x = vec![0.0_f32; n * d];
     for (i, &tid) in token_ids.iter().enumerate() {
@@ -672,10 +713,14 @@ pub fn forward_train_checkpointed(
             });
         }
         let eoff = (tid as usize) * d;
-        let poff = positions[i] * d;
         let dst = &mut x[i * d..(i + 1) * d];
-        for k in 0..d {
-            dst[k] = model.embed[eoff + k] + model.pos_embed[poff + k];
+        if cfg.use_rope_2d {
+            dst.copy_from_slice(&model.embed[eoff..eoff + d]);
+        } else {
+            let poff = positions[i] * d;
+            for k in 0..d {
+                dst[k] = model.embed[eoff + k] + model.pos_embed[poff + k];
+            }
         }
     }
     let x_after_embed = x.clone();
@@ -683,7 +728,7 @@ pub fn forward_train_checkpointed(
     let mut layer_inputs: Vec<Vec<f32>> = Vec::with_capacity(model.blocks.len());
     for blk in &model.blocks {
         layer_inputs.push(x.clone()); // Save input only.
-        let cache = layer_forward(blk, &x, n, cfg);
+        let cache = layer_forward(blk, &x, n, cfg, rope_cs.as_ref());
         let mut mlp_down_out = vec![0.0_f32; n * d];
         linear_forward(&blk.mlp_down, &cache.mlp_silu_x_up, n, &mut mlp_down_out);
         x = cache.attn_residual;
@@ -720,6 +765,12 @@ pub fn backward_checkpointed(
     // immediately before proceeding to layer `li - 1`.
     let cfg = &model.config;
     let n = cache.token_ids.len();
+    let rope_cs = if cfg.use_rope_2d {
+        let (coords, _) = cfg.rope_2d_coords(&cache.token_ids, 0, RopeState::default())?;
+        Some(cfg.rope_2d_cos_sin(&coords)?)
+    } else {
+        None
+    };
 
     let (mean_loss, mut grad_x_layer_out) = backward_head(
         model,
@@ -734,12 +785,13 @@ pub fn backward_checkpointed(
 
     for li in (0..model.blocks.len()).rev() {
         let blk = &model.blocks[li];
-        let lc = layer_forward(blk, &cache.layer_inputs[li], n, cfg);
+        let lc = layer_forward(blk, &cache.layer_inputs[li], n, cfg, rope_cs.as_ref());
         grad_x_layer_out = backward_layer(
             blk,
             &lc,
             cfg,
             n,
+            rope_cs.as_ref(),
             &mut grad.blocks[li],
             grad_x_layer_out,
         );
@@ -813,6 +865,7 @@ mod tests {
             bos_token: 100, sep_image_token: 101, eos_token: 102,
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         }
     }
 

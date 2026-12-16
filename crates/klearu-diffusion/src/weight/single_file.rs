@@ -165,6 +165,7 @@ impl SingleFileLoader {
                 offset,
                 end: offset + data.len(),
                 dtype: tensor.dtype(),
+                ggml_type: None,
                 shape: tensor.shape().to_vec(),
             });
         }

@@ -379,27 +379,51 @@ async fn dispatch_command(
                 .ok_or_else(|| crate::error::DesktopError::bad_input("value required"))?;
             workspace.memory.settings_set(key, value)?;
             if key.starts_with("image.") {
-                let get = |k: &str| workspace.memory.settings_get(k).ok().flatten();
-                let new_cfg = crate::engine::diffusion::DiffusionConfig {
-                    sd_generate_path: get("image.sd_generate_path").map(std::path::PathBuf::from),
-                    checkpoint: get("image.checkpoint").map(std::path::PathBuf::from),
-                    tokenizer_l: get("image.tokenizer_l").map(std::path::PathBuf::from),
-                    tokenizer_g: get("image.tokenizer_g").map(std::path::PathBuf::from),
-                    flux_t5_tokenizer: get("image.flux_t5_tokenizer").map(std::path::PathBuf::from),
-                    flux_vae: get("image.flux_vae").map(std::path::PathBuf::from),
-                    flux_clip_l: get("image.flux_clip_l").map(std::path::PathBuf::from),
-                    flux_t5: get("image.flux_t5").map(std::path::PathBuf::from),
-                    krea2_text_encoder: get("image.krea2_text_encoder").filter(|v| !v.trim().is_empty()).map(std::path::PathBuf::from),
-                    krea2_tokenizer: get("image.krea2_tokenizer").filter(|v| !v.trim().is_empty()).map(std::path::PathBuf::from),
-                    krea2_vae: get("image.krea2_vae").filter(|v| !v.trim().is_empty()).map(std::path::PathBuf::from),
-                    krea2_variant: get("image.krea2_variant").filter(|v| !v.trim().is_empty()),
-                    output_dir: get("image.output_dir").map(std::path::PathBuf::from),
-                    motion_adapter: get("image.motion_adapter").map(std::path::PathBuf::from),
-                    wan_root: get("image.wan_root").map(std::path::PathBuf::from),
-                };
-                workspace.diffusion.set_config(new_cfg);
+                workspace
+                    .diffusion
+                    .set_config(crate::engine::diffusion::DiffusionConfig::from_memory(&workspace.memory));
             }
             Ok(serde_json::json!(null))
+        }
+        "image_checkpoint_info" => {
+            let cfg = workspace.diffusion.config();
+            let info = tokio::task::spawn_blocking(move || {
+                crate::engine::diffusion::probe_checkpoint(&cfg)
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?;
+            serde_json::to_value(&info)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "image_scan_folder" => {
+            let path = args.get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| crate::error::DesktopError::bad_input("path required"))?
+                .to_string();
+            let root = std::path::PathBuf::from(path);
+            let found = tokio::task::spawn_blocking(move || {
+                crate::engine::model_scan::scan_folder(&root)
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))??;
+            serde_json::to_value(&found)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "image_classify_paths" => {
+            let paths: Vec<String> = args.get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let found = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .filter_map(|p| crate::engine::model_scan::classify_path(std::path::Path::new(&p)))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?;
+            serde_json::to_value(&found)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
         "settings_get_all" => {
             let pairs = workspace.memory.settings_get_all()?;
@@ -776,6 +800,8 @@ async fn dispatch_stream_command(
             let steps = inner.get("steps").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             let cfg_scale = inner.get("cfg_scale").and_then(|v| v.as_f64()).unwrap_or(7.5) as f32;
             let strength = inner.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
+            let width = inner.get("width").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let height = inner.get("height").and_then(|v| v.as_u64()).map(|v| v as usize);
             let seed = inner.get("seed").and_then(|v| v.as_u64()).unwrap_or_else(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -842,6 +868,8 @@ async fn dispatch_stream_command(
                 mask_bytes,
                 strength,
                 cond_bias: None,
+                width,
+                height,
                 ..Default::default()
             };
             let result = engine.generate_in_process(in_proc, etx).await?;

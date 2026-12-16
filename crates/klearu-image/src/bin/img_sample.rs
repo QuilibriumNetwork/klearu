@@ -39,6 +39,8 @@ struct Args {
     temperature: f32,
     top_k: usize,
     top_p: f32,
+    cfg_scale: f32,
+    gpu: bool,
     seed: u64,
     out: PathBuf,
     tokens_out: Option<PathBuf>,
@@ -56,6 +58,8 @@ fn parse_args() -> Result<Args, String> {
         temperature: 0.9,
         top_k: 64,
         top_p: 0.95,
+        cfg_scale: 1.0,
+        gpu: false,
         seed: 42,
         out: PathBuf::from("klearu_image.png"),
         tokens_out: None,
@@ -78,6 +82,8 @@ fn parse_args() -> Result<Args, String> {
             "--temperature" => args.temperature = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--top-k" => args.top_k = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--top-p" => args.top_p = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--cfg-scale" => args.cfg_scale = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--gpu" => args.gpu = true,
             "--seed" => args.seed = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--out" => args.out = PathBuf::from(next(&mut i)?),
             "--help" | "-h" => {
@@ -123,6 +129,8 @@ fn print_help() {
     eprintln!("  --temperature F      Softmax temperature (default 0.9)");
     eprintln!("  --top-k N            Restrict to top-K codewords per step (default 64)");
     eprintln!("  --top-p F            Nucleus threshold (default 0.95)");
+    eprintln!("  --cfg-scale F        Classifier-free guidance scale (default 1.0 = off)");
+    eprintln!("  --gpu                Use GPU-resident Metal decoder (requires --features metal)");
     eprintln!("  --seed N             RNG seed (default 42)");
     eprintln!("  --out FILE           Output PNG (Rust-decode mode only)");
 }
@@ -137,8 +145,8 @@ fn main() -> ExitCode {
     if let Some(p) = &args.codebook { eprintln!("[img_sample] codebook:   {}", p.display()); }
     if let Some(p) = &args.tokens_out { eprintln!("[img_sample] tokens-out:{}", p.display()); }
     eprintln!("[img_sample] prompt:     {:?}", args.prompt);
-    eprintln!("[img_sample] sampling:   T={}, top-k={}, top-p={}, seed={}",
-        args.temperature, args.top_k, args.top_p, args.seed);
+    eprintln!("[img_sample] sampling:   T={}, top-k={}, top-p={}, cfg={}, gpu={}, seed={}",
+        args.temperature, args.top_k, args.top_p, args.cfg_scale, args.gpu, args.seed);
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
@@ -169,10 +177,25 @@ fn run(args: Args) -> ImgResult<()> {
         temperature: args.temperature,
         top_k: args.top_k,
         top_p: args.top_p,
+        cfg_scale: args.cfg_scale,
         seed: args.seed,
     };
     let t0 = std::time::Instant::now();
-    let tokens = sample_image_tokens(&model, &text_tokens, &sc)?;
+    let tokens = if args.gpu {
+        #[cfg(feature = "metal")]
+        {
+            let gpu_model = klearu_image::gpu::GpuImageTransformer::from_model(&model);
+            gpu_model.sample_image_tokens(&text_tokens, &sc)?
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            return Err(klearu_image::ImageGenError::Unsupported(
+                "--gpu requires compiling klearu-image with --features metal".into(),
+            ));
+        }
+    } else {
+        sample_image_tokens(&model, &text_tokens, &sc)?
+    };
     eprintln!("[img_sample]   ✓ {} tokens in {:.2}s",
         tokens.len(), t0.elapsed().as_secs_f32());
 

@@ -46,11 +46,15 @@ pub struct ImageTransformerConfig {
     pub eos_token: u32,
     /// RMSNorm epsilon.
     pub rms_norm_eps: f32,
-    /// RoPE base for text-position encoding.
+    /// RoPE base frequency (used when `use_rope_2d` is true).
     pub rope_theta: f32,
     /// Anchor SEP/image raster positions independently of caption length.
     /// False preserves legacy checkpoint behavior.
     pub stable_image_positions: bool,
+    /// Use 2D rotary position embeddings (M-RoPE style: `(t, t)` for text/BOS/SEP
+    /// and `(base + row, base + col)` for image grid tokens) instead of additive
+    /// 1D learned `pos_embed`. False preserves legacy checkpoint behavior.
+    pub use_rope_2d: bool,
 }
 
 impl ImageTransformerConfig {
@@ -85,6 +89,7 @@ impl ImageTransformerConfig {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         }
     }
 
@@ -134,6 +139,167 @@ impl ImageTransformerConfig {
             positions.push(position);
         }
         Ok((positions, image_next))
+    }
+
+    /// Compute 2D RoPE coordinates `(y, x)` for each token in `ids`.
+    ///
+    /// Text tokens (and BOS/SEP) receive diagonal 1D coordinates `(pos, pos)` so
+    /// text-to-text attention uses standard 1D RoPE. Image tokens after SEP receive
+    /// 2D grid coordinates `(base + row, base + col)` so image-to-image attention
+    /// depends purely on 2D relative displacement `(Δrow, Δcol)`.
+    pub fn rope_2d_coords(
+        &self,
+        ids: &[u32],
+        start: usize,
+        mut state: RopeState,
+    ) -> Result<(Vec<(usize, usize)>, RopeState)> {
+        let mut coords = Vec::with_capacity(ids.len());
+        let n_img = self.image_grid_h * self.image_grid_w;
+        for (i, &id) in ids.iter().enumerate() {
+            if id == self.sep_image_token {
+                if state.img_base.is_some() {
+                    return Err(ImageGenError::Config("Repeated image separator".into()));
+                }
+                let sep_pos = if self.stable_image_positions {
+                    self.max_text_len + 1
+                } else {
+                    start + i
+                };
+                coords.push((sep_pos, sep_pos));
+                state.img_base = Some(sep_pos + 1);
+                state.img_count = 0;
+            } else if let Some(base) = state.img_base {
+                if id == self.eos_token {
+                    coords.push((base + self.image_grid_h, base + self.image_grid_w));
+                } else {
+                    if state.img_count >= n_img {
+                        return Err(ImageGenError::Config(
+                            "Image tokens exceed configured grid".into(),
+                        ));
+                    }
+                    let r = state.img_count / self.image_grid_w;
+                    let c = state.img_count % self.image_grid_w;
+                    coords.push((base + r, base + c));
+                    state.img_count += 1;
+                }
+            } else {
+                let pos = start + i;
+                if pos >= self.max_seq_len() {
+                    return Err(ImageGenError::Config(
+                        "Position exceeds sequence budget".into(),
+                    ));
+                }
+                coords.push((pos, pos));
+            }
+        }
+        Ok((coords, state))
+    }
+
+    /// Precompute interleaved-pair 2D RoPE `(cos, sin)` tables of shape `[n, head_dim]`.
+    /// First `head_dim/2` dims encode `y` (row); second `head_dim/2` dims encode `x` (col).
+    pub fn rope_2d_cos_sin(&self, coords: &[(usize, usize)]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let dh = self.head_dim();
+        if !dh.is_multiple_of(4) || dh == 0 {
+            return Err(ImageGenError::Config(format!(
+                "2D RoPE requires non-zero head_dim divisible by 4, got {dh}"
+            )));
+        }
+        let half = dh / 2;
+        let quarter = dh / 4;
+        let inv_freq: Vec<f32> = (0..quarter)
+            .map(|j| self.rope_theta.powf(-(2.0 * j as f32) / (half as f32)))
+            .collect();
+        let n = coords.len();
+        let mut cos = vec![0.0_f32; n * dh];
+        let mut sin = vec![0.0_f32; n * dh];
+        for (t, &(y, x)) in coords.iter().enumerate() {
+            let base = t * dh;
+            let yf = y as f32;
+            let xf = x as f32;
+            for j in 0..quarter {
+                let (sy, cy) = (yf * inv_freq[j]).sin_cos();
+                cos[base + 2 * j] = cy;
+                cos[base + 2 * j + 1] = cy;
+                sin[base + 2 * j] = sy;
+                sin[base + 2 * j + 1] = sy;
+
+                let (sx, cx) = (xf * inv_freq[j]).sin_cos();
+                cos[base + half + 2 * j] = cx;
+                cos[base + half + 2 * j + 1] = cx;
+                sin[base + half + 2 * j] = sx;
+                sin[base + half + 2 * j + 1] = sx;
+            }
+        }
+        Ok((cos, sin))
+    }
+}
+
+/// Incremental 2D RoPE tracking state across cached decode chunks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RopeState {
+    pub img_base: Option<usize>,
+    pub img_count: usize,
+}
+
+/// Apply interleaved-pair RoPE in place on `x` shaped `[n, num_heads * head_dim]`.
+pub fn apply_rope_pairs_inplace(
+    x: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    num_heads: usize,
+    head_dim: usize,
+) {
+    let d = num_heads * head_dim;
+    let pairs = head_dim / 2;
+    debug_assert_eq!(x.len(), n * d);
+    debug_assert_eq!(cos.len(), n * head_dim);
+    debug_assert_eq!(sin.len(), n * head_dim);
+    for t in 0..n {
+        let c_row = &cos[t * head_dim..(t + 1) * head_dim];
+        let s_row = &sin[t * head_dim..(t + 1) * head_dim];
+        for hi in 0..num_heads {
+            let h = &mut x[t * d + hi * head_dim..t * d + (hi + 1) * head_dim];
+            for k in 0..pairs {
+                let a = h[2 * k];
+                let b = h[2 * k + 1];
+                let c = c_row[2 * k];
+                let s = s_row[2 * k];
+                h[2 * k] = a * c - b * s;
+                h[2 * k + 1] = a * s + b * c;
+            }
+        }
+    }
+}
+
+/// Exact transpose of [`apply_rope_pairs_inplace`] (rotates by `-θ`) for backprop.
+pub fn apply_rope_pairs_backward_inplace(
+    grad: &mut [f32],
+    cos: &[f32],
+    sin: &[f32],
+    n: usize,
+    num_heads: usize,
+    head_dim: usize,
+) {
+    let d = num_heads * head_dim;
+    let pairs = head_dim / 2;
+    debug_assert_eq!(grad.len(), n * d);
+    debug_assert_eq!(cos.len(), n * head_dim);
+    debug_assert_eq!(sin.len(), n * head_dim);
+    for t in 0..n {
+        let c_row = &cos[t * head_dim..(t + 1) * head_dim];
+        let s_row = &sin[t * head_dim..(t + 1) * head_dim];
+        for hi in 0..num_heads {
+            let g = &mut grad[t * d + hi * head_dim..t * d + (hi + 1) * head_dim];
+            for k in 0..pairs {
+                let ga = g[2 * k];
+                let gb = g[2 * k + 1];
+                let c = c_row[2 * k];
+                let s = s_row[2 * k];
+                g[2 * k] = ga * c + gb * s;
+                g[2 * k + 1] = -ga * s + gb * c;
+            }
+        }
     }
 }
 
@@ -237,10 +403,15 @@ impl ImageTransformer {
     }
 
     pub fn decode_session(&self) -> DecodeSession<'_> {
-        DecodeSession { model: self, len: 0, image_next: None,
+        DecodeSession {
+            model: self,
+            len: 0,
+            image_next: None,
+            rope_state: RopeState::default(),
             layers: (0..self.blocks.len()).map(|_| {
                 (vec![Vec::new(); self.config.num_heads], vec![Vec::new(); self.config.num_heads])
-            }).collect() }
+            }).collect(),
+        }
     }
     pub fn from_config(config: ImageTransformerConfig) -> Self {
         let unified = config.unified_vocab_size();
@@ -298,6 +469,7 @@ pub struct DecodeSession<'a> {
     model: &'a ImageTransformer,
     len: usize,
     image_next: Option<usize>,
+    rope_state: RopeState,
     layers: Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
 }
 
@@ -314,12 +486,25 @@ impl DecodeSession<'_> {
             return Err(ImageGenError::Config("invalid decode chunk: empty, out-of-range ID, or context exceeded".into()));
         }
         let (positions, image_next) = cfg.position_indices(ids, self.len, self.image_next)?;
+        let (rope_cs, next_rope_state) = if cfg.use_rope_2d {
+            let (coords, st) = cfg.rope_2d_coords(ids, self.len, self.rope_state)?;
+            (Some(cfg.rope_2d_cos_sin(&coords)?), st)
+        } else {
+            (None, self.rope_state)
+        };
         let d = cfg.hidden_size;
         let dh = cfg.head_dim();
         let mut x = vec![0.0; n * d];
-        for (t, &id) in ids.iter().enumerate() {
-            for c in 0..d {
-                x[t*d+c] = self.model.embed[id as usize*d+c] + self.model.pos_embed[positions[t]*d+c];
+        if cfg.use_rope_2d {
+            for (t, &id) in ids.iter().enumerate() {
+                let off = id as usize * d;
+                x[t * d..(t + 1) * d].copy_from_slice(&self.model.embed[off..off + d]);
+            }
+        } else {
+            for (t, &id) in ids.iter().enumerate() {
+                for c in 0..d {
+                    x[t*d+c] = self.model.embed[id as usize*d+c] + self.model.pos_embed[positions[t]*d+c];
+                }
             }
         }
         for (blk, (keys, values)) in self.model.blocks.iter().zip(&mut self.layers) {
@@ -331,6 +516,10 @@ impl DecodeSession<'_> {
             linear_no_bias_forward(&blk.q_proj, &xn, n, &mut q);
             linear_no_bias_forward(&blk.k_proj, &xn, n, &mut k);
             linear_no_bias_forward(&blk.v_proj, &xn, n, &mut v);
+            if let Some((ref cos, ref sin)) = rope_cs {
+                apply_rope_pairs_inplace(&mut q, cos, sin, n, cfg.num_heads, dh);
+                apply_rope_pairs_inplace(&mut k, cos, sin, n, cfg.num_heads, dh);
+            }
             let mut out = vec![0.0; n*d];
             let mut qh = vec![0.0; n*dh];
             let mut scores = vec![0.0; n*end];
@@ -368,6 +557,7 @@ impl DecodeSession<'_> {
         linear_no_bias_forward(&self.model.lm_head, last, 1, &mut logits);
         self.len = end;
         self.image_next = image_next;
+        self.rope_state = next_rope_state;
         Ok(logits)
     }
 }
@@ -395,23 +585,11 @@ fn linear_no_bias_forward(
     );
 }
 
-/// RMSNorm applied per row (each row is one token's hidden vector).
-/// Routes to `klearu_diffusion::metal_backend::rms_norm_metal` under
-/// `feature = "metal"` when the row count × dim is large enough to amortise
-/// the GPU-launch overhead; otherwise (or on non-Metal builds) falls back
-/// to the CPU loop.
+/// RMSNorm applied per row (each row is one token's hidden vector) in FP32 on CPU.
+/// For GPU-resident Metal inference, see [`crate::gpu::GpuImageTransformer`].
 fn rms_norm_apply(x: &mut [f32], norm: &RmsNorm, n_tokens: usize) {
     let d = norm.gamma.len();
     debug_assert_eq!(x.len(), n_tokens * d);
-    #[cfg(feature = "metal")]
-    {
-        // Empirical break-even on M3 Ultra: ~16 rows × 512 dim. Below that the
-        // upload/launch cost dominates the actual reduction.
-        if n_tokens * d >= 8 * 1024 {
-            klearu_diffusion::metal_backend::rms_norm_metal(x, &norm.gamma, d, norm.eps);
-            return;
-        }
-    }
     for t in 0..n_tokens {
         let row = &mut x[t * d..(t + 1) * d];
         let mut s = 0.0_f64;
@@ -450,11 +628,12 @@ fn swiglu_forward(blk: &ImageBlock, x: &[f32], n_tokens: usize) -> Vec<f32> {
 }
 
 /// Multi-head self-attention with causal mask. Q, K, V projections,
-/// scaled-dot-product, output projection. Returns the residual to add
-/// back to the input.
+/// optional 2D RoPE, scaled-dot-product, output projection. Returns the
+/// residual to add back to the input.
 fn attention_forward(
     blk: &ImageBlock, x: &[f32], n_tokens: usize,
     cfg: &ImageTransformerConfig,
+    rope_cs: Option<&(Vec<f32>, Vec<f32>)>,
 ) -> Vec<f32> {
     let d = cfg.hidden_size;
     let h = cfg.num_heads;
@@ -471,99 +650,12 @@ fn attention_forward(
     linear_no_bias_forward(&blk.k_proj, &xn, n_tokens, &mut k);
     linear_no_bias_forward(&blk.v_proj, &xn, n_tokens, &mut v);
 
-    // Under the `metal` feature: if the sequence is long enough that the
-    // GPU flash-attention kernel beats two sgemms + CPU softmax, dispatch
-    // there in one shot. Layout conversion: pack [n_tokens, h*dh] into the
-    // kernel's expected [1, h, n_tokens, dh] (head-major).
-    #[cfg(feature = "metal")]
-    if n_tokens >= 256 {
-        let mut q_perm = vec![0.0_f32; h * n_tokens * dh];
-        let mut k_perm = vec![0.0_f32; h * n_tokens * dh];
-        let mut v_perm = vec![0.0_f32; h * n_tokens * dh];
-        for hi in 0..h {
-            for t in 0..n_tokens {
-                let src = t * d + hi * dh;
-                let dst = hi * n_tokens * dh + t * dh;
-                q_perm[dst..dst + dh].copy_from_slice(&q[src..src + dh]);
-                k_perm[dst..dst + dh].copy_from_slice(&k[src..src + dh]);
-                v_perm[dst..dst + dh].copy_from_slice(&v[src..src + dh]);
-            }
-        }
-        let scale_g = 1.0_f32 / (dh as f32).sqrt();
-        let mut out_perm = vec![0.0_f32; h * n_tokens * dh];
-        klearu_diffusion::metal_backend::flash_attention_causal_metal(
-            &q_perm, &k_perm, &v_perm, &mut out_perm,
-            1, h, n_tokens, n_tokens, dh, scale_g,
-        );
-        let mut attn_out = vec![0.0_f32; n_tokens * d];
-        for hi in 0..h {
-            for t in 0..n_tokens {
-                let src = hi * n_tokens * dh + t * dh;
-                let dst = t * d + hi * dh;
-                attn_out[dst..dst + dh].copy_from_slice(&out_perm[src..src + dh]);
-            }
-        }
-        let mut o = vec![0.0_f32; n_tokens * d];
-        linear_no_bias_forward(&blk.o_proj, &attn_out, n_tokens, &mut o);
-        return o;
+    if let Some((cos, sin)) = rope_cs {
+        apply_rope_pairs_inplace(&mut q, cos, sin, n_tokens, h, dh);
+        apply_rope_pairs_inplace(&mut k, cos, sin, n_tokens, h, dh);
     }
 
-    // Per-head SDPA, expressed as two sgemms that auto-route to Metal/Accelerate:
-    //   1. scores = Q_h · K_h^T   (sgemm_a_btrans: m=n, n=n, k=dh)
-    //   2. attn_h = scores · V_h  (sgemm_row_major: m=n, n=dh, k=n)
-    // The causal mask + per-row softmax happen on CPU between the two —
-    // the n×n score matrix per head is small (e.g. 320×320 = ~100k f32).
-    let scale = 1.0_f32 / (dh as f32).sqrt();
-    let mut attn_out = vec![0.0_f32; n_tokens * d];
-    let mut q_h = vec![0.0_f32; n_tokens * dh];
-    let mut k_h = vec![0.0_f32; n_tokens * dh];
-    let mut v_h = vec![0.0_f32; n_tokens * dh];
-    let mut scores = vec![0.0_f32; n_tokens * n_tokens];
-    let mut attn_h = vec![0.0_f32; n_tokens * dh];
-    for hi in 0..h {
-        // Gather head slices into contiguous [n, dh] buffers.
-        for t in 0..n_tokens {
-            let src_off = t * d + hi * dh;
-            let dst_off = t * dh;
-            q_h[dst_off..dst_off + dh].copy_from_slice(&q[src_off..src_off + dh]);
-            k_h[dst_off..dst_off + dh].copy_from_slice(&k[src_off..src_off + dh]);
-            v_h[dst_off..dst_off + dh].copy_from_slice(&v[src_off..src_off + dh]);
-        }
-        // scores = Q_h · K_h^T.
-        sgemm_a_btrans(n_tokens, n_tokens, dh, &q_h, &k_h, &mut scores);
-        // Scale + causal mask + softmax per row.
-        for qi in 0..n_tokens {
-            let row = &mut scores[qi * n_tokens..(qi + 1) * n_tokens];
-            for v in row.iter_mut() { *v *= scale; }
-            // Mask j > qi.
-            for j in (qi + 1)..n_tokens { row[j] = f32::NEG_INFINITY; }
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0_f32;
-            for s in row.iter_mut() {
-                *s = (*s - max).exp();
-                sum += *s;
-            }
-            if sum > 0.0 {
-                let inv = 1.0 / sum;
-                for s in row.iter_mut() { *s *= inv; }
-            }
-        }
-        // attn_h = scores · V_h.
-        sgemm_row_major(
-            n_tokens, dh, n_tokens,
-            1.0,
-            &scores, n_tokens,
-            &v_h, dh,
-            0.0,
-            &mut attn_h, dh,
-        );
-        // Scatter attn_h back into the [n, h*dh] output buffer.
-        for t in 0..n_tokens {
-            let dst_off = t * d + hi * dh;
-            let src_off = t * dh;
-            attn_out[dst_off..dst_off + dh].copy_from_slice(&attn_h[src_off..src_off + dh]);
-        }
-    }
+    let (_, attn_out) = crate::attention::forward(cfg, &q, &k, &v, n_tokens);
 
     let mut o = vec![0.0_f32; n_tokens * d];
     linear_no_bias_forward(&blk.o_proj, &attn_out, n_tokens, &mut o);
@@ -595,8 +687,14 @@ impl ImageTransformer {
         }
         let unified = self.config.unified_vocab_size();
         let (positions, _) = self.config.position_indices(token_ids, 0, None)?;
+        let rope_cs = if self.config.use_rope_2d {
+            let (coords, _) = self.config.rope_2d_coords(token_ids, 0, RopeState::default())?;
+            Some(self.config.rope_2d_cos_sin(&coords)?)
+        } else {
+            None
+        };
 
-        // 1. Token-embedding lookup + position embedding add.
+        // 1. Token-embedding lookup (+ additive position embedding when not using 2D RoPE).
         let mut x = vec![0.0_f32; n * d];
         for (i, &tid) in token_ids.iter().enumerate() {
             if (tid as usize) >= unified {
@@ -606,16 +704,20 @@ impl ImageTransformer {
                 });
             }
             let emb_off = (tid as usize) * d;
-            let pos_off = positions[i] * d;
             let dst = &mut x[i * d..(i + 1) * d];
-            for k in 0..d {
-                dst[k] = self.embed[emb_off + k] + self.pos_embed[pos_off + k];
+            if self.config.use_rope_2d {
+                dst.copy_from_slice(&self.embed[emb_off..emb_off + d]);
+            } else {
+                let pos_off = positions[i] * d;
+                for k in 0..d {
+                    dst[k] = self.embed[emb_off + k] + self.pos_embed[pos_off + k];
+                }
             }
         }
 
         // 2. Transformer blocks (each = pre-norm attention + pre-norm SwiGLU).
         for blk in &self.blocks {
-            let attn = attention_forward(blk, &x, n, &self.config);
+            let attn = attention_forward(blk, &x, n, &self.config, rope_cs.as_ref());
             for (xi, ai) in x.iter_mut().zip(attn.iter()) { *xi += ai; }
             let mlp = swiglu_forward(blk, &x, n);
             for (xi, mi) in x.iter_mut().zip(mlp.iter()) { *xi += mi; }
@@ -664,6 +766,7 @@ mod tests {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         };
         let model = ImageTransformer::from_config(cfg.clone());
         // [BOS, text*3, SEP, img*4] = 9 tokens.

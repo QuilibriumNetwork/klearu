@@ -33,11 +33,55 @@ impl Default for AdamWConfig {
     }
 }
 
+/// Learning rate schedule applied inside [`AdamW::step`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum LrSchedule {
+    /// Use `AdamWConfig::lr` as-is on every step.
+    #[default]
+    Constant,
+    /// Linear warmup from `0 → base_lr` over `warmup_steps`, then cosine decay
+    /// from `base_lr → min_lr` up to `total_steps` (clamped at `min_lr` thereafter).
+    Cosine {
+        base_lr: f32,
+        min_lr: f32,
+        warmup_steps: u64,
+        total_steps: u64,
+    },
+}
+
+impl LrSchedule {
+    /// Evaluate learning rate at 1-indexed optimizer `step`.
+    pub fn lr_at(&self, step: u64, fallback_lr: f32) -> f32 {
+        match *self {
+            Self::Constant => fallback_lr,
+            Self::Cosine {
+                base_lr,
+                min_lr,
+                warmup_steps,
+                total_steps,
+            } => {
+                if warmup_steps > 0 && step <= warmup_steps {
+                    return base_lr * (step as f64 / warmup_steps as f64) as f32;
+                }
+                if total_steps <= warmup_steps {
+                    return min_lr;
+                }
+                let progress = ((step.saturating_sub(warmup_steps)) as f64
+                    / (total_steps - warmup_steps) as f64)
+                    .clamp(0.0, 1.0);
+                let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
+                min_lr + (base_lr - min_lr) * cosine as f32
+            }
+        }
+    }
+}
+
 /// AdamW optimizer state. Holds first- and second-moment buffers
 /// shape-identical to the model's params, plus a step counter for
-/// bias correction.
+/// bias correction and optional LR schedule.
 pub struct AdamW {
     pub config: AdamWConfig,
+    pub schedule: LrSchedule,
     pub m: Gradients,
     pub v: Gradients,
     pub step: u64,
@@ -45,8 +89,17 @@ pub struct AdamW {
 
 impl AdamW {
     pub fn new(model: &ImageTransformer, config: AdamWConfig) -> Self {
+        Self::with_schedule(model, config, LrSchedule::Constant)
+    }
+
+    pub fn with_schedule(
+        model: &ImageTransformer,
+        config: AdamWConfig,
+        schedule: LrSchedule,
+    ) -> Self {
         Self {
             config,
+            schedule,
             m: Gradients::zeros_for(model),
             v: Gradients::zeros_for(model),
             step: 0,
@@ -59,6 +112,9 @@ impl AdamW {
     /// NOT decayed (standard convention).
     pub fn step(&mut self, model: &mut ImageTransformer, grad: &Gradients) {
         self.step += 1;
+        if !matches!(self.schedule, LrSchedule::Constant) {
+            self.config.lr = self.schedule.lr_at(self.step, self.config.lr);
+        }
         let mut cfg = self.config.clone();
         let bc1 = 1.0 - cfg.beta1.powi(self.step as i32);
         let bc2 = 1.0 - cfg.beta2.powi(self.step as i32);
@@ -169,6 +225,7 @@ mod tests {
             bos_token: 100, sep_image_token: 101, eos_token: 102,
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         }
     }
 
@@ -209,5 +266,22 @@ mod tests {
         // Norm gamma should be untouched.
         assert!((model.final_norm.gamma[0] - 1.0).abs() < 1e-7,
             "norm gamma should NOT be decayed: got {}", model.final_norm.gamma[0]);
+    }
+
+    #[test]
+    fn cosine_lr_schedule_warmup_and_decay() {
+        let sched = LrSchedule::Cosine {
+            base_lr: 3e-4,
+            min_lr: 3e-5,
+            warmup_steps: 10,
+            total_steps: 110,
+        };
+        assert!((sched.lr_at(5, 0.0) - 1.5e-4).abs() < 1e-7);
+        assert!((sched.lr_at(10, 0.0) - 3e-4).abs() < 1e-7);
+        // Halfway through cosine decay: step 60 => (base + min) / 2
+        assert!((sched.lr_at(60, 0.0) - 1.65e-4).abs() < 1e-7);
+        assert!((sched.lr_at(110, 0.0) - 3e-5).abs() < 1e-7);
+        // Clamped past total_steps
+        assert!((sched.lr_at(500, 0.0) - 3e-5).abs() < 1e-7);
     }
 }

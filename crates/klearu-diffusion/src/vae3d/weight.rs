@@ -381,3 +381,271 @@ impl WanVae {
         Ok(vae)
     }
 }
+
+/// Prefixes under which a Qwen-Image / Wan 2.1 VAE can live (either standalone
+/// or embedded inside a bundled all-in-one single-file Krea 2 checkpoint).
+const QWEN_VAE_PREFIXES: [&str; 4] = ["vae.", "first_stage_model.", "model.vae.", ""];
+
+fn detect_qwen_vae(comp: &ComponentTensors) -> Option<(&'static str, bool)> {
+    // Check explicit prefixes first so bundled checkpoints isolate only the VAE.
+    for prefix in QWEN_VAE_PREFIXES {
+        let diff_enc = format!("{prefix}encoder.conv_in.weight");
+        let diff_dec = format!("{prefix}decoder.conv_in.weight");
+        // Require a Wan/Qwen 3D VAE signal (RMSNorm `.gamma`, `quant_conv`, or
+        // 5D conv kernel) so 2D VAEs like Flux `ae.safetensors` never match.
+        let is_wan_vae = comp.has(&format!("{prefix}encoder.norm_out.gamma"))
+            || comp.has(&format!("{prefix}quant_conv.weight"))
+            || comp.shape(&diff_enc).is_some_and(|s| s.len() == 5);
+        if comp.has(&diff_enc) && comp.has(&diff_dec) && is_wan_vae {
+            return Some((prefix, false));
+        }
+        let native_enc = format!("{prefix}encoder.conv1.weight");
+        let native_dec = format!("{prefix}decoder.conv1.weight");
+        if comp.has(&native_enc) && comp.has(&native_dec) {
+            return Some((prefix, true));
+        }
+    }
+    None
+}
+
+/// True when `comp` contains a Qwen-Image / Wan 2.1 VAE (either Diffusers or
+/// ComfyUI / Wan-native naming, standalone or prefixed inside a bundled file).
+pub fn has_qwen_vae(comp: &ComponentTensors) -> bool {
+    detect_qwen_vae(comp).is_some()
+}
+
+/// Strip any bundled VAE prefix (`vae.`, `first_stage_model.`, `model.vae.`)
+/// and translate ComfyUI / Wan 2.1 native keys (`conv1`, `conv2`,
+/// `downsamples`, `upsamples`, `middle`, `head`, `residual.{0,2,3,6}`,
+/// `shortcut`, `qkv`) into Diffusers `WanVae` keys in place.
+///
+/// Returns `true` if a Qwen-Image / Wan 2.1 VAE was recognized.
+pub fn canonicalize_qwen_vae(comp: &mut ComponentTensors) -> bool {
+    let Some((prefix, is_native)) = detect_qwen_vae(comp) else {
+        return false;
+    };
+    if prefix.is_empty() && !is_native {
+        return true;
+    }
+    let old = std::mem::take(&mut comp.tensors);
+    comp.tensors = old
+        .into_iter()
+        .filter_map(|(name, r)| {
+            let key = name.strip_prefix(prefix)?;
+            let mapped = if is_native {
+                wan_native_to_diffusers(key)
+            } else {
+                key.to_string()
+            };
+            Some((mapped, r))
+        })
+        .collect();
+    true
+}
+
+/// Map one Wan 2.1 / ComfyUI `qwen_image_vae.safetensors` tensor name to
+/// Diffusers `AutoencoderKLQwenImage` / `AutoencoderKLWan` naming.
+pub fn wan_native_to_diffusers(name: &str) -> String {
+    let mut k = if let Some(rest) = name.strip_prefix("conv1.") {
+        format!("quant_conv.{rest}")
+    } else if let Some(rest) = name.strip_prefix("conv2.") {
+        format!("post_quant_conv.{rest}")
+    } else if let Some(rest) = name.strip_prefix("encoder.conv1.") {
+        format!("encoder.conv_in.{rest}")
+    } else if let Some(rest) = name.strip_prefix("encoder.downsamples.") {
+        format!("encoder.down_blocks.{rest}")
+    } else if let Some(rest) = name.strip_prefix("encoder.middle.") {
+        remap_middle("encoder", rest)
+    } else if let Some(rest) = name.strip_prefix("encoder.head.0.") {
+        format!("encoder.norm_out.{rest}")
+    } else if let Some(rest) = name.strip_prefix("encoder.head.2.") {
+        format!("encoder.conv_out.{rest}")
+    } else if let Some(rest) = name.strip_prefix("decoder.conv1.") {
+        format!("decoder.conv_in.{rest}")
+    } else if let Some(rest) = name.strip_prefix("decoder.middle.") {
+        remap_middle("decoder", rest)
+    } else if let Some(rest) = name.strip_prefix("decoder.upsamples.") {
+        remap_decoder_upsamples(rest)
+    } else if let Some(rest) = name.strip_prefix("decoder.head.0.") {
+        format!("decoder.norm_out.{rest}")
+    } else if let Some(rest) = name.strip_prefix("decoder.head.2.") {
+        format!("decoder.conv_out.{rest}")
+    } else {
+        name.to_string()
+    };
+
+    // ResNet & attention internals.
+    for (old, new) in [
+        (".residual.0.", ".norm1."),
+        (".residual.2.", ".conv1."),
+        (".residual.3.", ".norm2."),
+        (".residual.6.", ".conv2."),
+        (".shortcut.", ".conv_shortcut."),
+        (".qkv.", ".to_qkv."),
+    ] {
+        k = k.replace(old, new);
+    }
+    k
+}
+
+fn remap_middle(side: &str, rest: &str) -> String {
+    if let Some(tail) = rest.strip_prefix("0.") {
+        format!("{side}.mid_block.resnets.0.{tail}")
+    } else if let Some(tail) = rest.strip_prefix("1.") {
+        format!("{side}.mid_block.attentions.0.{tail}")
+    } else if let Some(tail) = rest.strip_prefix("2.") {
+        format!("{side}.mid_block.resnets.1.{tail}")
+    } else {
+        format!("{side}.mid_block.{rest}")
+    }
+}
+
+fn remap_decoder_upsamples(rest: &str) -> String {
+    // Wan 2.1 / Qwen-Image (`num_res_blocks = 2`): flat list of 15 modules:
+    // 4 stages × (3 resnets + 1 upsampler), except the last stage omits the upsampler.
+    if let Some((idx_str, tail)) = rest.split_once('.') {
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            let stage = idx / 4;
+            let within = idx % 4;
+            if within < 3 {
+                return format!("decoder.up_blocks.{stage}.resnets.{within}.{tail}");
+            } else {
+                return format!("decoder.up_blocks.{stage}.upsamplers.0.{tail}");
+            }
+        }
+    }
+    format!("decoder.up_blocks.{rest}")
+}
+
+#[cfg(test)]
+mod qwen_canonical_tests {
+    use super::*;
+    use crate::vae3d::WanVaeConfig;
+
+    /// Inverse mapping for test construction: Diffusers key -> Wan/ComfyUI native key.
+    fn diffusers_to_wan_native(name: &str) -> String {
+        let mut k = name.to_string();
+        for (old, new) in [
+            (".norm1.", ".residual.0."),
+            (".conv1.", ".residual.2."),
+            (".norm2.", ".residual.3."),
+            (".conv2.", ".residual.6."),
+            (".conv_shortcut.", ".shortcut."),
+            (".to_qkv.", ".qkv."),
+        ] {
+            k = k.replace(old, new);
+        }
+        if let Some(rest) = k.strip_prefix("quant_conv.") {
+            return format!("conv1.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("post_quant_conv.") {
+            return format!("conv2.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.conv_in.") {
+            return format!("encoder.conv1.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.down_blocks.") {
+            return format!("encoder.downsamples.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.mid_block.resnets.0.") {
+            return format!("encoder.middle.0.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.mid_block.attentions.0.") {
+            return format!("encoder.middle.1.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.mid_block.resnets.1.") {
+            return format!("encoder.middle.2.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.norm_out.") {
+            return format!("encoder.head.0.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("encoder.conv_out.") {
+            return format!("encoder.head.2.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("decoder.conv_in.") {
+            return format!("decoder.conv1.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("decoder.mid_block.resnets.0.") {
+            return format!("decoder.middle.0.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("decoder.mid_block.attentions.0.") {
+            return format!("decoder.middle.1.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("decoder.mid_block.resnets.1.") {
+            return format!("decoder.middle.2.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("decoder.up_blocks.") {
+            let (stage_s, after) = rest.split_once('.').unwrap();
+            let stage: usize = stage_s.parse().unwrap();
+            if let Some(r_tail) = after.strip_prefix("resnets.") {
+                let (w_s, tail) = r_tail.split_once('.').unwrap();
+                let w: usize = w_s.parse().unwrap();
+                return format!("decoder.upsamples.{}.{tail}", stage * 4 + w);
+            }
+            if let Some(tail) = after.strip_prefix("upsamplers.0.") {
+                return format!("decoder.upsamples.{}.{tail}", stage * 4 + 3);
+            }
+        }
+        if let Some(rest) = k.strip_prefix("decoder.norm_out.") {
+            return format!("decoder.head.0.{rest}");
+        }
+        if let Some(rest) = k.strip_prefix("decoder.conv_out.") {
+            return format!("decoder.head.2.{rest}");
+        }
+        k
+    }
+
+    #[test]
+    fn canonicalizes_comfyui_wan_native_and_bundled_qwen_vae_completely() {
+        let vae = WanVae::new(WanVaeConfig::qwen_image());
+        let specs = vae.tensor_specs();
+        for prefix in QWEN_VAE_PREFIXES {
+            for native in [false, true] {
+                let mut comp = ComponentTensors {
+                    mmaps: Vec::new(),
+                    owned: Vec::new(),
+                    tensors: Default::default(),
+                };
+                // Also include unrelated transformer tensor to verify bundled isolation.
+                comp.append_synth_tensor(
+                    "transformer_blocks.0.attn.to_q.weight",
+                    safetensors::Dtype::F32,
+                    vec![1],
+                    &1.0_f32.to_le_bytes(),
+                )
+                .unwrap();
+                for (name, numel) in &specs {
+                    let key = if native {
+                        diffusers_to_wan_native(name)
+                    } else {
+                        name.clone()
+                    };
+                    // Use zero-length synthetic metadata via TensorRef with exact shape.
+                    comp.tensors.insert(
+                        format!("{prefix}{key}"),
+                        crate::weight::loader::TensorRef {
+                            mmap_index: usize::MAX,
+                            offset: 0,
+                            end: 0,
+                            dtype: safetensors::Dtype::F32,
+                            ggml_type: None,
+                            shape: vec![*numel],
+                        },
+                    );
+                }
+                assert!(has_qwen_vae(&comp), "prefix={prefix} native={native}");
+                assert!(canonicalize_qwen_vae(&mut comp));
+                assert!(
+                    vae.missing_tensors(&comp).is_empty(),
+                    "prefix={prefix} native={native} missing: {:?}",
+                    vae.missing_tensors(&comp)
+                );
+                assert!(
+                    vae.mismatched_tensors(&comp).is_empty(),
+                    "prefix={prefix} native={native} mismatched: {:?}",
+                    vae.mismatched_tensors(&comp)
+                );
+            }
+        }
+    }
+}

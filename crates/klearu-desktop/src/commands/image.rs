@@ -263,19 +263,37 @@ async fn prepare_cond_bias_inmem(
 ) -> Result<Option<Vec<f32>>> {
     let diff_cfg = workspace.diffusion.config();
     let Some(checkpoint) = diff_cfg.checkpoint.clone() else { return Ok(None); };
-    let detect = tokio::task::spawn_blocking(move || -> Result<ClipFormat> {
+    // CLIP-space cond-bias applies only to single-file SD 1.5 / SDXL safetensors.
+    // Skip directory checkpoints, GGUF files, and Krea 2 / Flux / HiDream cleanly.
+    if checkpoint.is_dir()
+        || checkpoint
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("safetensors"))
+    {
+        return Ok(None);
+    }
+    let detect = tokio::task::spawn_blocking(move || -> Result<Option<ClipFormat>> {
+        #[cfg(target_os = "macos")]
+        if klearu_diffusion::krea2::runner::is_krea2_checkpoint(&checkpoint)
+            || klearu_diffusion::flux_runner::is_flux_checkpoint(&checkpoint)
+        {
+            return Ok(None);
+        }
         use klearu_diffusion::weight::{SDFormat, SingleFileLoader};
         let loader = SingleFileLoader::open(&checkpoint)
             .map_err(|e| DesktopError::engine(format!("open checkpoint: {e}")))?;
         match loader.metadata.architecture_variant() {
-            SDFormat::Sd15 => Ok(ClipFormat::Sd15),
-            SDFormat::Sdxl => Ok(ClipFormat::Sdxl),
-            _ => Err(DesktopError::bad_input("checkpoint not SD 1.5 or SDXL")),
+            SDFormat::Sd15 => Ok(Some(ClipFormat::Sd15)),
+            SDFormat::Sdxl => Ok(Some(ClipFormat::Sdxl)),
+            _ => Ok(None),
         }
     })
     .await
     .map_err(|e| DesktopError::engine(format!("join: {e}")))?;
-    let format = match detect { Ok(f) => f, Err(_) => return Ok(None) };
+    let Some(format) = (match detect { Ok(f) => f, Err(_) => return Ok(None) }) else {
+        return Ok(None);
+    };
     let cad = match format { ClipFormat::Sd15 => 768, ClipFormat::Sdxl => 2048 };
     let state = workspace.memory.user_vector_load(format.user_vector_key(), cad)?;
     if state.n_pos + state.n_neg == 0 || state.alpha == 0.0 {
@@ -283,6 +301,47 @@ async fn prepare_cond_bias_inmem(
     }
     let scaled: Vec<f32> = state.vec.iter().map(|v| state.alpha * v).collect();
     Ok(Some(scaled))
+}
+
+/// Header-only probe of the currently configured image checkpoint + LoRAs so
+/// the UI can display model family, quantization (GGUF / scaled FP8), embedded
+/// bundled components, and LoRA validity before starting generation.
+#[tauri::command]
+pub async fn image_checkpoint_info(
+    workspace: State<'_, Arc<Workspace>>,
+) -> Result<crate::engine::diffusion::CheckpointInfo> {
+    let cfg = workspace.diffusion.config();
+    tokio::task::spawn_blocking(move || crate::engine::diffusion::probe_checkpoint(&cfg))
+        .await
+        .map_err(|e| DesktopError::engine(format!("join: {e}")))
+}
+
+/// Scan any folder (recursively up to depth 4) and classify all model
+/// directories, checkpoints, VAEs, text encoders, tokenizers, and LoRAs.
+#[tauri::command]
+pub async fn image_scan_folder(
+    path: String,
+) -> Result<Vec<crate::engine::model_scan::DiscoveredModelFile>> {
+    let root = std::path::PathBuf::from(path);
+    tokio::task::spawn_blocking(move || crate::engine::model_scan::scan_folder(&root))
+        .await
+        .map_err(|e| DesktopError::engine(format!("join: {e}")))?
+}
+
+/// Classify one or more arbitrary file/directory paths (e.g. from drag-and-drop
+/// or multi-select) so the UI can explain each file and assign it to the right slot.
+#[tauri::command]
+pub async fn image_classify_paths(
+    paths: Vec<String>,
+) -> Result<Vec<crate::engine::model_scan::DiscoveredModelFile>> {
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter_map(|p| crate::engine::model_scan::classify_path(std::path::Path::new(&p)))
+            .collect()
+    })
+    .await
+    .map_err(|e| DesktopError::engine(format!("join: {e}")))
 }
 
 #[tauri::command]
@@ -594,6 +653,10 @@ pub struct ImageInpaintArgs {
     pub karras: Option<bool>,
     #[serde(default)]
     pub conversation_id: Option<i64>,
+    #[serde(default)]
+    pub width: Option<usize>,
+    #[serde(default)]
+    pub height: Option<usize>,
     /// PNG bytes of the source image.
     pub input_bytes: Vec<u8>,
     /// PNG bytes of the grayscale mask (white = regenerate, black = keep).
@@ -625,8 +688,8 @@ pub async fn image_inpaint(
             sampler: args.sampler.clone(),
             karras: args.karras.unwrap_or(false),
             conversation_id: args.conversation_id,
-            width: None,
-            height: None,
+            width: args.width,
+            height: args.height,
         },
         on_event,
     )

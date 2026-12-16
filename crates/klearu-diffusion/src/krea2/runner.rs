@@ -11,12 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::config::{Krea2Config, LATENT_CHANNELS, PIXELS_PER_TOKEN};
 use super::gpu::GpuKrea2Transformer;
+use super::lora::{self, Krea2LoraSpec};
 use super::model::{pack_latents, unpack_latents};
 use super::names;
-use super::text::Krea2TextEncoder;
+use super::text::{self, Krea2TextEncoder};
 use crate::image_io::{downsample_mask, load_image_bytes_as_chw_f32, load_mask_bytes};
 use crate::scheduler::{FlowMatchConfig, FlowMatchScheduler, Scheduler};
-use crate::vae3d::{GpuImageVae, WanVae, WanVaeConfig};
+use crate::vae3d::{self, GpuImageVae, WanVae, WanVaeConfig};
 use crate::weight::loader::ComponentTensors;
 use crate::{DiffusionError, Result};
 
@@ -56,18 +57,22 @@ impl Krea2Variant {
 
 /// Where to find the model. `checkpoint` is a Krea 2 directory in diffusers
 /// layout (`model_index.json`, `transformer/`, `text_encoder/`, `tokenizer/`,
-/// `vae/`) or a single-file transformer (`turbo.safetensors`/`raw.safetensors`).
-/// Companion components come from explicit overrides, then subfolders beside
-/// the checkpoint, then another Krea 2 snapshot in the Hugging Face cache.
+/// `vae/`), a single-file transformer (`.safetensors` or `.gguf`), or an
+/// all-in-one bundled checkpoint embedding the VAE and/or text encoder.
+/// Companion components come from explicit overrides, then embedded tensors in
+/// a bundled checkpoint, then subfolders beside the checkpoint, then another
+/// Krea 2 snapshot in the Hugging Face cache.
 #[derive(Debug, Clone, Default)]
 pub struct Krea2LoadSpec {
     pub checkpoint: PathBuf,
-    /// A `text_encoder/` directory (Qwen3-VL-4B).
+    /// A `text_encoder/` directory or single `.safetensors`/`.gguf` file (Qwen3-VL-4B).
     pub text_encoder: Option<PathBuf>,
-    /// A `tokenizer.json`.
+    /// A `tokenizer.json` or its directory.
     pub tokenizer: Option<PathBuf>,
-    /// A `vae/` directory (Qwen-Image VAE).
+    /// A `vae/` directory or single `.safetensors`/`.gguf` file (Qwen-Image VAE).
     pub vae: Option<PathBuf>,
+    /// Optional Krea 2 LoRA / DoRA `.safetensors` adapters merged before GPU upload.
+    pub loras: Vec<Krea2LoraSpec>,
     /// `None` = detect (`model_index.json`'s `is_distilled`, else the file name).
     pub variant: Option<Krea2Variant>,
     /// Load the text encoder for each generation and free it before
@@ -124,7 +129,94 @@ pub struct Krea2Image {
     pub width: usize,
 }
 
-/// True for a Krea 2 directory or a single-file Krea 2 transformer.
+/// Where a Krea 2 companion component (`text_encoder`, `tokenizer`, or `vae`)
+/// resolves from when probing a [`Krea2LoadSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompanionResolution {
+    Explicit(PathBuf),
+    Embedded,
+    Beside(PathBuf),
+    HfCache(PathBuf),
+    Invalid(String),
+    Missing,
+}
+
+/// Header-only readiness summary for Krea 2's three companion components.
+#[derive(Debug, Clone)]
+pub struct Krea2CompanionStatus {
+    pub text_encoder: CompanionResolution,
+    pub tokenizer: CompanionResolution,
+    pub vae: CompanionResolution,
+}
+
+/// Inspect how Krea 2's companion components will resolve for `spec` without
+/// loading any weights or touching the GPU.
+pub fn probe_krea2_companions(spec: &Krea2LoadSpec) -> Krea2CompanionStatus {
+    let ck = &spec.checkpoint;
+    let root = checkpoint_root(ck);
+    let single_comp = if ck.is_file() {
+        ComponentTensors::open_file(ck).ok()
+    } else {
+        None
+    };
+    let bundled_te = single_comp.as_ref().is_some_and(text::has_qwen3_text);
+    let bundled_vae = single_comp.as_ref().is_some_and(vae3d::weight::has_qwen_vae);
+
+    let probe_slot = |explicit: Option<&PathBuf>, bundled: bool, sub: &str, usable: fn(&Path) -> bool| -> CompanionResolution {
+        if let Some(p) = explicit {
+            return if usable(p) {
+                CompanionResolution::Explicit(p.clone())
+            } else {
+                CompanionResolution::Invalid(format!("{} is not a valid Krea 2 {sub}", p.display()))
+            };
+        }
+        if bundled {
+            return CompanionResolution::Embedded;
+        }
+        let own = root.join(sub);
+        if usable(&own) {
+            return CompanionResolution::Beside(own);
+        }
+        if let Some(found) = hf_cache_dirs()
+            .into_iter()
+            .flat_map(|hub| krea2_snapshots(&hub))
+            .map(|snap| snap.join(sub))
+            .find(|p| usable(p))
+        {
+            return CompanionResolution::HfCache(found);
+        }
+        CompanionResolution::Missing
+    };
+
+    let text_encoder = probe_slot(spec.text_encoder.as_ref(), bundled_te, "text_encoder", usable_text_encoder);
+    let vae = probe_slot(spec.vae.as_ref(), bundled_vae, "vae", usable_vae);
+    let tokenizer = if let Some(p) = spec.tokenizer.as_ref() {
+        let usable = if p.is_dir() { p.join("tokenizer.json").is_file() } else { p.is_file() };
+        if usable {
+            CompanionResolution::Explicit(if p.is_dir() { p.join("tokenizer.json") } else { p.clone() })
+        } else {
+            CompanionResolution::Invalid(format!("{} is not a tokenizer.json or directory", p.display()))
+        }
+    } else if root.join("tokenizer.json").is_file() {
+        CompanionResolution::Beside(root.join("tokenizer.json"))
+    } else if root.join("tokenizer/tokenizer.json").is_file() {
+        CompanionResolution::Beside(root.join("tokenizer/tokenizer.json"))
+    } else if let Some(found) = hf_cache_dirs()
+        .into_iter()
+        .flat_map(|hub| krea2_snapshots(&hub))
+        .map(|snap| snap.join("tokenizer/tokenizer.json"))
+        .find(|p| p.is_file())
+    {
+        CompanionResolution::HfCache(found)
+    } else {
+        CompanionResolution::Missing
+    };
+
+    Krea2CompanionStatus { text_encoder, tokenizer, vae }
+}
+
+/// True for a Krea 2 directory or a single-file Krea 2 checkpoint
+/// (`.safetensors` or `.gguf`, transformer-only or all-in-one bundled).
 pub fn is_krea2_checkpoint(path: &Path) -> bool {
     if path.is_dir() {
         let class_is = |file: PathBuf, want: &str| -> bool {
@@ -137,7 +229,7 @@ pub fn is_krea2_checkpoint(path: &Path) -> bool {
         return class_is(path.join("model_index.json"), "Krea2Pipeline")
             || class_is(path.join("transformer/config.json"), "Krea2Transformer2DModel");
     }
-    path.extension().and_then(|e| e.to_str()) == Some("safetensors")
+    is_weight_file(path)
         && ComponentTensors::open_file(path)
             .map(|c| names::is_krea2_transformer(&c))
             .unwrap_or(false)
@@ -156,7 +248,7 @@ pub struct Krea2Runner {
 
 enum TextEncoder {
     Resident(Box<Krea2TextEncoder>),
-    OnDemand { dir: PathBuf, tokenizer: PathBuf },
+    OnDemand { path: PathBuf, tokenizer: PathBuf },
 }
 
 impl Krea2Runner {
@@ -172,19 +264,39 @@ impl Krea2Runner {
         let ck = &spec.checkpoint;
         let dir = ck.is_dir().then(|| ck.clone());
 
+        // Validate LoRA file paths up front before allocating the ~25 GB transformer.
+        for l in &spec.loras {
+            if !l.path.is_file() {
+                return Err(layout(format!("Krea 2 LoRA file not found: {}", l.path.display())));
+            }
+        }
+
+        // For a single-file checkpoint, mmap the header once up front so we can
+        // detect bundled VAE / text encoder tensors before resolving companions.
+        let mut single_file_comp = match &dir {
+            Some(_) => None,
+            None => Some(ComponentTensors::open_file(ck)?),
+        };
+        let bundled_te = single_file_comp.as_ref().is_some_and(text::has_qwen3_text);
+        let bundled_vae = single_file_comp.as_ref().is_some_and(vae3d::weight::has_qwen_vae);
+
         // Resolve companion components before allocating the ~25 GB transformer.
-        // A checkpoint file uses the same sibling layout as a model directory.
+        // A checkpoint file uses embedded tensors if bundled, else the same
+        // sibling layout as a model directory, else the HF cache.
         let root = checkpoint_root(ck);
-        let te_dir = resolve_component(spec.text_encoder.as_ref(), Some(&root), "text_encoder", |p| {
-            has_safetensors(p) && p.join("config.json").is_file()
-        })?;
-        let tok = resolve_component(spec.tokenizer.as_ref(), Some(&root), "tokenizer", |p| {
-            if p.is_dir() { p.join("tokenizer.json").is_file() } else { p.is_file() }
-        })?;
-        let tok = if tok.is_dir() { tok.join("tokenizer.json") } else { tok };
-        let vae_dir = resolve_component(spec.vae.as_ref(), Some(&root), "vae", |p| {
-            has_safetensors(p) && p.join("config.json").is_file()
-        })?;
+        let te_path = if spec.text_encoder.is_none() && bundled_te {
+            tracing::info!("krea2: using embedded Qwen3-VL text encoder from checkpoint");
+            ck.clone()
+        } else {
+            resolve_component(spec.text_encoder.as_ref(), Some(&root), "text_encoder", usable_text_encoder)?
+        };
+        let tok = resolve_tokenizer(spec.tokenizer.as_ref(), Some(&root))?;
+        let vae_path = if spec.vae.is_none() && bundled_vae {
+            tracing::info!("krea2: using embedded Qwen-Image VAE from checkpoint");
+            ck.clone()
+        } else {
+            resolve_component(spec.vae.as_ref(), Some(&root), "vae", usable_vae)?
+        };
 
         // ---- variant ----
         let variant = spec.variant.unwrap_or_else(|| detect_variant(ck));
@@ -197,9 +309,14 @@ impl Krea2Runner {
                     .map_err(|e| layout(format!("{}: transformer/config.json: {e}", d.display())))?;
                 (Krea2Config::from_json(&cfg_text)?, ComponentTensors::open_dir(&d.join("transformer"))?)
             }
-            None => (Krea2Config::default(), ComponentTensors::open_file(ck)?),
+            None => (Krea2Config::default(), single_file_comp.take().unwrap()),
         };
         names::canonicalize(&mut comp);
+        if !spec.loras.is_empty() {
+            on_progress("merging Krea 2 LoRAs");
+            let patched = lora::apply_loras(&mut comp, &spec.loras)?;
+            tracing::info!(loras = spec.loras.len(), tensors = patched, "krea2 LoRAs merged");
+        }
         let transformer = GpuKrea2Transformer::load(cfg, &comp, |i, n| {
             tracing::debug!("krea2 transformer block {i}/{n} uploaded");
         })?;
@@ -208,26 +325,33 @@ impl Krea2Runner {
         // ---- text encoder + tokenizer ----
         on_progress("loading Qwen3-VL text encoder");
         let text = if spec.offload_text_encoder {
-            TextEncoder::OnDemand { dir: te_dir, tokenizer: tok }
+            TextEncoder::OnDemand { path: te_path, tokenizer: tok }
         } else {
-            TextEncoder::Resident(Box::new(Krea2TextEncoder::load(&te_dir, &tok)?))
+            TextEncoder::Resident(Box::new(Krea2TextEncoder::load(&te_path, &tok)?))
         };
 
         // ---- VAE ----
         on_progress("loading Qwen-Image VAE");
-        let vae_cfg_text = std::fs::read_to_string(vae_dir.join("config.json"))
-            .map_err(|e| layout(format!("{}: config.json: {e}", vae_dir.display())))?;
-        let vae_cfg = WanVaeConfig::from_json(&vae_cfg_text)?;
+        let vae_cfg = if vae_path.is_dir() && vae_path.join("config.json").is_file() {
+            let vae_cfg_text = std::fs::read_to_string(vae_path.join("config.json"))
+                .map_err(|e| layout(format!("{}: config.json: {e}", vae_path.display())))?;
+            WanVaeConfig::from_json(&vae_cfg_text)?
+        } else {
+            WanVaeConfig::qwen_image()
+        };
         if vae_cfg.latents_mean.len() != LATENT_CHANNELS || vae_cfg.latents_std.len() != LATENT_CHANNELS {
             return Err(layout(format!(
                 "{} is not the 16-channel Qwen-Image VAE (latents_mean/std missing)",
-                vae_dir.display()
+                vae_path.display()
             )));
         }
         let (latents_mean, latents_std) = (vae_cfg.latents_mean.clone(), vae_cfg.latents_std.clone());
-        let vae_cpu = WanVae::load(vae_cfg, &ComponentTensors::open_dir(&vae_dir)?)?;
+        let mut vae_comp = ComponentTensors::open_path(&vae_path)?;
+        vae3d::weight::canonicalize_qwen_vae(&mut vae_comp);
+        let vae_cpu = WanVae::load(vae_cfg, &vae_comp)?;
         let vae = GpuImageVae::from_vae(&vae_cpu);
         drop(vae_cpu);
+        drop(vae_comp);
 
         tracing::info!(?variant, "Krea 2 loaded");
         Ok(Self { variant, transformer, text, vae, latents_mean, latents_std })
@@ -377,8 +501,8 @@ impl Krea2Runner {
     ) -> Result<(Vec<f32>, usize, Option<Vec<f32>>)> {
         match &self.text {
             TextEncoder::Resident(te) => self.encode_prompts(te, opts, use_cfg),
-            TextEncoder::OnDemand { dir, tokenizer } => {
-                let te = Krea2TextEncoder::load(dir, tokenizer)?;
+            TextEncoder::OnDemand { path, tokenizer } => {
+                let te = Krea2TextEncoder::load(path, tokenizer)?;
                 self.encode_prompts(&te, opts, use_cfg)
                 // `te` drops here, before the transformer needs the room.
             }
@@ -476,16 +600,62 @@ fn checkpoint_root(checkpoint: &Path) -> PathBuf {
     }
 }
 
-fn has_safetensors(dir: &Path) -> bool {
+fn is_weight_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors") || e.eq_ignore_ascii_case("gguf"))
+}
+
+fn has_weights(dir: &Path) -> bool {
     std::fs::read_dir(dir)
-        .map(|rd| rd.flatten().any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("safetensors")))
+        .map(|rd| rd.flatten().any(|e| is_weight_file(&e.path())))
         .unwrap_or(false)
 }
 
-/// Pick a component directory: the explicit override, then the checkpoint's
-/// own subfolder, then the same subfolder of any Krea 2 snapshot in the
-/// Hugging Face cache (the shared components are byte-identical between
-/// Turbo and Raw, so a Raw download can borrow Turbo's).
+fn usable_text_encoder(p: &Path) -> bool {
+    if p.is_dir() {
+        has_weights(p)
+    } else {
+        is_weight_file(p)
+            && ComponentTensors::open_file(p)
+                .map(|c| text::has_qwen3_text(&c))
+                .unwrap_or(false)
+    }
+}
+
+fn usable_vae(p: &Path) -> bool {
+    if p.is_dir() {
+        has_weights(p)
+    } else {
+        is_weight_file(p)
+            && ComponentTensors::open_file(p)
+                .map(|c| vae3d::weight::has_qwen_vae(&c))
+                .unwrap_or(false)
+    }
+}
+
+fn resolve_tokenizer(explicit: Option<&PathBuf>, dir: Option<&Path>) -> Result<PathBuf> {
+    if explicit.is_none() {
+        if let Some(d) = dir {
+            let direct = d.join("tokenizer.json");
+            if direct.is_file() {
+                return Ok(direct);
+            }
+        }
+    }
+    let tok = resolve_component(explicit, dir, "tokenizer", |p| {
+        if p.is_dir() { p.join("tokenizer.json").is_file() } else { p.is_file() }
+    })?;
+    Ok(if tok.is_dir() { tok.join("tokenizer.json") } else { tok })
+}
+
+/// Pick a component path (directory or single `.safetensors`/`.gguf` file):
+/// the explicit override, then the checkpoint's own subfolder, then the same
+/// subfolder of any Krea 2 snapshot in the Hugging Face cache (the shared
+/// components are byte-identical between Turbo and Raw, so a Raw download can
+/// borrow Turbo's).
 fn resolve_component(
     explicit: Option<&PathBuf>,
     dir: Option<&Path>,
@@ -498,8 +668,12 @@ fn resolve_component(
         } else {
             Err(DiffusionError::Layout(format!(
                 "invalid Krea 2 {sub} path: {} (expected {})",
-                p.display(), if sub == "tokenizer" { "tokenizer.json or its directory" }
-                    else { "a directory containing config.json and safetensors weights" }
+                p.display(),
+                if sub == "tokenizer" {
+                    "tokenizer.json or its directory"
+                } else {
+                    "a .safetensors/.gguf file or directory containing weights"
+                }
             )))
         };
     }
@@ -597,7 +771,7 @@ mod tests {
             let root = checkpoint_root(checkpoint);
             assert_eq!(root, fixture.0);
             for sub in ["text_encoder", "vae"] {
-                assert_eq!(resolve_component(None, Some(&root), sub, has_safetensors).unwrap(), root.join(sub));
+                assert_eq!(resolve_component(None, Some(&root), sub, has_weights).unwrap(), root.join(sub));
             }
             assert_eq!(resolve_component(None, Some(&root), "tokenizer", |p| p.join("tokenizer.json").is_file()).unwrap(), root.join("tokenizer"));
         }
@@ -631,5 +805,103 @@ mod tests {
         };
         assert!(error.contains("invalid Krea 2 text_encoder path"), "{error}");
         assert!(error.contains("missing"));
+    }
+
+    #[test]
+    fn detects_gguf_checkpoints_single_file_companions_and_bundled_checkpoints() {
+        let fixture = Fixture::new();
+
+        // 1. GGUF single-file Krea 2 checkpoint (minimal valid GGUF v3 header + F32 marker tensor).
+        let gguf_path = fixture.0.join("krea2-turbo-Q4_K_M.gguf");
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes()); // version
+            buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+            buf.extend_from_slice(&0u64.to_le_bytes()); // kv_count
+            let name = b"model.diffusion_model.txtfusion.projector.weight";
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims
+            buf.extend_from_slice(&2u64.to_le_bytes()); // ne[0] = 2
+            buf.extend_from_slice(&0u32.to_le_bytes()); // GGML F32
+            buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+            buf.extend_from_slice(&1.5_f32.to_le_bytes());
+            buf.extend_from_slice(&(-2.25_f32).to_le_bytes());
+            std::fs::write(&gguf_path, &buf).unwrap();
+        }
+        assert!(is_krea2_checkpoint(&gguf_path));
+        assert_eq!(detect_variant(&gguf_path), Krea2Variant::Turbo);
+        let mut gguf_comp = ComponentTensors::open_file(&gguf_path).unwrap();
+        names::canonicalize(&mut gguf_comp);
+        assert_eq!(gguf_comp.get_f32("text_fusion.projector.weight").unwrap(), vec![1.5, -2.25]);
+
+        // 2. Single-file ComfyUI VAE and single-file Qwen3-VL text encoder accepted directly.
+        let vae_file = fixture.0.join("qwen_image_vae.safetensors");
+        {
+            let bytes = 1.0_f32.to_le_bytes();
+            let t1 = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &bytes).unwrap();
+            let t2 = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &bytes).unwrap();
+            safetensors::tensor::serialize_to_file(
+                [("encoder.conv1.weight", t1), ("decoder.conv1.weight", t2)],
+                &None,
+                &vae_file,
+            )
+            .unwrap();
+        }
+        let te_file = fixture.0.join("qwen_3_4b.safetensors");
+        {
+            let bytes = 1.0_f32.to_le_bytes();
+            let t1 = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &bytes).unwrap();
+            let t2 = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &bytes).unwrap();
+            safetensors::tensor::serialize_to_file(
+                [("model.embed_tokens.weight", t1), ("model.layers.0.self_attn.q_proj.weight", t2)],
+                &None,
+                &te_file,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            resolve_component(Some(&vae_file), Some(&fixture.0), "vae", usable_vae).unwrap(),
+            vae_file
+        );
+        assert_eq!(
+            resolve_component(Some(&te_file), Some(&fixture.0), "text_encoder", usable_text_encoder).unwrap(),
+            te_file
+        );
+        // Swapped VAE/TE must be rejected clearly before GPU allocation.
+        assert!(resolve_component(Some(&vae_file), Some(&fixture.0), "text_encoder", usable_text_encoder).is_err());
+        assert!(resolve_component(Some(&te_file), Some(&fixture.0), "vae", usable_vae).is_err());
+
+        // 3. Direct sibling `tokenizer.json` without `tokenizer/` subfolder.
+        let direct_tok = fixture.0.join("tokenizer.json");
+        std::fs::write(&direct_tok, "{}").unwrap();
+        assert_eq!(resolve_tokenizer(None, Some(&fixture.0)).unwrap(), direct_tok);
+
+        // 4. All-in-one bundled checkpoint exposes transformer, VAE, and text encoder.
+        let bundled_path = fixture.0.join("krea2-all-in-one.safetensors");
+        {
+            let bytes = 1.0_f32.to_le_bytes();
+            let tv = || safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &bytes).unwrap();
+            safetensors::tensor::serialize_to_file(
+                [
+                    ("model.diffusion_model.txtfusion.projector.weight", tv()),
+                    ("first_stage_model.encoder.conv1.weight", tv()),
+                    ("first_stage_model.decoder.conv1.weight", tv()),
+                    ("cond_stage_model.embed_tokens.weight", tv()),
+                    ("cond_stage_model.layers.0.self_attn.q_proj.weight", tv()),
+                ],
+                &None,
+                &bundled_path,
+            )
+            .unwrap();
+        }
+        assert!(is_krea2_checkpoint(&bundled_path));
+        let bundled = ComponentTensors::open_file(&bundled_path).unwrap();
+        assert!(vae3d::weight::has_qwen_vae(&bundled));
+        assert!(text::has_qwen3_text(&bundled));
     }
 }

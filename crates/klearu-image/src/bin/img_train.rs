@@ -6,8 +6,8 @@ use klearu_image::{
     conditioning::{self, Conditioning},
     grad::Gradients,
     model::{ImageTransformer, ImageTransformerConfig},
-    optim::{AdamW, AdamWConfig},
-    train::{assemble_batch, cross_entropy_loss, read_manifest, TrainExample},
+    optim::{AdamW, AdamWConfig, LrSchedule},
+    train::{assemble_batch, cross_entropy_loss, hflip_token_grid, read_manifest, TrainExample},
     ImageGenError, Result,
 };
 use rand::{seq::SliceRandom, SeedableRng};
@@ -46,6 +46,27 @@ struct Args {
     /// Give image positions fixed raster slots independent of caption length.
     #[arg(long, conflicts_with = "resume")]
     stable_image_positions: bool,
+    /// Use 2D rotary position embeddings instead of 1D additive pos_embed.
+    #[arg(long, conflicts_with = "resume")]
+    rope_2d: bool,
+    /// Learning rate schedule: constant (default) or cosine (linear warmup + cosine decay).
+    #[arg(long, default_value = "constant", value_parser = ["constant", "cosine"])]
+    lr_schedule: String,
+    /// Linear warmup steps (used with --lr-schedule cosine).
+    #[arg(long, default_value_t = 0)]
+    warmup_steps: u64,
+    /// Minimum learning rate at the end of cosine decay.
+    #[arg(long, default_value_t = 0.0)]
+    min_lr: f32,
+    /// Total optimizer steps for cosine decay (defaults to current_step + --steps).
+    #[arg(long)]
+    total_steps: Option<u64>,
+    /// Probability of dropping text conditioning for Classifier-Free Guidance training (0.0–1.0).
+    #[arg(long, default_value_t = 0.0)]
+    cfg_drop_prob: f32,
+    /// Probability of horizontal-flip augmentation (uses exact image_tokens_hflip when present).
+    #[arg(long, default_value_t = 0.0)]
+    hflip_prob: f32,
     /// Sequential microbatches: one image's activations in memory at a time.
     #[arg(long, default_value_t = 8)]
     accumulate: usize,
@@ -72,11 +93,29 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+struct PreparedExample {
+    example: TrainExample,
+    image_tokens_hflip: Option<Vec<u32>>,
+}
+
+/// Deterministic per-sample uniform f32 in [0, 1) keyed by `(seed, sample, salt)`
+/// so `--resume` reproduces identical CFG drops and horizontal flips.
+fn sample_unit(seed: u64, sample: u64, salt: u64) -> f32 {
+    let mut z = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(sample.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(salt);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 11) as f64 / (1u64 << 53) as f64) as f32
+}
+
 fn examples(
     path: &PathBuf,
     model: &ImageTransformer,
     tok: Option<&Tokenizer>,
-) -> Result<Vec<TrainExample>> {
+) -> Result<Vec<PreparedExample>> {
     read_manifest(path)?
         .into_iter()
         .enumerate()
@@ -96,26 +135,37 @@ fn examples(
                     i + 1
                 )));
             }
+            if let Some(ref hflip) = e.image_tokens_hflip {
+                let check = TrainExample {
+                    text_tokens: text_tokens.clone(),
+                    image_tokens: hflip.clone(),
+                };
+                assemble_batch(&model.config, &check)?;
+            }
             let ex = TrainExample {
                 text_tokens,
                 image_tokens: e.image_tokens,
             };
             assemble_batch(&model.config, &ex)?; // Validate ALL IDs and lengths before training.
-            Ok(ex)
+            Ok(PreparedExample {
+                example: ex,
+                image_tokens_hflip: e.image_tokens_hflip,
+            })
         })
         .collect()
 }
-fn evaluate(model: &ImageTransformer, data: &[TrainExample], limit: usize) -> Result<()> {
+fn evaluate(model: &ImageTransformer, data: &[PreparedExample], limit: usize) -> Result<()> {
     let n = data.len().min(limit);
     if n == 0 {
         return Err(error("empty validation set"));
     }
     let mut sums = [0.0_f64; 3];
-    for (i, ex) in data.iter().take(n).enumerate() {
+    for (i, item) in data.iter().take(n).enumerate() {
+        let ex = &item.example;
         for mode in 0..3 {
             let text = match mode {
                 0 => ex.text_tokens.clone(),
-                1 => data[(i + 1) % data.len()].text_tokens.clone(),
+                1 => data[(i + 1) % data.len()].example.text_tokens.clone(),
                 _ => Vec::new(),
             };
             let b = assemble_batch(
@@ -145,11 +195,17 @@ fn run(args: Args) -> Result<()> {
         || args.eval_every == 0
         || args.eval_limit == 0
         || args.lr.is_some_and(|lr| !lr.is_finite() || lr <= 0.0)
+        || !args.min_lr.is_finite()
+        || args.min_lr < 0.0
+        || !args.cfg_drop_prob.is_finite()
+        || !(0.0..=1.0).contains(&args.cfg_drop_prob)
+        || !args.hflip_prob.is_finite()
+        || !(0.0..=1.0).contains(&args.hflip_prob)
         || !args.clip_norm.is_finite()
         || args.clip_norm <= 0.0
     {
         return Err(error(
-            "steps, intervals, accumulation, learning rate and clip norm must be positive",
+            "invalid hyperparameter: steps/intervals/lr/clip must be positive and probs in [0,1]",
         ));
     }
     let supplied = args
@@ -178,6 +234,7 @@ fn run(args: Args) -> Result<()> {
         };
         cfg.vocab_text = tok.as_ref().map(conditioning::vocab_size).unwrap_or(1);
         cfg.stable_image_positions = args.stable_image_positions;
+        cfg.use_rope_2d = args.rope_2d;
         if let Some(vocab) = args.image_vocab {
             cfg.vocab_image = vocab as usize;
         }
@@ -191,24 +248,57 @@ fn run(args: Args) -> Result<()> {
             .map(conditioning::identity)
             .transpose()?
             .unwrap_or(Conditioning::Unconditional);
-        let o = AdamW::new(
+        let base_lr = args.lr.unwrap_or(3e-4);
+        let schedule = if args.lr_schedule == "cosine" {
+            LrSchedule::Cosine {
+                base_lr,
+                min_lr: args.min_lr,
+                warmup_steps: args.warmup_steps,
+                total_steps: args.total_steps.unwrap_or(args.steps as u64),
+            }
+        } else {
+            LrSchedule::Constant
+        };
+        let o = AdamW::with_schedule(
             &m,
             AdamWConfig {
-                lr: args.lr.unwrap_or(3e-4),
+                lr: base_lr,
                 ..Default::default()
             },
+            schedule,
         );
         (m, o, tok)
     };
-    if let Some(lr) = args.lr {
-        opt.config.lr = lr;
+    if args.resume.is_some() {
+        if let Some(lr) = args.lr {
+            opt.config.lr = lr;
+            if let LrSchedule::Cosine { ref mut base_lr, .. } = opt.schedule {
+                *base_lr = lr;
+            }
+        }
+        if args.lr_schedule == "cosine" && matches!(opt.schedule, LrSchedule::Constant) {
+            opt.schedule = LrSchedule::Cosine {
+                base_lr: opt.config.lr,
+                min_lr: args.min_lr,
+                warmup_steps: args.warmup_steps,
+                total_steps: args.total_steps.unwrap_or(opt.step + args.steps as u64),
+            };
+        }
     }
     // Explicit run settings let a resumed job preserve data order; changing these
     // settings requires starting a new run rather than silently replaying samples.
     use sha2::{Digest, Sha256};
     let manifest_sha256 = format!("{:x}", Sha256::digest(std::fs::read(&args.manifest)?));
-    let settings = serde_json::json!({"seed":args.seed,"accumulate":args.accumulate,
+    let mut settings = serde_json::json!({"seed":args.seed,"accumulate":args.accumulate,
         "manifest":std::fs::canonicalize(&args.manifest)?,"manifest_sha256":manifest_sha256,"clip_norm":args.clip_norm});
+    if let Some(obj) = settings.as_object_mut() {
+        if args.cfg_drop_prob > 0.0 {
+            obj.insert("cfg_drop_prob".into(), serde_json::json!(args.cfg_drop_prob));
+        }
+        if args.hflip_prob > 0.0 {
+            obj.insert("hflip_prob".into(), serde_json::json!(args.hflip_prob));
+        }
+    }
     if let Some(path) = &args.resume {
         let run_path = path.with_extension("run.json");
         if run_path.exists() {
@@ -236,11 +326,17 @@ fn run(args: Args) -> Result<()> {
         .as_ref()
         .map(|p| examples(p, &model, tok.as_ref()))
         .transpose()?;
+    let exact_hflip_count = data.iter().filter(|d| d.image_tokens_hflip.is_some()).count();
     eprintln!(
-        "[img_train] params={} examples={} accumulate={} parameter/gradient/Adam={:.2} GiB",
+        "[img_train] params={} examples={} accumulate={} rope_2d={} cfg_drop={:.2} hflip={:.2} (exact={}/{}) parameter/gradient/Adam={:.2} GiB",
         model.param_count(),
         data.len(),
         args.accumulate,
+        model.config.use_rope_2d,
+        args.cfg_drop_prob,
+        args.hflip_prob,
+        exact_hflip_count,
+        data.len(),
         model.param_count() as f64 * 16.0 / 1073741824.0
     );
     if let Some(v) = &val {
@@ -267,8 +363,40 @@ fn run(args: Args) -> Result<()> {
                 ));
                 epoch_cached = Some(epoch);
             }
-            let ex = &data[order[(sample % data.len() as u64) as usize]];
-            let batch = assemble_batch(&model.config, ex)?;
+            let item = &data[order[(sample % data.len() as u64) as usize]];
+            let drop_cond = args.cfg_drop_prob > 0.0
+                && sample_unit(args.seed, sample, 0xCF60_0001) < args.cfg_drop_prob;
+            let do_hflip = args.hflip_prob > 0.0
+                && sample_unit(args.seed, sample, 0x4F11_0002) < args.hflip_prob;
+            let batch = if drop_cond || do_hflip {
+                let text_tokens = if drop_cond {
+                    Vec::new()
+                } else {
+                    item.example.text_tokens.clone()
+                };
+                let image_tokens = if do_hflip {
+                    if let Some(ref pre) = item.image_tokens_hflip {
+                        pre.clone()
+                    } else {
+                        hflip_token_grid(
+                            &item.example.image_tokens,
+                            model.config.image_grid_h,
+                            model.config.image_grid_w,
+                        )?
+                    }
+                } else {
+                    item.example.image_tokens.clone()
+                };
+                assemble_batch(
+                    &model.config,
+                    &TrainExample {
+                        text_tokens,
+                        image_tokens,
+                    },
+                )?
+            } else {
+                assemble_batch(&model.config, &item.example)?
+            };
             let cache = forward_train(&model, &batch.token_ids)?;
             loss += backward(&model, &cache, &batch.predict_at, &batch.targets, &mut grad)?;
         }
@@ -279,8 +407,9 @@ fn run(args: Args) -> Result<()> {
         opt.step(&mut model, &grad);
         if local == 0 || (local + 1) % args.log_every == 0 {
             eprintln!(
-                "[img_train] step={} CE={:.4} grad_norm={:.3} elapsed={:.1}s seconds/example={:.4}",
+                "[img_train] step={} lr={:.2e} CE={:.4} grad_norm={:.3} elapsed={:.1}s seconds/example={:.4}",
                 opt.step,
+                opt.config.lr,
                 loss / args.accumulate as f32,
                 norm,
                 start.elapsed().as_secs_f64(),

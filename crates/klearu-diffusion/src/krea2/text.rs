@@ -14,7 +14,142 @@
 //! same Qwen3-VL architecture at a different size. Text-only positions are
 //! equal on all three mRoPE axes, which collapses mRoPE to plain RoPE.
 
+use crate::hidream::config::{RopeScaling, TextConfig};
+use crate::weight::loader::ComponentTensors;
 use crate::{DiffusionError, Result};
+
+/// Built-in Qwen3-VL-4B language model hyperparameters used by Krea 2 when
+/// loading a standalone single-file `.safetensors`/`.gguf` text encoder or an
+/// all-in-one bundled checkpoint without a companion `config.json`.
+pub fn qwen3_vl_4b_config() -> TextConfig {
+    TextConfig {
+        hidden_size: 2560,
+        num_hidden_layers: 36,
+        num_attention_heads: 32,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        intermediate_size: 9728,
+        vocab_size: 151936,
+        rms_norm_eps: 1e-6,
+        rope_theta: 5_000_000.0,
+        attention_bias: false,
+        rope_scaling: Some(RopeScaling {
+            mrope_section: Some(vec![24, 20, 20]),
+            rope_type: Some("default".to_string()),
+        }),
+        max_position_embeddings: 262_144,
+    }
+}
+
+/// Prefixes under which Qwen3-VL-4B text encoder weights can live (standalone
+/// HF / ComfyUI files or embedded inside an all-in-one bundled checkpoint).
+const QWEN3_TEXT_PREFIXES: [&str; 14] = [
+    "text_encoder.model.language_model.",
+    "text_encoder.language_model.",
+    "text_encoder.model.",
+    "text_encoder.",
+    "cond_stage_model.qwen3_vl.model.",
+    "cond_stage_model.qwen3_vl.",
+    "cond_stage_model.transformer.model.",
+    "cond_stage_model.transformer.",
+    "cond_stage_model.model.",
+    "cond_stage_model.",
+    "model.language_model.",
+    "language_model.",
+    "model.",
+    "",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextLayout {
+    Hf(&'static str),
+    Gguf(&'static str),
+}
+
+fn detect_qwen3_text(comp: &ComponentTensors) -> Option<TextLayout> {
+    for prefix in QWEN3_TEXT_PREFIXES {
+        if comp.has(&format!("{prefix}embed_tokens.weight"))
+            && comp.has(&format!("{prefix}layers.0.self_attn.q_proj.weight"))
+        {
+            return Some(TextLayout::Hf(prefix));
+        }
+        if comp.has(&format!("{prefix}token_embd.weight"))
+            && comp.has(&format!("{prefix}blk.0.attn_q.weight"))
+        {
+            return Some(TextLayout::Gguf(prefix));
+        }
+    }
+    None
+}
+
+/// True when `comp` contains a Qwen3-VL language model (HF safetensors or
+/// llama.cpp GGUF naming, standalone or embedded inside a bundled checkpoint).
+pub fn has_qwen3_text(comp: &ComponentTensors) -> bool {
+    detect_qwen3_text(comp).is_some()
+}
+
+/// Map one llama.cpp GGUF Qwen3 tensor name (`token_embd.weight`, `blk.{i}.*`)
+/// to canonical unprefixed HF naming (`embed_tokens.weight`, `layers.{i}.*`).
+pub fn gguf_qwen3_to_hf(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("token_embd.") {
+        return format!("embed_tokens.{rest}");
+    }
+    if let Some(rest) = name.strip_prefix("output_norm.") {
+        return format!("norm.{rest}");
+    }
+    if let Some(rest) = name.strip_prefix("blk.") {
+        if let Some((idx, tail)) = rest.split_once('.') {
+            const MAP: [(&str, &str); 11] = [
+                ("attn_norm.", "input_layernorm."),
+                ("ffn_norm.", "post_attention_layernorm."),
+                ("attn_q.", "self_attn.q_proj."),
+                ("attn_k.", "self_attn.k_proj."),
+                ("attn_v.", "self_attn.v_proj."),
+                ("attn_output.", "self_attn.o_proj."),
+                ("attn_q_norm.", "self_attn.q_norm."),
+                ("attn_k_norm.", "self_attn.k_norm."),
+                ("ffn_gate.", "mlp.gate_proj."),
+                ("ffn_up.", "mlp.up_proj."),
+                ("ffn_down.", "mlp.down_proj."),
+            ];
+            for (old, new) in MAP {
+                if let Some(suffix) = tail.strip_prefix(old) {
+                    return format!("layers.{idx}.{new}{suffix}");
+                }
+            }
+        }
+    }
+    name.to_string()
+}
+
+/// Strip any bundled/HF prefix and translate llama.cpp GGUF Qwen3 keys into
+/// unprefixed canonical HF names (`embed_tokens.weight`, `layers.{i}.*`).
+pub fn canonicalize_qwen3_text(comp: &mut ComponentTensors) -> bool {
+    let Some(layout) = detect_qwen3_text(comp) else {
+        return false;
+    };
+    let (prefix, is_gguf) = match layout {
+        TextLayout::Hf(p) => (p, false),
+        TextLayout::Gguf(p) => (p, true),
+    };
+    if prefix.is_empty() && !is_gguf {
+        return true;
+    }
+    let old = std::mem::take(&mut comp.tensors);
+    comp.tensors = old
+        .into_iter()
+        .filter_map(|(name, r)| {
+            let key = name.strip_prefix(prefix)?;
+            let mapped = if is_gguf {
+                gguf_qwen3_to_hf(key)
+            } else {
+                key.to_string()
+            };
+            Some((mapped, r))
+        })
+        .collect();
+    true
+}
 
 /// System prompt and user-turn opener, prepended to every prompt.
 pub const PROMPT_PREFIX: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
@@ -86,24 +221,27 @@ mod gpu_encoder {
     }
 
     impl Krea2TextEncoder {
-        /// `encoder_dir` holds `config.json` + safetensors for a `Qwen3VLModel`
-        /// (Krea's `text_encoder/`, or a Qwen3-VL-4B-Instruct download).
-        pub fn load(encoder_dir: &Path, tokenizer_json: &Path) -> Result<Self> {
+        /// `encoder_path` is either a `Qwen3VLModel` directory (Krea's
+        /// `text_encoder/`, or a Qwen3-VL-4B-Instruct download) OR a single
+        /// `.safetensors`/`.gguf` file (standalone Qwen3-VL-4B or an all-in-one
+        /// bundled Krea 2 checkpoint).
+        pub fn load(encoder_path: &Path, tokenizer_json: &Path) -> Result<Self> {
             let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_json)
                 .map_err(|e| DiffusionError::Unsupported(format!("krea2 tokenizer: {e}")))?;
-            let cfg_text = std::fs::read_to_string(encoder_dir.join("config.json"))
-                .map_err(|e| DiffusionError::Layout(format!("text_encoder/config.json: {e}")))?;
-            let cfg = parse_text_config(&cfg_text)?;
-            let comp = ComponentTensors::open_dir(encoder_dir)?;
-            let lm = ["language_model.", "model.language_model.", "model."]
-                .into_iter()
-                .find(|p| comp.has(&format!("{p}embed_tokens.weight")))
-                .ok_or_else(|| {
-                    DiffusionError::Layout(format!(
-                        "{} holds no Qwen3-VL language model (no embed_tokens.weight)",
-                        encoder_dir.display()
-                    ))
-                })?;
+            let cfg = if encoder_path.is_dir() && encoder_path.join("config.json").is_file() {
+                let cfg_text = std::fs::read_to_string(encoder_path.join("config.json"))
+                    .map_err(|e| DiffusionError::Layout(format!("text_encoder/config.json: {e}")))?;
+                parse_text_config(&cfg_text)?
+            } else {
+                qwen3_vl_4b_config()
+            };
+            let mut comp = ComponentTensors::open_path(encoder_path)?;
+            if !canonicalize_qwen3_text(&mut comp) {
+                return Err(DiffusionError::Layout(format!(
+                    "{} holds no Qwen3-VL language model (no embed_tokens.weight / token_embd.weight)",
+                    encoder_path.display()
+                )));
+            }
             let depth = *TEXT_SELECT_LAYERS.iter().max().unwrap();
             if depth > cfg.num_hidden_layers {
                 return Err(DiffusionError::Layout(format!(
@@ -112,13 +250,13 @@ mod gpu_encoder {
                 )));
             }
             let layers = (0..depth)
-                .map(|i| GpuDecoderLayer::load(&comp, &format!("{lm}layers.{i}"), &cfg))
+                .map(|i| GpuDecoderLayer::load(&comp, &format!("layers.{i}"), &cfg))
                 .collect::<Result<Vec<_>>>()?;
             Ok(Self {
                 tokenizer,
                 cfg,
                 layers,
-                embed_name: format!("{lm}embed_tokens.weight"),
+                embed_name: "embed_tokens.weight".to_string(),
                 comp,
             })
         }
@@ -281,6 +419,70 @@ mod gpu_encoder {
             assert_eq!(cfg.rope_theta, 5_000_000.0);
             assert_eq!(cfg.mrope_section(), vec![24, 20, 20]);
             assert_eq!(cfg.kv_groups(), 4);
+
+            let builtin = qwen3_vl_4b_config();
+            assert_eq!(builtin.hidden_size, cfg.hidden_size);
+            assert_eq!(builtin.num_hidden_layers, cfg.num_hidden_layers);
+            assert_eq!(builtin.num_attention_heads, cfg.num_attention_heads);
+            assert_eq!(builtin.num_key_value_heads, cfg.num_key_value_heads);
+            assert_eq!(builtin.head_dim(), cfg.head_dim());
+            assert_eq!(builtin.intermediate_size, cfg.intermediate_size);
+            assert_eq!(builtin.vocab_size, cfg.vocab_size);
+            assert_eq!(builtin.rope_theta, cfg.rope_theta);
+            assert_eq!(builtin.mrope_section(), cfg.mrope_section());
+        }
+
+        #[test]
+        fn canonicalizes_bundled_hf_and_gguf_qwen3_text_encoders() {
+            let gguf_keys = [
+                ("token_embd.weight", "embed_tokens.weight"),
+                ("blk.0.attn_norm.weight", "layers.0.input_layernorm.weight"),
+                ("blk.0.ffn_norm.weight", "layers.0.post_attention_layernorm.weight"),
+                ("blk.0.attn_q.weight", "layers.0.self_attn.q_proj.weight"),
+                ("blk.0.attn_k.weight", "layers.0.self_attn.k_proj.weight"),
+                ("blk.0.attn_v.weight", "layers.0.self_attn.v_proj.weight"),
+                ("blk.0.attn_output.weight", "layers.0.self_attn.o_proj.weight"),
+                ("blk.0.attn_q_norm.weight", "layers.0.self_attn.q_norm.weight"),
+                ("blk.0.attn_k_norm.weight", "layers.0.self_attn.k_norm.weight"),
+                ("blk.0.ffn_gate.weight", "layers.0.mlp.gate_proj.weight"),
+                ("blk.0.ffn_up.weight", "layers.0.mlp.up_proj.weight"),
+                ("blk.0.ffn_down.weight", "layers.0.mlp.down_proj.weight"),
+            ];
+            let mut comp = ComponentTensors {
+                mmaps: Vec::new(),
+                owned: Vec::new(),
+                tensors: Default::default(),
+            };
+            for (k, _) in gguf_keys {
+                comp.append_synth_tensor(k, safetensors::Dtype::F32, vec![1], &2.0_f32.to_le_bytes())
+                    .unwrap();
+            }
+            assert!(has_qwen3_text(&comp));
+            assert!(canonicalize_qwen3_text(&mut comp));
+            for (_, want) in gguf_keys {
+                assert!(comp.has(want), "missing canonical GGUF key {want}");
+            }
+
+            // Bundled checkpoint with transformer + cond_stage_model.qwen3_vl.*
+            let mut bundled = ComponentTensors {
+                mmaps: Vec::new(),
+                owned: Vec::new(),
+                tensors: Default::default(),
+            };
+            bundled
+                .append_synth_tensor("txtfusion.projector.weight", safetensors::Dtype::F32, vec![1], &1.0_f32.to_le_bytes())
+                .unwrap();
+            bundled
+                .append_synth_tensor("cond_stage_model.qwen3_vl.embed_tokens.weight", safetensors::Dtype::F32, vec![1], &3.0_f32.to_le_bytes())
+                .unwrap();
+            bundled
+                .append_synth_tensor("cond_stage_model.qwen3_vl.layers.0.self_attn.q_proj.weight", safetensors::Dtype::F32, vec![1], &4.0_f32.to_le_bytes())
+                .unwrap();
+            assert!(has_qwen3_text(&bundled));
+            assert!(canonicalize_qwen3_text(&mut bundled));
+            assert!(bundled.has("embed_tokens.weight"));
+            assert!(bundled.has("layers.0.self_attn.q_proj.weight"));
+            assert!(!bundled.has("txtfusion.projector.weight"));
         }
     }
 }

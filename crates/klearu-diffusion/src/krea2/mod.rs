@@ -20,6 +20,7 @@
 pub mod config;
 #[cfg(feature = "metal")]
 pub mod gpu;
+pub mod lora;
 pub mod model;
 pub mod names;
 #[cfg(feature = "metal")]

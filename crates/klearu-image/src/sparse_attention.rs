@@ -24,7 +24,10 @@ use klearu_core::config::{HashFunctionType, LshConfig, BucketType};
 use klearu_core::lsh::{create_lsh_index, LshCandidate};
 
 use crate::error::{ImageGenError, Result};
-use crate::model::{ImageBlock, ImageTransformer, ImageTransformerConfig, LinearNoBias, RmsNorm};
+use crate::model::{
+    apply_rope_pairs_inplace, ImageBlock, ImageTransformer, ImageTransformerConfig, LinearNoBias,
+    RmsNorm, RopeState,
+};
 
 /// Configuration knobs for sparse attention.
 #[derive(Debug, Clone)]
@@ -283,6 +286,7 @@ fn block_forward_sparse_attn(
     n: usize,
     cfg: &ImageTransformerConfig,
     sparse_cfg: &SparseAttnConfig,
+    rope_cs: Option<&(Vec<f32>, Vec<f32>)>,
 ) -> Vec<f32> {
     let d = cfg.hidden_size;
     let mp = cfg.mlp_intermediate;
@@ -297,6 +301,10 @@ fn block_forward_sparse_attn(
     linear_forward_local(&blk.q_proj, &xn1, n, &mut q);
     linear_forward_local(&blk.k_proj, &xn1, n, &mut k);
     linear_forward_local(&blk.v_proj, &xn1, n, &mut v);
+    if let Some((cos, sin)) = rope_cs {
+        apply_rope_pairs_inplace(&mut q, cos, sin, n, cfg.num_heads, cfg.head_dim());
+        apply_rope_pairs_inplace(&mut k, cos, sin, n, cfg.num_heads, cfg.head_dim());
+    }
 
     // ── Sparse SDPA replaces the dense scoring loop.
     let sa = sparse_attention_forward(&q, &k, &v, n, cfg, sparse_cfg);
@@ -340,9 +348,15 @@ pub fn forward_with_sparse_attention(
         });
     }
     let unified = cfg.unified_vocab_size();
-        let (positions, _) = cfg.position_indices(token_ids, 0, None)?;
+    let (positions, _) = cfg.position_indices(token_ids, 0, None)?;
+    let rope_cs = if cfg.use_rope_2d {
+        let (coords, _) = cfg.rope_2d_coords(token_ids, 0, RopeState::default())?;
+        Some(cfg.rope_2d_cos_sin(&coords)?)
+    } else {
+        None
+    };
 
-    // Embed + position add.
+    // Embed (+ position add when not using 2D RoPE).
     let mut x = vec![0.0_f32; n * d];
     for (i, &tid) in token_ids.iter().enumerate() {
         if (tid as usize) >= unified {
@@ -352,16 +366,20 @@ pub fn forward_with_sparse_attention(
             });
         }
         let eoff = (tid as usize) * d;
-        let poff = positions[i] * d;
         let dst = &mut x[i * d..(i + 1) * d];
-        for k in 0..d {
-            dst[k] = model.embed[eoff + k] + model.pos_embed[poff + k];
+        if cfg.use_rope_2d {
+            dst.copy_from_slice(&model.embed[eoff..eoff + d]);
+        } else {
+            let poff = positions[i] * d;
+            for k in 0..d {
+                dst[k] = model.embed[eoff + k] + model.pos_embed[poff + k];
+            }
         }
     }
 
     // Per-block forward with sparse attention.
     for blk in &model.blocks {
-        x = block_forward_sparse_attn(blk, &x, n, cfg, sparse_cfg);
+        x = block_forward_sparse_attn(blk, &x, n, cfg, sparse_cfg, rope_cs.as_ref());
     }
 
     // Final norm + LM head.
@@ -386,6 +404,7 @@ mod tests {
             bos_token: 100, sep_image_token: 101, eos_token: 102,
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         }
     }
 

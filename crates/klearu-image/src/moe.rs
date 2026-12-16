@@ -29,8 +29,13 @@
 //!   K/N = 1/4 of them activate per token. Selected expert widths sum to the dense width: FFN arithmetic is
 //!   approximately equal to dense, plus routing; total capacity is 4× dense.
 
+use klearu_diffusion::blas::{sgemm_a_btrans, sgemm_atrans_b, sgemm_row_major};
+use rayon::prelude::*;
+
 use crate::error::Result;
-use crate::model::{ImageTransformerConfig, LinearNoBias, RmsNorm};
+use crate::model::{
+    apply_rope_pairs_inplace, ImageTransformerConfig, LinearNoBias, RmsNorm, RopeState,
+};
 
 /// Configuration for the MoE FFN.
 #[derive(Debug, Clone)]
@@ -125,20 +130,12 @@ pub struct MoeOut {
 #[inline]
 fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 
-/// Naive linear: y[n, out] = x[n, in] · W^T.
+/// BLAS linear forward: y[n, out] = x[n, in] · W^T.
+#[inline]
 fn linear_forward(w: &LinearNoBias, x: &[f32], n: usize, y: &mut [f32]) {
-    let in_f = w.in_features;
-    let out_f = w.out_features;
-    for t in 0..n {
-        let xr = &x[t * in_f..(t + 1) * in_f];
-        let yr = &mut y[t * out_f..(t + 1) * out_f];
-        for o in 0..out_f {
-            let wr = &w.weight[o * in_f..(o + 1) * in_f];
-            let mut s = 0.0_f32;
-            for i in 0..in_f { s += xr[i] * wr[i]; }
-            yr[o] = s;
-        }
-    }
+    debug_assert_eq!(x.len(), n * w.in_features);
+    debug_assert_eq!(y.len(), n * w.out_features);
+    sgemm_a_btrans(n, w.out_features, w.in_features, x, &w.weight, y);
 }
 
 /// MoE forward.
@@ -196,48 +193,46 @@ pub fn moe_forward(ffn: &MoeFfn, x: &[f32], n: usize) -> Result<MoeOut> {
         weights.push(top_w);
     }
 
-    // 4. Per-token: run the chosen K experts, combine weighted.
-    let mut out = vec![0.0_f32; n * d];
-    // Per-token expert evaluation. For each (token, expert) pair we
-    // compute a single SwiGLU forward on that token's hidden vector.
-    // Naive but correct.
-    let mut gate_buf = vec![0.0_f32; m];
-    let mut up_buf = vec![0.0_f32; m];
-    let mut comb = vec![0.0_f32; m];
-    let mut down_buf = vec![0.0_f32; d];
-    let x_slice = |t: usize| -> &[f32] { &x[t * d..(t + 1) * d] };
+    // 4. Expert-batched BLAS dispatch (parallelized across experts via Rayon).
+    let mut buckets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_e];
     for t in 0..n {
-        let xt = x_slice(t);
         for ki in 0..k {
-            let e = picks[t][ki];
-            let w = weights[t][ki];
+            buckets[picks[t][ki]].push((t, ki));
+        }
+    }
+    let expert_outputs: Vec<(usize, Vec<f32>)> = buckets
+        .par_iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(e, bucket)| {
+            let bn = bucket.len();
             let exp = &ffn.experts[e];
-            // gate = exp.gate(xt)
-            for o in 0..m {
-                let wr = &exp.gate.weight[o * d..(o + 1) * d];
-                let mut s = 0.0_f32;
-                for i in 0..d { s += xt[i] * wr[i]; }
-                gate_buf[o] = s;
+            let mut x_e = vec![0.0_f32; bn * d];
+            for (row, &(t, _)) in bucket.iter().enumerate() {
+                x_e[row * d..(row + 1) * d].copy_from_slice(&x[t * d..(t + 1) * d]);
             }
-            // up = exp.up(xt)
-            for o in 0..m {
-                let wr = &exp.up.weight[o * d..(o + 1) * d];
-                let mut s = 0.0_f32;
-                for i in 0..d { s += xt[i] * wr[i]; }
-                up_buf[o] = s;
+            let mut gate_e = vec![0.0_f32; bn * m];
+            let mut up_e = vec![0.0_f32; bn * m];
+            sgemm_a_btrans(bn, m, d, &x_e, &exp.gate.weight, &mut gate_e);
+            sgemm_a_btrans(bn, m, d, &x_e, &exp.up.weight, &mut up_e);
+            for i in 0..(bn * m) {
+                gate_e[i] = silu(gate_e[i]) * up_e[i];
             }
-            // comb = silu(gate) * up
-            for i in 0..m { comb[i] = silu(gate_buf[i]) * up_buf[i]; }
-            // down = exp.down(comb)
-            for o in 0..d {
-                let wr = &exp.down.weight[o * m..(o + 1) * m];
-                let mut s = 0.0_f32;
-                for i in 0..m { s += comb[i] * wr[i]; }
-                down_buf[o] = s;
-            }
-            // Combined: out[t] += w * down
+            let mut y_e = vec![0.0_f32; bn * d];
+            sgemm_a_btrans(bn, d, m, &gate_e, &exp.down.weight, &mut y_e);
+            (e, y_e)
+        })
+        .collect();
+
+    let mut out = vec![0.0_f32; n * d];
+    for (e, y_e) in &expert_outputs {
+        for (row, &(t, ki)) in buckets[*e].iter().enumerate() {
+            let w = weights[t][ki];
+            let src = &y_e[row * d..(row + 1) * d];
             let dst = &mut out[t * d..(t + 1) * d];
-            for o in 0..d { dst[o] += w * down_buf[o]; }
+            for o in 0..d {
+                dst[o] += w * src[o];
+            }
         }
     }
 
@@ -402,43 +397,61 @@ pub fn moe_forward_train(ffn: &MoeFfn, x: &[f32], n: usize) -> Result<MoeFwdCach
         weights.push(tw);
     }
 
-    let mut out = vec![0.0_f32; n * d];
-    let mut slots: Vec<Vec<MoeSlotCache>> = Vec::with_capacity(n);
+    // Expert-batched BLAS forward (parallel across experts), caching per-slot intermediates.
+    let mut buckets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_e];
     for t in 0..n {
-        let xt = &x[t * d..(t + 1) * d];
-        let mut token_slots: Vec<MoeSlotCache> = Vec::with_capacity(k);
         for ki in 0..k {
-            let e = picks[t][ki];
-            let w = weights[t][ki];
-            let exp = &ffn.experts[e];
-            let mut gate = vec![0.0_f32; m];
-            let mut up = vec![0.0_f32; m];
-            for o in 0..m {
-                let wr = &exp.gate.weight[o * d..(o + 1) * d];
-                let mut s = 0.0_f32;
-                for i in 0..d { s += xt[i] * wr[i]; }
-                gate[o] = s;
-            }
-            for o in 0..m {
-                let wr = &exp.up.weight[o * d..(o + 1) * d];
-                let mut s = 0.0_f32;
-                for i in 0..d { s += xt[i] * wr[i]; }
-                up[o] = s;
-            }
-            let mut combo = vec![0.0_f32; m];
-            for i in 0..m { combo[i] = silu(gate[i]) * up[i]; }
-            let mut y_hat = vec![0.0_f32; d];
-            for o in 0..d {
-                let wr = &exp.down.weight[o * m..(o + 1) * m];
-                let mut s = 0.0_f32;
-                for i in 0..m { s += combo[i] * wr[i]; }
-                y_hat[o] = s;
-            }
-            let dst = &mut out[t * d..(t + 1) * d];
-            for o in 0..d { dst[o] += w * y_hat[o]; }
-            token_slots.push(MoeSlotCache { gate_pre: gate, up_pre: up, combo, y_hat });
+            buckets[picks[t][ki]].push((t, ki));
         }
-        slots.push(token_slots);
+    }
+    let expert_results: Vec<(usize, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)> = buckets
+        .par_iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(e, bucket)| {
+            let bn = bucket.len();
+            let exp = &ffn.experts[e];
+            let mut x_e = vec![0.0_f32; bn * d];
+            for (row, &(t, _)) in bucket.iter().enumerate() {
+                x_e[row * d..(row + 1) * d].copy_from_slice(&x[t * d..(t + 1) * d]);
+            }
+            let mut gate_e = vec![0.0_f32; bn * m];
+            let mut up_e = vec![0.0_f32; bn * m];
+            sgemm_a_btrans(bn, m, d, &x_e, &exp.gate.weight, &mut gate_e);
+            sgemm_a_btrans(bn, m, d, &x_e, &exp.up.weight, &mut up_e);
+            let mut combo_e = vec![0.0_f32; bn * m];
+            for i in 0..(bn * m) {
+                combo_e[i] = silu(gate_e[i]) * up_e[i];
+            }
+            let mut y_e = vec![0.0_f32; bn * d];
+            sgemm_a_btrans(bn, d, m, &combo_e, &exp.down.weight, &mut y_e);
+            (e, gate_e, up_e, combo_e, y_e)
+        })
+        .collect();
+
+    let mut out = vec![0.0_f32; n * d];
+    let empty_slot = MoeSlotCache {
+        gate_pre: Vec::new(),
+        up_pre: Vec::new(),
+        combo: Vec::new(),
+        y_hat: Vec::new(),
+    };
+    let mut slots: Vec<Vec<MoeSlotCache>> = vec![vec![empty_slot; k]; n];
+    for (e, gate_e, up_e, combo_e, y_e) in expert_results {
+        for (row, &(t, ki)) in buckets[e].iter().enumerate() {
+            let w = weights[t][ki];
+            let y_slice = &y_e[row * d..(row + 1) * d];
+            let dst = &mut out[t * d..(t + 1) * d];
+            for o in 0..d {
+                dst[o] += w * y_slice[o];
+            }
+            slots[t][ki] = MoeSlotCache {
+                gate_pre: gate_e[row * m..(row + 1) * m].to_vec(),
+                up_pre: up_e[row * m..(row + 1) * m].to_vec(),
+                combo: combo_e[row * m..(row + 1) * m].to_vec(),
+                y_hat: y_slice.to_vec(),
+            };
+        }
     }
 
     // Aux loss + frac (parallel to moe_forward).
@@ -494,110 +507,30 @@ pub fn moe_backward(
     debug_assert_eq!(grad_x_out.len(), n * d);
     for v in grad_x_out.iter_mut() { *v = 0.0; }
 
-    // Per-token grad on logits accumulator (n × n_e), zeroed.
+    // 1. Router probability/logit gradients + bucket assignments per expert.
     let mut grad_logits = vec![0.0_f32; n * n_e];
-
+    let mut buckets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_e];
     for t in 0..n {
-        let xt = &cache.x[t * d..(t + 1) * d];
         let dy = &grad_out[t * d..(t + 1) * d];
-
-        // grad w.r.t. renormalised weights w_k: grad_w[k] = Σ_o dy[o] · y_hat_k[o]
-        // grad w.r.t. expert output y_hat_k: grad_y_hat_k = w_k · dy
         let mut grad_w = vec![0.0_f32; k];
         for ki in 0..k {
+            buckets[cache.picks[t][ki]].push((t, ki));
             let yh = &cache.slots[t][ki].y_hat;
             let mut s = 0.0_f32;
             for o in 0..d { s += dy[o] * yh[o]; }
             grad_w[ki] = s;
         }
 
-        // For each slot, propagate grad through expert (SwiGLU + 3 linears).
-        let mut grad_xt_total = vec![0.0_f32; d];
-        for ki in 0..k {
-            let e_idx = cache.picks[t][ki];
-            let w = cache.weights[t][ki];
-            let slot = &cache.slots[t][ki];
-            let exp = &ffn.experts[e_idx];
-            let eg = &mut grad.experts[e_idx];
-
-            // grad_y_hat = w · dy   (length d)
-            let mut grad_y_hat = vec![0.0_f32; d];
-            for o in 0..d { grad_y_hat[o] = w * dy[o]; }
-
-            // down: y_hat[o] = Σ_i combo[i] · down_w[o, i]
-            //   grad_down_w[o, i] += grad_y_hat[o] · combo[i]
-            //   grad_combo[i]      = Σ_o grad_y_hat[o] · down_w[o, i]
-            let mut grad_combo = vec![0.0_f32; m];
-            for o in 0..d {
-                let wr = &exp.down.weight[o * m..(o + 1) * m];
-                let gw = &mut eg.down_w[o * m..(o + 1) * m];
-                let gy = grad_y_hat[o];
-                for i in 0..m {
-                    gw[i] += gy * slot.combo[i];
-                    grad_combo[i] += gy * wr[i];
-                }
-            }
-
-            // SwiGLU: combo[i] = silu(gate[i]) · up[i]
-            //   grad_gate[i] = grad_combo[i] · up[i] · silu'(gate[i])
-            //   grad_up[i]   = grad_combo[i] · silu(gate[i])
-            //   silu'(x) = σ(x) + x·σ(x)·(1 − σ(x))
-            let mut grad_gate = vec![0.0_f32; m];
-            let mut grad_up   = vec![0.0_f32; m];
-            for i in 0..m {
-                let g = slot.gate_pre[i];
-                let sg = sigmoid(g);
-                let silu_g = g * sg;
-                let silu_prime = sg + g * sg * (1.0 - sg);
-                grad_gate[i] = grad_combo[i] * slot.up_pre[i] * silu_prime;
-                grad_up[i]   = grad_combo[i] * silu_g;
-            }
-
-            // gate: gate[o] = Σ_i x[i] · gate_w[o, i]
-            //   grad_gate_w[o, i] += grad_gate[o] · x[i]
-            //   grad_x[i]         += Σ_o grad_gate[o] · gate_w[o, i]
-            for o in 0..m {
-                let wr = &exp.gate.weight[o * d..(o + 1) * d];
-                let gw = &mut eg.gate_w[o * d..(o + 1) * d];
-                let gg = grad_gate[o];
-                for i in 0..d {
-                    gw[i] += gg * xt[i];
-                    grad_xt_total[i] += gg * wr[i];
-                }
-            }
-            for o in 0..m {
-                let wr = &exp.up.weight[o * d..(o + 1) * d];
-                let gw = &mut eg.up_w[o * d..(o + 1) * d];
-                let gu = grad_up[o];
-                for i in 0..d {
-                    gw[i] += gu * xt[i];
-                    grad_xt_total[i] += gu * wr[i];
-                }
-            }
-        }
-
         // Renorm backward: w_k = p_k / S  where S = Σ_j p_j (over picks).
-        //   ∂w_a/∂p_b = δ_ab/S − w_a/S                    (a, b both in picks)
-        //   grad_p_b  = (grad_w_b − Σ_a grad_w_a · w_a) / S
         let s_inv = 1.0 / cache.top_sum[t];
         let mut dot_gw_w = 0.0_f32;
         for ki in 0..k { dot_gw_w += grad_w[ki] * cache.weights[t][ki]; }
-        let mut grad_top_p = vec![0.0_f32; k];
-        for ki in 0..k {
-            grad_top_p[ki] = (grad_w[ki] - dot_gw_w) * s_inv;
-        }
-
-        // Scatter into grad_probs[t, ·]: only the picked experts receive
-        // gradient from this branch.
         let mut grad_probs_row = vec![0.0_f32; n_e];
         for ki in 0..k {
-            grad_probs_row[cache.picks[t][ki]] = grad_top_p[ki];
+            grad_probs_row[cache.picks[t][ki]] = (grad_w[ki] - dot_gw_w) * s_inv;
         }
 
-        // Aux-loss contribution to grad_probs:
-        //   aux_loss = N · Σ_e mean_p[e] · frac[e]
-        //   mean_p[e] = (1/n) Σ_t probs[t, e]
-        //   ∂aux/∂probs[t, e] = (N/n) · frac[e]
+        // Aux-loss contribution to grad_probs.
         if grad_aux_scalar != 0.0 {
             let scale = grad_aux_scalar * n_e as f32 / n as f32;
             for e in 0..n_e { grad_probs_row[e] += scale * cache.frac[e]; }
@@ -611,38 +544,85 @@ pub fn moe_backward(
         for e in 0..n_e {
             glog_row[e] = p_row[e] * (grad_probs_row[e] - p_dot_g);
         }
-
-        // Stash this token's contribution to grad_x via experts.
-        let gx_dst = &mut grad_x_out[t * d..(t + 1) * d];
-        for i in 0..d { gx_dst[i] += grad_xt_total[i]; }
     }
 
-    // Router backward: logits[t, e] = Σ_i x[t, i] · router_w[e, i]
-    //   grad_router_w[e, i] += Σ_t grad_logits[t, e] · x[t, i]
-    //   grad_x[t, i]        += Σ_e grad_logits[t, e] · router_w[e, i]
-    for t in 0..n {
-        let xt = &cache.x[t * d..(t + 1) * d];
-        let gl = &grad_logits[t * n_e..(t + 1) * n_e];
-        let gx = &mut grad_x_out[t * d..(t + 1) * d];
-        for e in 0..n_e {
-            let g = gl[e];
-            if g == 0.0 { continue; }
-            let wr = &ffn.router.weight[e * d..(e + 1) * d];
-            let gw = &mut grad.router_w[e * d..(e + 1) * d];
-            for i in 0..d {
-                gw[i] += g * xt[i];
-                gx[i] += g * wr[i];
+    // 2. Expert-batched BLAS backward (parallel across experts via Rayon;
+    //    each expert owns a disjoint `MoeExpertGrad`).
+    let expert_grad_x: Vec<(usize, Vec<f32>)> = grad
+        .experts
+        .par_iter_mut()
+        .enumerate()
+        .filter(|(e, _)| !buckets[*e].is_empty())
+        .map(|(e, eg)| {
+            let bucket = &buckets[e];
+            let bn = bucket.len();
+            let exp = &ffn.experts[e];
+
+            let mut x_e = vec![0.0_f32; bn * d];
+            let mut combo_e = vec![0.0_f32; bn * m];
+            let mut grad_y_e = vec![0.0_f32; bn * d];
+            for (row, &(t, ki)) in bucket.iter().enumerate() {
+                let w = cache.weights[t][ki];
+                let dy = &grad_out[t * d..(t + 1) * d];
+                x_e[row * d..(row + 1) * d].copy_from_slice(&cache.x[t * d..(t + 1) * d]);
+                combo_e[row * m..(row + 1) * m].copy_from_slice(&cache.slots[t][ki].combo);
+                let gy = &mut grad_y_e[row * d..(row + 1) * d];
+                for o in 0..d { gy[o] = w * dy[o]; }
             }
+
+            // down backward: grad_combo = grad_y @ W_down; grad_down_w += grad_y^T @ combo
+            let mut grad_combo_e = vec![0.0_f32; bn * m];
+            sgemm_row_major(bn, m, d, 1.0, &grad_y_e, d, &exp.down.weight, m, 0.0, &mut grad_combo_e, m);
+            sgemm_atrans_b(d, m, bn, 1.0, &grad_y_e, &combo_e, 1.0, &mut eg.down_w);
+
+            // SwiGLU backward
+            let mut grad_gate_e = vec![0.0_f32; bn * m];
+            let mut grad_up_e = vec![0.0_f32; bn * m];
+            for (row, &(t, ki)) in bucket.iter().enumerate() {
+                let slot = &cache.slots[t][ki];
+                let gc = &grad_combo_e[row * m..(row + 1) * m];
+                let gg = &mut grad_gate_e[row * m..(row + 1) * m];
+                let gu = &mut grad_up_e[row * m..(row + 1) * m];
+                for i in 0..m {
+                    let g = slot.gate_pre[i];
+                    let sg = sigmoid(g);
+                    let silu_g = g * sg;
+                    let silu_prime = sg + g * sg * (1.0 - sg);
+                    gg[i] = gc[i] * slot.up_pre[i] * silu_prime;
+                    gu[i] = gc[i] * silu_g;
+                }
+            }
+
+            // gate & up backward: accumulate both grad_x terms directly via beta=1.0
+            let mut grad_x_e = vec![0.0_f32; bn * d];
+            sgemm_row_major(bn, d, m, 1.0, &grad_gate_e, m, &exp.gate.weight, d, 0.0, &mut grad_x_e, d);
+            sgemm_row_major(bn, d, m, 1.0, &grad_up_e, m, &exp.up.weight, d, 1.0, &mut grad_x_e, d);
+            sgemm_atrans_b(m, d, bn, 1.0, &grad_gate_e, &x_e, 1.0, &mut eg.gate_w);
+            sgemm_atrans_b(m, d, bn, 1.0, &grad_up_e, &x_e, 1.0, &mut eg.up_w);
+
+            (e, grad_x_e)
+        })
+        .collect();
+
+    for (e, grad_x_e) in &expert_grad_x {
+        for (row, &(t, _)) in buckets[*e].iter().enumerate() {
+            let src = &grad_x_e[row * d..(row + 1) * d];
+            let dst = &mut grad_x_out[t * d..(t + 1) * d];
+            for i in 0..d { dst[i] += src[i]; }
         }
     }
+
+    // 3. Router backward via BLAS:
+    //    grad_router_w += grad_logits^T @ x
+    //    grad_x_out    += grad_logits @ router_w
+    sgemm_atrans_b(n_e, d, n, 1.0, &grad_logits, &cache.x, 1.0, &mut grad.router_w);
+    sgemm_row_major(n, d, n_e, 1.0, &grad_logits, n_e, &ffn.router.weight, d, 1.0, grad_x_out, d);
 }
 
 // ============================================================================
 // MoE-flavored transformer: separate type because MoE requires new weights
 // (router + N experts) that don't map to a dense checkpoint.
 // ============================================================================
-
-use klearu_diffusion::blas::sgemm_a_btrans;
 
 #[inline]
 fn linear_fwd(w: &LinearNoBias, x: &[f32], n: usize, y: &mut [f32]) {
@@ -732,8 +712,14 @@ impl MoeImageTransformer {
         }
         let unified = cfg.unified_vocab_size();
         let (positions, _) = cfg.position_indices(token_ids, 0, None)?;
+        let rope_cs = if cfg.use_rope_2d {
+            let (coords, _) = cfg.rope_2d_coords(token_ids, 0, RopeState::default())?;
+            Some(cfg.rope_2d_cos_sin(&coords)?)
+        } else {
+            None
+        };
 
-        // Embed + positional.
+        // Embed (+ positional when not using 2D RoPE).
         let mut x = vec![0.0_f32; n * d];
         for (i, &tid) in token_ids.iter().enumerate() {
             if (tid as usize) >= unified {
@@ -743,10 +729,14 @@ impl MoeImageTransformer {
                 });
             }
             let eoff = (tid as usize) * d;
-            let poff = positions[i] * d;
             let dst = &mut x[i * d..(i + 1) * d];
-            for k in 0..d {
-                dst[k] = self.embed[eoff + k] + self.pos_embed[poff + k];
+            if cfg.use_rope_2d {
+                dst.copy_from_slice(&self.embed[eoff..eoff + d]);
+            } else {
+                let poff = positions[i] * d;
+                for k in 0..d {
+                    dst[k] = self.embed[eoff + k] + self.pos_embed[poff + k];
+                }
             }
         }
 
@@ -755,44 +745,18 @@ impl MoeImageTransformer {
             // Pre-attention norm.
             let mut xn1 = x.clone();
             rms_norm_inplace(&mut xn1, &blk.norm_attn, n);
-            // Attention (dense, causal).
-            let h = cfg.num_heads;
-            let dh = cfg.head_dim();
-            let scale = 1.0_f32 / (dh as f32).sqrt();
+            // Attention (dense, causal, BLAS + Rayon via crate::attention::forward).
             let mut q = vec![0.0_f32; n * d];
             let mut k = vec![0.0_f32; n * d];
             let mut v = vec![0.0_f32; n * d];
             linear_fwd(&blk.q_proj, &xn1, n, &mut q);
             linear_fwd(&blk.k_proj, &xn1, n, &mut k);
             linear_fwd(&blk.v_proj, &xn1, n, &mut v);
-
-            let mut attn_out = vec![0.0_f32; n * d];
-            for hi in 0..h {
-                for qi in 0..n {
-                    let mut scores = vec![0.0_f32; qi + 1];
-                    let q_off = qi * d + hi * dh;
-                    for kj in 0..=qi {
-                        let k_off = kj * d + hi * dh;
-                        let mut s = 0.0_f32;
-                        for di in 0..dh { s += q[q_off + di] * k[k_off + di]; }
-                        scores[kj] = s * scale;
-                    }
-                    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0_f32;
-                    for s in scores.iter_mut() { *s = (*s - max).exp(); sum += *s; }
-                    if sum > 0.0 {
-                        let inv = 1.0 / sum;
-                        for s in scores.iter_mut() { *s *= inv; }
-                    }
-                    let out_off = qi * d + hi * dh;
-                    for kj in 0..=qi {
-                        let v_off = kj * d + hi * dh;
-                        let w = scores[kj];
-                        if w == 0.0 { continue; }
-                        for di in 0..dh { attn_out[out_off + di] += w * v[v_off + di]; }
-                    }
-                }
+            if let Some((ref cos, ref sin)) = rope_cs {
+                apply_rope_pairs_inplace(&mut q, cos, sin, n, cfg.num_heads, cfg.head_dim());
+                apply_rope_pairs_inplace(&mut k, cos, sin, n, cfg.num_heads, cfg.head_dim());
             }
+            let (_, attn_out) = crate::attention::forward(cfg, &q, &k, &v, n);
             let mut o = vec![0.0_f32; n * d];
             linear_fwd(&blk.o_proj, &attn_out, n, &mut o);
             for i in 0..x.len() { x[i] += o[i]; }
@@ -904,6 +868,7 @@ mod tests {
             bos_token: 100, sep_image_token: 101, eos_token: 102,
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         };
         let moe_cfg = MoeFfnConfig {
             hidden_size: 32, num_experts: 4, top_k: 2,
@@ -1023,5 +988,90 @@ mod tests {
         assert!((r.aux_loss - cfg.top_k as f32).abs() < 0.5,
             "uniform routing should give aux_loss ≈ K = {}, got {}",
             cfg.top_k, r.aux_loss);
+    }
+
+    #[test]
+    fn moe_backward_matches_finite_difference() {
+        let cfg = MoeFfnConfig {
+            hidden_size: 8, num_experts: 4, top_k: 2,
+            expert_intermediate: 12, aux_loss_coeff: 0.05,
+        };
+        let mut ffn = MoeFfn::from_config(cfg.clone());
+        let mut s = 0x1234_5678_u64;
+        let mut rand = |scale: f32| -> f32 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u32 << 31) as f32 * 2.0 - 1.0) * scale
+        };
+        for w in ffn.router.weight.iter_mut() { *w = rand(0.2); }
+        for e in ffn.experts.iter_mut() {
+            for w in e.gate.weight.iter_mut() { *w = rand(0.3); }
+            for w in e.up.weight.iter_mut()   { *w = rand(0.3); }
+            for w in e.down.weight.iter_mut() { *w = rand(0.3); }
+        }
+        let n = 4;
+        let x: Vec<f32> = (0..n * cfg.hidden_size).map(|i| (i as f32 * 0.27).sin() * 0.5).collect();
+        let target: Vec<f32> = (0..n * cfg.hidden_size).map(|i| (i as f32 * 0.41).cos() * 0.4).collect();
+        let loss_fn = |ffn: &MoeFfn, x: &[f32]| -> f32 {
+            let r = moe_forward(ffn, x, n).unwrap();
+            let mse: f32 = r.out.iter().zip(&target).map(|(a, b)| (a - b).powi(2)).sum::<f32>()
+                / (n * cfg.hidden_size) as f32;
+            mse + cfg.aux_loss_coeff * r.aux_loss
+        };
+        let fc = moe_forward_train(&ffn, &x, n).unwrap();
+        let grad_out: Vec<f32> = fc.out.out.iter().zip(&target)
+            .map(|(a, b)| 2.0 * (a - b) / (n * cfg.hidden_size) as f32).collect();
+        let mut g = MoeFfnGrad::zeros_for(&ffn);
+        let mut grad_x = vec![0.0_f32; n * cfg.hidden_size];
+        moe_backward(&ffn, &fc, &grad_out, cfg.aux_loss_coeff, &mut g, &mut grad_x);
+
+        let eps = 1e-3_f32;
+        // Check router weights
+        for idx in [0, 5, 17] {
+            let orig = ffn.router.weight[idx];
+            ffn.router.weight[idx] = orig + eps;
+            let p = loss_fn(&ffn, &x);
+            ffn.router.weight[idx] = orig - eps;
+            let m = loss_fn(&ffn, &x);
+            ffn.router.weight[idx] = orig;
+            let num = (p - m) / (2.0 * eps);
+            assert!((num - g.router_w[idx]).abs() < 2e-3,
+                "router[{idx}]: num={num} analytic={}", g.router_w[idx]);
+        }
+        // Check active expert gate/up/down weights
+        let e0 = fc.picks[0][0];
+        for idx in [0, 7] {
+            let orig = ffn.experts[e0].gate.weight[idx];
+            ffn.experts[e0].gate.weight[idx] = orig + eps;
+            let p = loss_fn(&ffn, &x);
+            ffn.experts[e0].gate.weight[idx] = orig - eps;
+            let m = loss_fn(&ffn, &x);
+            ffn.experts[e0].gate.weight[idx] = orig;
+            let num = (p - m) / (2.0 * eps);
+            assert!((num - g.experts[e0].gate_w[idx]).abs() < 2e-3,
+                "expert[{e0}].gate[{idx}]: num={num} analytic={}", g.experts[e0].gate_w[idx]);
+
+            let orig = ffn.experts[e0].down.weight[idx];
+            ffn.experts[e0].down.weight[idx] = orig + eps;
+            let p = loss_fn(&ffn, &x);
+            ffn.experts[e0].down.weight[idx] = orig - eps;
+            let m = loss_fn(&ffn, &x);
+            ffn.experts[e0].down.weight[idx] = orig;
+            let num = (p - m) / (2.0 * eps);
+            assert!((num - g.experts[e0].down_w[idx]).abs() < 2e-3,
+                "expert[{e0}].down[{idx}]: num={num} analytic={}", g.experts[e0].down_w[idx]);
+        }
+        // Check input grad_x
+        let mut xm = x.clone();
+        for idx in [0, 3, 11] {
+            let orig = xm[idx];
+            xm[idx] = orig + eps;
+            let p = loss_fn(&ffn, &xm);
+            xm[idx] = orig - eps;
+            let m = loss_fn(&ffn, &xm);
+            xm[idx] = orig;
+            let num = (p - m) / (2.0 * eps);
+            assert!((num - grad_x[idx]).abs() < 2e-3,
+                "grad_x[{idx}]: num={num} analytic={}", grad_x[idx]);
+        }
     }
 }

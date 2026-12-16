@@ -89,6 +89,20 @@ pub fn original_to_diffusers(name: &str) -> String {
     key
 }
 
+/// Map one diffusers name back to its reference (`mmdit.py`) equivalent.
+/// Used by the LoRA loader to match adapters trained against `mmdit.py` keys
+/// (including Kohya underscore-flattened keys).
+pub fn diffusers_to_original(name: &str) -> String {
+    let mut key = name.to_string();
+    for (orig, diff) in BLOCK_RENAMES {
+        key = key.replace(diff, orig);
+    }
+    if let Some((orig, diff)) = PREFIX_RENAMES.iter().find(|(_, diff)| key.starts_with(diff)) {
+        key = format!("{orig}{}", &key[diff.len()..]);
+    }
+    key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

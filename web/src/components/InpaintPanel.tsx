@@ -3,7 +3,15 @@
 // mobile (responsive layout, touch-friendly controls).
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { imageSrc, isTauri, settingsGet, settingsSet, type InpaintRequest } from '../lib/tauri';
+import {
+  imageCheckpointInfo,
+  imageSrc,
+  isTauri,
+  settingsGet,
+  settingsSet,
+  type CheckpointInfo,
+  type InpaintRequest,
+} from '../lib/tauri';
 import MaskCanvas, { type MaskCanvasHandle, type MaskTool } from './MaskCanvas';
 import CropEditor, { type CropResult } from './CropEditor';
 import { useInpaint } from '../hooks/useInpaint';
@@ -36,33 +44,64 @@ export default function InpaintPanel() {
   const [strength, setStrength] = useSessionState('inp_strength', 0.85);
   const [seed, setSeed] = useSessionState('inp_seed', '');
   const [targetSize, setTargetSize] = useSessionState('inp_size', 0);
-  // Auto-detect default from model type on first load: SDXL (has CLIP-G
-  // tokenizer) → 1024, SD 1.5 → 512. Only fires when no saved preference.
+  const [checkpointInfo, setCheckpointInfo] = useState<CheckpointInfo | null>(null);
+  // Auto-detect default from model type on first load: Krea 2 / Flux / HiDream /
+  // SDXL → 1024, SD 1.5 → 512. Only fires when no saved preference.
   useEffect(() => {
     if (targetSize !== 0) return; // already set by user or sessionStorage
     (async () => {
-      const tg = await settingsGet('image.tokenizer_g');
-      setTargetSize(tg ? 1024 : 512);
+      const [info, tg] = await Promise.all([
+        imageCheckpointInfo().catch(() => null),
+        settingsGet('image.tokenizer_g'),
+      ]);
+      const hiRes = info && ['krea2', 'flux', 'hidream', 'sdxl'].includes(info.family);
+      setTargetSize(hiRes || tg ? 1024 : 512);
     })();
   }, [targetSize, setTargetSize]);
 
   const [showControls, setShowControls] = useState(false);
   const [showModelSettings, setShowModelSettings] = useState(false);
-  const [checkpoint, setCheckpoint] = useState<string>('');
-  const [tokL, setTokL] = useState<string>('');
-  const [tokG, setTokG] = useState<string>('');
+  const [modelSettings, setModelSettings] = useState<Record<string, string>>({});
+
+  const refreshCheckpointInfo = useCallback(async () => {
+    try {
+      setCheckpointInfo(await imageCheckpointInfo());
+    } catch {
+      setCheckpointInfo(null);
+    }
+  }, []);
 
   // Load model settings on mount (shared with Image tab).
   useEffect(() => {
+    const keys = [
+      'image.checkpoint',
+      'image.tokenizer_l',
+      'image.tokenizer_g',
+      'image.flux_t5_tokenizer',
+      'image.flux_vae',
+      'image.flux_clip_l',
+      'image.flux_t5',
+      'image.krea2_text_encoder',
+      'image.krea2_tokenizer',
+      'image.krea2_vae',
+      'image.krea2_loras',
+      'image.krea2_variant',
+    ];
     (async () => {
-      const cp = await settingsGet('image.checkpoint');
-      const tl = await settingsGet('image.tokenizer_l');
-      const tg = await settingsGet('image.tokenizer_g');
-      setCheckpoint(cp ?? '');
-      setTokL(tl ?? '');
-      setTokG(tg ?? '');
+      const vals = await Promise.all(keys.map((k) => settingsGet(k)));
+      const next: Record<string, string> = {};
+      keys.forEach((k, i) => { next[k] = vals[i] ?? ''; });
+      setModelSettings(next);
+      await refreshCheckpointInfo();
     })();
-  }, []);
+  }, [refreshCheckpointInfo]);
+
+  const checkpoint = modelSettings['image.checkpoint'] ?? '';
+  const krea2Variant = modelSettings['image.krea2_variant'] || 'auto';
+  const onSavedSetting = (key: string, val: string) => {
+    setModelSettings((prev) => ({ ...prev, [key]: val }));
+    refreshCheckpointInfo();
+  };
 
   // Crop flow: rawImageUrl is the unpicked original; when set, the
   // CropEditor is shown. On confirm, it produces the cropped bytes →
@@ -145,6 +184,8 @@ export default function InpaintPanel() {
       cfg_scale: cfg,
       strength,
       seed: seed.trim() ? Number(seed) : undefined,
+      width: targetSize || undefined,
+      height: targetSize || undefined,
       input_bytes: sourceBytes,
       mask_bytes: maskBytes,
     };
@@ -192,12 +233,78 @@ export default function InpaintPanel() {
           </button>
         </div>
         {showModelSettings && (
-          <div className="border border-gray-700 rounded p-2 space-y-1.5 text-[11px]">
-            <div className="text-gray-400 mb-1">Model (shared with Image tab)</div>
-            <ModelField label="checkpoint" value={checkpoint} settingKey="image.checkpoint" onSaved={setCheckpoint} />
-            <ModelField label="CLIP-L tok" value={tokL} settingKey="image.tokenizer_l" onSaved={setTokL} />
-            <ModelField label="CLIP-G tok" value={tokG} settingKey="image.tokenizer_g" onSaved={setTokG} />
-            {!checkpoint && <div className="text-red-300 text-[10px]">checkpoint required</div>}
+          <div className="border border-gray-700 rounded p-2 space-y-2 text-[11px]">
+            <div className="flex items-center justify-between">
+              <span className="text-gray-400">Model (shared with Image tab)</span>
+              {checkpointInfo && checkpointInfo.family !== 'none' && (
+                <span className={`text-[10px] ${checkpointInfo.ready ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  {checkpointInfo.ready ? '✓ ready' : '⚠ setup'}
+                </span>
+              )}
+            </div>
+            <ModelField
+              label="checkpoint"
+              value={checkpoint}
+              settingKey="image.checkpoint"
+              pickFile
+              pickDir
+              onSaved={(v) => onSavedSetting('image.checkpoint', v)}
+            />
+            {checkpointInfo && checkpointInfo.family !== 'none' && (
+              <div className="text-[10px] text-gray-400">
+                {checkpointInfo.family === 'krea2'
+                  ? `Krea 2 ${checkpointInfo.krea2_variant ?? ''} · ${checkpointInfo.format === 'gguf' ? 'GGUF' : checkpointInfo.has_scaled_fp8 ? 'scaled FP8' : checkpointInfo.format}`
+                  : `${checkpointInfo.family.toUpperCase()} · ${checkpointInfo.format}`}
+                {checkpointInfo.has_embedded_vae || checkpointInfo.has_embedded_text_encoder ? ' · bundled' : ''}
+              </div>
+            )}
+            {(checkpointInfo?.slots ?? []).map((slot) => (
+              <div key={slot.key} className="space-y-0.5">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="text-gray-300 truncate">{slot.label}</span>
+                  <span className={
+                    slot.state === 'ok' || slot.state === 'auto'
+                      ? 'text-emerald-300'
+                      : slot.state === 'missing'
+                        ? 'text-amber-300'
+                        : slot.state === 'invalid'
+                          ? 'text-red-300'
+                          : 'text-gray-500'
+                  }>
+                    {slot.state === 'ok' || slot.state === 'auto' ? '✓ ' : slot.state === 'missing' ? '⚠ ' : slot.state === 'invalid' ? '✕ ' : ''}
+                    {slot.status_text}
+                  </span>
+                </div>
+                <ModelField
+                  label=""
+                  value={modelSettings[slot.key] ?? ''}
+                  settingKey={slot.key}
+                  pickFile={slot.accepts_file}
+                  pickDir={slot.accepts_dir}
+                  appendFile={slot.append}
+                  onSaved={(v) => onSavedSetting(slot.key, v)}
+                />
+              </div>
+            ))}
+            {checkpointInfo?.family === 'krea2' && (
+              <div className="flex items-center gap-1">
+                <span className="text-gray-500 w-16 shrink-0">variant</span>
+                <select
+                  value={krea2Variant}
+                  onChange={async (e) => {
+                    const v = e.target.value;
+                    await settingsSet('image.krea2_variant', v);
+                    onSavedSetting('image.krea2_variant', v);
+                  }}
+                  className="flex-1 bg-gray-800 border border-gray-700 rounded px-1.5 py-0.5 text-[10px] text-gray-100"
+                >
+                  <option value="auto">Auto-detect</option>
+                  <option value="turbo">Turbo (8 steps)</option>
+                  <option value="raw">Raw (CFG)</option>
+                </select>
+              </div>
+            )}
+            {!checkpoint && <div className="text-gray-500 text-[10px]">Tip: use Scan folder… in the Image tab to auto-identify files</div>}
           </div>
         )}
 
@@ -219,7 +326,8 @@ export default function InpaintPanel() {
             >
               <option value={512}>512×512 (SD 1.5)</option>
               <option value={768}>768×768</option>
-              <option value={1024}>1024×1024 (SDXL)</option>
+              <option value={1024}>1024×1024 (SDXL / Krea 2)</option>
+              <option value={1536}>1536×1536 (Krea 2)</option>
             </select>
           </div>
           <NumberField label="steps" value={steps} setValue={setSteps} min={1} max={200} />
@@ -427,28 +535,56 @@ function ToolBar({ tool, setTool, brushSize, setBrushSize, onClear }: {
   );
 }
 
-function ModelField({ label, value, settingKey, onSaved }: {
+function ModelField({ label, value, settingKey, onSaved, pickFile, pickDir, appendFile }: {
   label: string;
   value: string;
   settingKey: string;
   onSaved: (v: string) => void;
+  pickFile?: boolean;
+  pickDir?: boolean;
+  appendFile?: boolean;
 }) {
   const [draft, setDraft] = useState(value);
+  const native = isTauri();
   useEffect(() => { setDraft(value); }, [value]);
+  async function commit(next: string) {
+    setDraft(next);
+    if (next !== value) {
+      await settingsSet(settingKey, next);
+      onSaved(next);
+    }
+  }
+  async function pick(directory: boolean, append = false) {
+    if (!native) return;
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const picked = await open({ directory, multiple: append, title: label });
+    const items = typeof picked === 'string' ? [picked] : Array.isArray(picked) ? picked : [];
+    if (items.length > 0) {
+      const next = append && draft.trim()
+        ? `${draft.trim()}, ${items.join(', ')}`
+        : items.join(', ');
+      await commit(next);
+    }
+  }
   return (
     <div className="flex items-center gap-1">
-      <span className="text-gray-500 w-16 shrink-0">{label}</span>
+      {label && <span className="text-gray-500 w-16 shrink-0">{label}</span>}
       <input
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={async () => {
-          if (draft !== value) {
-            await settingsSet(settingKey, draft);
-            onSaved(draft);
-          }
-        }}
+        onBlur={() => { commit(draft); }}
+        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commit(draft); } }}
         className="flex-1 bg-gray-800 border border-gray-700 rounded px-1.5 py-0.5 text-[10px] text-gray-100 min-w-0"
       />
+      {native && pickFile && (
+        <button type="button" onClick={() => pick(false)} className="px-1 py-0.5 rounded bg-gray-700 hover:bg-gray-600 text-[9px] text-gray-200" title="pick file">f</button>
+      )}
+      {native && appendFile && (
+        <button type="button" onClick={() => pick(false, true)} className="px-1 py-0.5 rounded bg-gray-700 hover:bg-gray-600 text-[9px] text-gray-200" title="add LoRA file">+</button>
+      )}
+      {native && pickDir && (
+        <button type="button" onClick={() => pick(true)} className="px-1 py-0.5 rounded bg-gray-700 hover:bg-gray-600 text-[9px] text-gray-200" title="pick directory">d</button>
+      )}
     </div>
   );
 }

@@ -29,13 +29,17 @@ pub struct SampleConfig {
     /// Top-p (nucleus) sampling: keep the smallest set of tokens whose
     /// cumulative probability ≥ top_p. 0.0 = disabled. Applied AFTER top_k.
     pub top_p: f32,
+    /// Classifier-free guidance scale. `1.0` disables CFG (single forward pass).
+    /// Values `> 1.0` (typically `2.0–4.0`) run conditional + unconditional
+    /// sessions in lockstep and combine `uncond + cfg_scale * (cond - uncond)`.
+    pub cfg_scale: f32,
     /// PRNG seed (deterministic).
     pub seed: u64,
 }
 
 impl Default for SampleConfig {
     fn default() -> Self {
-        Self { temperature: 1.0, top_k: 64, top_p: 0.95, seed: 42 }
+        Self { temperature: 1.0, top_k: 64, top_p: 0.95, cfg_scale: 1.0, seed: 42 }
     }
 }
 
@@ -89,6 +93,9 @@ pub fn sample_image_tokens_from_prefix(
 ) -> Result<Vec<u32>> {
     let mcfg = &model.config;
     let n_image = mcfg.image_grid_h * mcfg.image_grid_w;
+    if !config.cfg_scale.is_finite() {
+        return Err(ImageGenError::Config("cfg_scale must be finite".into()));
+    }
     let mut seq = build_prefix(mcfg, text_tokens)?;
     if image_prefix.len() > n_image || image_prefix.iter().any(|&id| id as usize >= mcfg.vocab_image) {
         return Err(ImageGenError::Config("Invalid image-token prefix length or codeword".into()));
@@ -97,18 +104,42 @@ pub fn sample_image_tokens_from_prefix(
         return Ok(image_prefix.to_vec());
     }
     seq.extend(image_prefix.iter().map(|&id| model.image_token_to_id(id)));
+    let use_cfg = (config.cfg_scale - 1.0).abs() > 1e-6 && !text_tokens.is_empty();
     let mut session = model.decode_session();
     let mut row = session.forward(&seq)?;
+    let mut uncond_state = if use_cfg {
+        let mut uncond_seq = build_prefix(mcfg, &[])?;
+        uncond_seq.extend(image_prefix.iter().map(|&id| model.image_token_to_id(id)));
+        let mut us = model.decode_session();
+        let urow = us.forward(&uncond_seq)?;
+        Some((us, urow))
+    } else {
+        None
+    };
 
     let mut rng = SplitMix64::new(config.seed);
     let mut tokens = image_prefix.to_vec();
     tokens.reserve(n_image - tokens.len());
+    let mut guided = if use_cfg { vec![0.0_f32; row.len()] } else { Vec::new() };
 
     for step in image_prefix.len()..n_image {
-        let codeword = sample_from_logits(&row, config, &mut rng);
+        let logits_row: &[f32] = if let Some((_, ref urow)) = uncond_state {
+            let s = config.cfg_scale;
+            for ((g, &c), &u) in guided.iter_mut().zip(row.iter()).zip(urow.iter()) {
+                *g = u + s * (c - u);
+            }
+            &guided
+        } else {
+            &row
+        };
+        let codeword = sample_from_logits(logits_row, config, &mut rng);
         tokens.push(codeword);
         if step + 1 < n_image {
-            row = session.forward(&[model.image_token_to_id(codeword)])?;
+            let next_id = model.image_token_to_id(codeword);
+            row = session.forward(&[next_id])?;
+            if let Some((ref mut us, ref mut urow)) = uncond_state {
+                *urow = us.forward(&[next_id])?;
+            }
         }
     }
     Ok(tokens)
@@ -128,7 +159,7 @@ pub fn sample_image<T: ImageTokenizer>(
 
 /// Categorical sample from a logits row using the SampleConfig's
 /// temperature, top-k, top-p, and PRNG state.
-fn sample_from_logits(
+pub(crate) fn sample_from_logits(
     logits: &[f32],
     config: &SampleConfig,
     rng: &mut SplitMix64,
@@ -188,9 +219,9 @@ fn sample_from_logits(
 }
 
 /// SplitMix64 — small deterministic PRNG. Cheap, no dependencies.
-struct SplitMix64 { state: u64 }
+pub(crate) struct SplitMix64 { state: u64 }
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { state: seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(1) }
     }
     fn next_u64(&mut self) -> u64 {
@@ -229,6 +260,7 @@ mod tests {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         }
     }
 
@@ -263,7 +295,7 @@ mod tests {
         let cfg = tiny_cfg();
         let model = ImageTransformer::from_config(cfg.clone());
         let text = vec![5_u32, 6, 7];
-        let sc = SampleConfig { temperature: 1.0, top_k: 0, top_p: 0.0, seed: 42 };
+        let sc = SampleConfig { temperature: 1.0, top_k: 0, top_p: 0.0, cfg_scale: 1.0, seed: 42 };
         let tokens = sample_image_tokens(&model, &text, &sc).expect("sample");
         assert_eq!(tokens.len(), cfg.image_grid_h * cfg.image_grid_w);
         for &t in &tokens {
@@ -279,7 +311,7 @@ mod tests {
         // Top-k=1 with deterministic seed: every step picks the SAME token
         // (whatever the zero-weight model decides is argmax). With zero
         // weights argmax is just the first index hit by tie-breaking.
-        let sc = SampleConfig { temperature: 1.0, top_k: 1, top_p: 0.0, seed: 42 };
+        let sc = SampleConfig { temperature: 1.0, top_k: 1, top_p: 0.0, cfg_scale: 1.0, seed: 42 };
         let tokens = sample_image_tokens(&model, &text, &sc).expect("sample");
         let first = tokens[0];
         // With top-k=1 and identical logits across positions in the

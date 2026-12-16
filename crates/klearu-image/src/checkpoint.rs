@@ -20,7 +20,7 @@ use safetensors::{SafeTensors, tensor::TensorView, Dtype};
 
 use crate::error::{ImageGenError, Result};
 use crate::model::{ImageTransformer, ImageTransformerConfig};
-use crate::optim::AdamW;
+use crate::optim::{AdamW, LrSchedule};
 
 // ---- Config serialization (manual to avoid pulling serde into model) ----
 
@@ -42,6 +42,8 @@ struct ConfigJson {
     rope_theta: f32,
     #[serde(default)]
     stable_image_positions: bool,
+    #[serde(default)]
+    use_rope_2d: bool,
 }
 
 impl From<&ImageTransformerConfig> for ConfigJson {
@@ -62,6 +64,7 @@ impl From<&ImageTransformerConfig> for ConfigJson {
             rms_norm_eps: c.rms_norm_eps,
             rope_theta: c.rope_theta,
             stable_image_positions: c.stable_image_positions,
+            use_rope_2d: c.use_rope_2d,
         }
     }
 }
@@ -84,6 +87,7 @@ impl From<ConfigJson> for ImageTransformerConfig {
             rms_norm_eps: c.rms_norm_eps,
             rope_theta: c.rope_theta,
             stable_image_positions: c.stable_image_positions,
+            use_rope_2d: c.use_rope_2d,
         }
     }
 }
@@ -169,8 +173,8 @@ pub fn save_with_optimizer(
         dump(&mut storage, format!("{p}mlp_up.weight"), &mb.mlp_up_w, &vb.mlp_up_w);
         dump(&mut storage, format!("{p}mlp_down.weight"), &mb.mlp_down_w, &vb.mlp_down_w);
     }
-    // Optimizer step counter goes in metadata.
-    let metadata: HashMap<String, String> = vec![
+    // Optimizer step counter and optional LR schedule go in metadata.
+    let mut metadata: HashMap<String, String> = vec![
         ("optimizer_step".to_string(), optimizer.step.to_string()),
         ("lr".to_string(), optimizer.config.lr.to_string()),
         ("beta1".to_string(), optimizer.config.beta1.to_string()),
@@ -178,6 +182,19 @@ pub fn save_with_optimizer(
         ("eps".to_string(), optimizer.config.eps.to_string()),
         ("weight_decay".to_string(), optimizer.config.weight_decay.to_string()),
     ].into_iter().collect();
+    if let LrSchedule::Cosine {
+        base_lr,
+        min_lr,
+        warmup_steps,
+        total_steps,
+    } = optimizer.schedule
+    {
+        metadata.insert("lr_schedule".to_string(), "cosine".to_string());
+        metadata.insert("base_lr".to_string(), base_lr.to_string());
+        metadata.insert("min_lr".to_string(), min_lr.to_string());
+        metadata.insert("warmup_steps".to_string(), warmup_steps.to_string());
+        metadata.insert("total_steps".to_string(), total_steps.to_string());
+    }
     write_safetensors_with_metadata(storage, &optim_path, Some(metadata))?;
     Ok(())
 }
@@ -217,7 +234,28 @@ pub fn load_with_optimizer(path: &Path) -> Result<(ImageTransformer, AdamW)> {
         eps: metadata.get("eps").and_then(|s| s.parse().ok()).unwrap_or(1e-8),
         weight_decay: metadata.get("weight_decay").and_then(|s| s.parse().ok()).unwrap_or(0.1),
     };
-    let mut opt = AdamW::new(&model, opt_cfg);
+    let schedule = match metadata.get("lr_schedule").map(|s| s.as_str()) {
+        Some("cosine") => LrSchedule::Cosine {
+            base_lr: metadata
+                .get("base_lr")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(opt_cfg.lr),
+            min_lr: metadata
+                .get("min_lr")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0),
+            warmup_steps: metadata
+                .get("warmup_steps")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            total_steps: metadata
+                .get("total_steps")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+        },
+        _ => LrSchedule::Constant,
+    };
+    let mut opt = AdamW::with_schedule(&model, opt_cfg, schedule);
     opt.step = metadata.get("optimizer_step").and_then(|s| s.parse().ok()).unwrap_or(0);
     fill_optimizer_from_st(&mut opt, &st)?;
     Ok((model, opt))
@@ -328,6 +366,7 @@ mod tests {
             bos_token: 100, sep_image_token: 101, eos_token: 102,
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
         }
     }
 
@@ -335,8 +374,10 @@ mod tests {
     fn legacy_config_defaults_to_absolute_positions() {
         let mut json = serde_json::to_value(ConfigJson::from(&tiny_cfg())).unwrap();
         json.as_object_mut().unwrap().remove("stable_image_positions");
+        json.as_object_mut().unwrap().remove("use_rope_2d");
         let parsed: ConfigJson = serde_json::from_value(json).unwrap();
         assert!(!parsed.stable_image_positions);
+        assert!(!parsed.use_rope_2d);
     }
 
     #[test]

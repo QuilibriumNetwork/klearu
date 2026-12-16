@@ -21,6 +21,7 @@ use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::error::{DiffusionError, Result};
+use crate::weight::gguf::{dequantize_ggml_to_f32, is_gguf_bytes, parse_gguf_header, GgmlType};
 
 /// Sentinel for `TensorRef::mmap_index` indicating the bytes live in
 /// `ComponentTensors::owned` rather than in any mmap. Used by single-file
@@ -53,6 +54,9 @@ pub struct TensorRef {
     pub offset: usize,
     pub end: usize,
     pub dtype: Dtype,
+    /// When `Some`, the backing slice is a GGML-encoded GGUF tensor rather than
+    /// a safetensors payload.
+    pub ggml_type: Option<GgmlType>,
     pub shape: Vec<usize>,
 }
 
@@ -87,6 +91,7 @@ impl ComponentTensors {
                 offset: new_offset,
                 end: new_offset + bytes.len(),
                 dtype: r.dtype,
+                ggml_type: r.ggml_type,
                 shape: r.shape.clone(),
             });
         }
@@ -115,6 +120,7 @@ impl ComponentTensors {
             offset: new_offset,
             end: new_offset + data.len(),
             dtype,
+            ggml_type: None,
             shape,
         });
         Ok(())
@@ -129,19 +135,40 @@ impl ComponentTensors {
         }
     }
 
-    /// Open every `.safetensors` file in `dir` and build the name → tensor map.
+    /// Open every `.safetensors` (or `.gguf` if none) file in `dir` and build
+    /// the name → tensor map.
     pub fn open_dir(dir: &Path) -> Result<Self> {
-        let mut files = Vec::new();
+        let mut st_files = Vec::new();
+        let mut gguf_files = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let p = entry?.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-                files.push(p);
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("safetensors") {
+                    st_files.push(p);
+                } else if ext.eq_ignore_ascii_case("gguf") {
+                    gguf_files.push(p);
+                }
             }
         }
-        Self::open_files(&files)
+        st_files.sort();
+        gguf_files.sort();
+        if !st_files.is_empty() {
+            Self::open_files(&st_files)
+        } else {
+            Self::open_files(&gguf_files)
+        }
     }
 
-    /// Open one `.safetensors` file — a single-file checkpoint.
+    /// Open either a directory of shards or a single `.safetensors`/`.gguf` file.
+    pub fn open_path(path: &Path) -> Result<Self> {
+        if path.is_dir() {
+            Self::open_dir(path)
+        } else {
+            Self::open_file(path)
+        }
+    }
+
+    /// Open one `.safetensors` or `.gguf` file — a single-file checkpoint.
     pub fn open_file(path: &Path) -> Result<Self> {
         Self::open_files(&[path.to_path_buf()])
     }
@@ -153,35 +180,160 @@ impl ComponentTensors {
             let file = std::fs::File::open(p)?;
             let mmap = unsafe { Mmap::map(&file)? };
             let mmap_index = mmaps.len();
-            let st = SafeTensors::deserialize(&mmap)?;
-            for name in st.names() {
-                let tensor = st.tensor(name)?;
-                let data = tensor.data();
-                // tensor.data() returns a slice into mmap. Compute its offset
-                // by pointer arithmetic against the mmap base.
-                let base = mmap.as_ptr() as usize;
-                let dptr = data.as_ptr() as usize;
-                let offset = dptr - base;
-                let end = offset + data.len();
-                tensors.insert(name.to_string(), TensorRef {
-                    mmap_index,
-                    offset,
-                    end,
-                    dtype: tensor.dtype(),
-                    shape: tensor.shape().to_vec(),
-                });
+            let is_gguf = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                || is_gguf_bytes(&mmap);
+            if is_gguf {
+                let hdr = parse_gguf_header(&mmap)?;
+                for t in hdr.tensors {
+                    let dtype = match t.ggml_type {
+                        GgmlType::F32 => Dtype::F32,
+                        GgmlType::F16 => Dtype::F16,
+                        GgmlType::Bf16 => Dtype::BF16,
+                        _ => Dtype::F32,
+                    };
+                    tensors.insert(
+                        t.name,
+                        TensorRef {
+                            mmap_index,
+                            offset: t.offset,
+                            end: t.end,
+                            dtype,
+                            ggml_type: Some(t.ggml_type),
+                            shape: t.shape,
+                        },
+                    );
+                }
+            } else {
+                let st = SafeTensors::deserialize(&mmap)?;
+                for name in st.names() {
+                    let tensor = st.tensor(name)?;
+                    let data = tensor.data();
+                    // tensor.data() returns a slice into mmap. Compute its offset
+                    // by pointer arithmetic against the mmap base.
+                    let base = mmap.as_ptr() as usize;
+                    let dptr = data.as_ptr() as usize;
+                    let offset = dptr - base;
+                    let end = offset + data.len();
+                    tensors.insert(name.to_string(), TensorRef {
+                        mmap_index,
+                        offset,
+                        end,
+                        dtype: tensor.dtype(),
+                        ggml_type: None,
+                        shape: tensor.shape().to_vec(),
+                    });
+                }
             }
             mmaps.push(mmap);
         }
         Ok(Self { mmaps, owned: Vec::new(), tensors })
     }
 
+    /// Look up an optional companion FP8 scale tensor for `name`.
+    /// Recognizes ComfyUI `*.scale_weight`, Diffusers/TorchAO `*.weight_scale`,
+    /// DeepSeek/blockwise `*.weight_scale_inv`, and `{name}_scale`.
+    fn find_fp8_scale_name(&self, name: &str) -> Option<String> {
+        if let Some(stem) = name.strip_suffix(".weight") {
+            for suffix in [".scale_weight", ".weight_scale", ".weight_scale_inv"] {
+                let cand = format!("{stem}{suffix}");
+                if self.tensors.contains_key(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+        let cand = format!("{name}_scale");
+        if self.tensors.contains_key(&cand) {
+            return Some(cand);
+        }
+        None
+    }
+
+    /// Multiply dequantized FP8 values in place by a scalar, per-row, per-col,
+    /// or 2D blockwise scale tensor.
+    fn apply_fp8_scale(&self, name: &str, weight_shape: &[usize], values: &mut [f32]) -> Result<()> {
+        let Some(scale_name) = self.find_fp8_scale_name(name) else {
+            return Ok(());
+        };
+        let scale_shape = self.tensors[&scale_name].shape.clone();
+        let scales = self.get_f32(&scale_name)?;
+        if scales.is_empty() {
+            return Ok(());
+        }
+        // 1. Per-tensor scalar scale (`[]`, `[1]`, `[1, 1]`).
+        if scales.len() == 1 {
+            let s = scales[0];
+            for v in values.iter_mut() {
+                *v *= s;
+            }
+            return Ok(());
+        }
+        // 2. 2D matrix weight: per-row `[rows]` / `[rows, 1]`, per-col `[1, cols]`,
+        //    or 2D blockwise `[sr, sc]` (e.g. 128x128 blocks).
+        if weight_shape.len() >= 2 {
+            let rows = weight_shape[0];
+            let cols: usize = weight_shape[1..].iter().product();
+            if rows * cols == values.len() {
+                let (sr, sc) = match scale_shape.as_slice() {
+                    [a] if *a == rows => (*a, 1),
+                    [a, b] => (*a, *b),
+                    [a, b, ..] => (*a, *b),
+                    _ => (0, 0),
+                };
+                if sr > 0 && sc > 0 && sr * sc == scales.len() && sr <= rows && sc <= cols {
+                    let br = rows.div_ceil(sr);
+                    let bc = cols.div_ceil(sc);
+                    for r in 0..rows {
+                        let srow = (r / br) * sc;
+                        let row_slice = &mut values[r * cols..(r + 1) * cols];
+                        if sc == 1 {
+                            let s = scales[srow];
+                            for v in row_slice.iter_mut() {
+                                *v *= s;
+                            }
+                        } else {
+                            for c in 0..cols {
+                                row_slice[c] *= scales[srow + (c / bc)];
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        // 3. Exact elementwise broadcast fallback.
+        if scales.len() == values.len() {
+            for (v, &s) in values.iter_mut().zip(&scales) {
+                *v *= s;
+            }
+            return Ok(());
+        }
+        Err(DiffusionError::ShapeMismatch {
+            expected: format!(
+                "FP8 scale compatible with {name} shape {weight_shape:?}"
+            ),
+            got: format!("{scale_name} shape {scale_shape:?}"),
+        })
+    }
+
     /// Get a tensor by name as f32. Allocates a fresh Vec.
+    /// Automatically dequantizes GGUF quants and applies companion FP8 scales.
     pub fn get_f32(&self, name: &str) -> Result<Vec<f32>> {
         let r = self.tensors.get(name)
             .ok_or_else(|| DiffusionError::MissingTensor(name.to_string()))?;
         let bytes = self.bytes_of(r);
-        bytes_to_f32(bytes, r.dtype, r.shape.iter().product())
+        let numel: usize = r.shape.iter().product();
+        if let Some(gt) = r.ggml_type {
+            return dequantize_ggml_to_f32(bytes, gt, numel);
+        }
+        let mut out = bytes_to_f32(bytes, r.dtype, numel)?;
+        if matches!(r.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2) {
+            let shape = r.shape.clone();
+            self.apply_fp8_scale(name, &shape, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// Get a tensor's shape without loading the data.
@@ -418,6 +570,17 @@ impl ComponentTensors {
             Ok(())
         };
 
+        // GGUF tensor path: BF16 borrows directly from mmap; all other GGML
+        // types dequantize to f32 and SIMD-convert to bf16.
+        if let Some(gt) = r.ggml_type {
+            if gt == GgmlType::Bf16 {
+                expect(2, "gguf bf16")?;
+                return Ok(std::borrow::Cow::Borrowed(bytes));
+            }
+            let vals = dequantize_ggml_to_f32(bytes, gt, count)?;
+            return Ok(std::borrow::Cow::Owned(f32_slice_to_bf16_bytes(&vals)));
+        }
+
         match r.dtype {
             // Already the destination format. safetensors is little-endian and
             // every platform we build for is little-endian (asserted below), so
@@ -428,15 +591,6 @@ impl ComponentTensors {
             }
             Dtype::F32 => {
                 expect(4, "f32")?;
-                // Converted in blocks through `convert_from_f32_slice`, which
-                // is SIMD (NEON on Apple silicon). A scalar per-element loop
-                // costs ~30s on the 5B DiT. The block size keeps the f32
-                // staging bounded instead of materialising the whole tensor.
-                //
-                // Converting into a `Vec<bf16>` rather than straight into a
-                // byte buffer keeps the destination naturally aligned —
-                // `Vec<u8>` only guarantees alignment 1, so writing bf16
-                // through it would rely on the allocator.
                 const BLOCK: usize = 16 * 1024;
                 use half::slice::HalfFloatSliceExt;
                 let mut bf = vec![half::bf16::ZERO; count];
@@ -450,8 +604,6 @@ impl ComponentTensors {
                     );
                     dst.convert_from_f32_slice(&src);
                 }
-                // bf16's in-memory form is its little-endian byte form on every
-                // target we build for (asserted below), so this is one memcpy.
                 let raw = unsafe {
                     std::slice::from_raw_parts(bf.as_ptr() as *const u8, count * 2)
                 };
@@ -469,15 +621,33 @@ impl ComponentTensors {
             Dtype::F8_E4M3 | Dtype::F8_E5M2 => {
                 expect(1, "fp8")?;
                 let decode = if r.dtype == Dtype::F8_E4M3 { f8_e4m3_to_f32 } else { f8_e5m2_to_f32 };
-                let mut out = Vec::with_capacity(count * 2);
-                for &b in bytes {
-                    out.extend_from_slice(&half::bf16::from_f32(decode(b)).to_le_bytes());
+                if self.find_fp8_scale_name(name).is_some() {
+                    let mut vals: Vec<f32> = bytes.iter().map(|&b| decode(b)).collect();
+                    let shape = r.shape.clone();
+                    self.apply_fp8_scale(name, &shape, &mut vals)?;
+                    Ok(std::borrow::Cow::Owned(f32_slice_to_bf16_bytes(&vals)))
+                } else {
+                    let mut out = Vec::with_capacity(count * 2);
+                    for &b in bytes {
+                        out.extend_from_slice(&half::bf16::from_f32(decode(b)).to_le_bytes());
+                    }
+                    Ok(std::borrow::Cow::Owned(out))
                 }
-                Ok(std::borrow::Cow::Owned(out))
             }
             other => Err(DiffusionError::Unsupported(format!("dtype {other:?} → bf16"))),
         }
     }
+}
+
+/// Convert an f32 slice to little-endian bf16 bytes using SIMD (`half`).
+pub fn f32_slice_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    use half::slice::HalfFloatSliceExt;
+    let mut bf = vec![half::bf16::ZERO; vals.len()];
+    bf.convert_from_f32_slice(vals);
+    let raw = unsafe {
+        std::slice::from_raw_parts(bf.as_ptr() as *const u8, bf.len() * 2)
+    };
+    raw.to_vec()
 }
 
 // `get_bf16` hands out on-disk bytes verbatim for bf16 sources. safetensors
@@ -500,6 +670,7 @@ mod bf16_tests {
             offset: 0,
             end: data.len(),
             dtype,
+            ggml_type: None,
             shape,
         });
         ComponentTensors { mmaps: Vec::new(), owned: data, tensors }
@@ -626,5 +797,41 @@ mod bf16_tests {
         assert_eq!(c.bf16_fidelity_of("w"), None);
         assert_eq!(c.dtype("w"), Some(Dtype::I32));
         assert_eq!(c.numel("w"), Some(1));
+    }
+
+    #[test]
+    fn scaled_fp8_scalar_rowwise_and_blockwise_dequantize_correctly() {
+        // 0x38 = 1.0, 0x40 = 2.0, 0xC0 = -2.0, 0x30 = 0.5 in OFP8 E4M3.
+        let mut comp = ComponentTensors {
+            mmaps: Vec::new(),
+            owned: Vec::new(),
+            tensors: HashMap::new(),
+        };
+        // 1. Scalar scale_weight (ComfyUI fp8_scaled)
+        comp.append_synth_tensor("layer.weight", Dtype::F8_E4M3, vec![2, 2], &[0x38, 0x40, 0xC0, 0x30])
+            .unwrap();
+        comp.append_synth_tensor("layer.scale_weight", Dtype::F32, vec![1], &0.25_f32.to_le_bytes())
+            .unwrap();
+        assert_eq!(comp.get_f32("layer.weight").unwrap(), vec![0.25, 0.5, -0.5, 0.125]);
+        assert_eq!(as_bf16(&comp.get_bf16("layer.weight").unwrap()), vec![0.25, 0.5, -0.5, 0.125]);
+
+        // 2. Rowwise weight_scale [2, 1]
+        comp.append_synth_tensor("row.weight", Dtype::F8_E4M3, vec![2, 2], &[0x38, 0x40, 0x38, 0x40])
+            .unwrap();
+        let row_scales: Vec<u8> = [2.0_f32, -3.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        comp.append_synth_tensor("row.weight_scale", Dtype::F32, vec![2, 1], &row_scales)
+            .unwrap();
+        assert_eq!(comp.get_f32("row.weight").unwrap(), vec![2.0, 4.0, -3.0, -6.0]);
+
+        // 3. 2D blockwise weight_scale_inv [2, 2] over [4, 4] weight (2x2 blocks)
+        comp.append_synth_tensor("blk.weight", Dtype::F8_E4M3, vec![4, 4], &[0x38; 16])
+            .unwrap();
+        let blk_scales: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        comp.append_synth_tensor("blk.weight_scale_inv", Dtype::F32, vec![2, 2], &blk_scales)
+            .unwrap();
+        assert_eq!(
+            comp.get_f32("blk.weight").unwrap(),
+            vec![1., 1., 2., 2., 1., 1., 2., 2., 3., 3., 4., 4., 3., 3., 4., 4.]
+        );
     }
 }

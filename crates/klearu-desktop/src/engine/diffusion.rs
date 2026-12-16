@@ -59,13 +59,21 @@ pub struct DiffusionConfig {
     pub flux_vae: Option<PathBuf>,
     pub flux_clip_l: Option<PathBuf>,
     pub flux_t5: Option<PathBuf>,
-    /// Companion components for a standalone Krea 2 transformer checkpoint.
-    /// Unset paths are resolved beside the checkpoint, then from the HF cache.
+    /// Companion components for a Krea 2 checkpoint (directory or single
+    /// `.safetensors`/`.gguf` file). Unset paths check embedded tensors in a
+    /// bundled checkpoint first, then beside the checkpoint, then the HF cache.
     pub krea2_text_encoder: Option<PathBuf>,
     pub krea2_tokenizer: Option<PathBuf>,
     pub krea2_vae: Option<PathBuf>,
+    /// Comma/newline-separated list of Krea 2 LoRA `.safetensors` files
+    /// (`PATH` or `PATH:STRENGTH`), merged before GPU upload.
+    #[serde(default)]
+    pub krea2_loras: Option<String>,
     /// `None`/"auto", "turbo", or "raw". Useful for renamed checkpoints.
     pub krea2_variant: Option<String>,
+    /// Load Qwen3-VL on demand and drop it before denoising (~7 GB less peak RAM).
+    #[serde(default)]
+    pub krea2_offload_text_encoder: bool,
     /// Output directory. Defaults to `~/.klearu/images/`.
     pub output_dir: Option<PathBuf>,
     /// Path to an AnimateDiff motion adapter `.safetensors` for video
@@ -76,6 +84,477 @@ pub struct DiffusionConfig {
     /// separate from the AnimateDiff one above: different model family,
     /// different loader, and it supports start/end frame conditioning.
     pub wan_root: Option<PathBuf>,
+}
+
+impl DiffusionConfig {
+    /// Load every `image.*` setting from SQLite, normalizing blank strings to
+    /// `None` so clearing a field in the UI actually clears it.
+    pub fn from_memory(memory: &crate::memory::MemoryStore) -> Self {
+        let get = |k: &str| {
+            memory
+                .settings_get(k)
+                .ok()
+                .flatten()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let get_bool = |k: &str| {
+            get(k).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        };
+        Self {
+            sd_generate_path: get("image.sd_generate_path").map(PathBuf::from),
+            checkpoint: get("image.checkpoint").map(PathBuf::from),
+            tokenizer_l: get("image.tokenizer_l").map(PathBuf::from),
+            tokenizer_g: get("image.tokenizer_g").map(PathBuf::from),
+            flux_t5_tokenizer: get("image.flux_t5_tokenizer").map(PathBuf::from),
+            flux_vae: get("image.flux_vae").map(PathBuf::from),
+            flux_clip_l: get("image.flux_clip_l").map(PathBuf::from),
+            flux_t5: get("image.flux_t5").map(PathBuf::from),
+            krea2_text_encoder: get("image.krea2_text_encoder").map(PathBuf::from),
+            krea2_tokenizer: get("image.krea2_tokenizer").map(PathBuf::from),
+            krea2_vae: get("image.krea2_vae").map(PathBuf::from),
+            krea2_loras: get("image.krea2_loras"),
+            krea2_variant: get("image.krea2_variant"),
+            krea2_offload_text_encoder: get_bool("image.krea2_offload_text_encoder"),
+            output_dir: get("image.output_dir").map(PathBuf::from),
+            motion_adapter: get("image.motion_adapter").map(PathBuf::from),
+            wan_root: get("image.wan_root").map(PathBuf::from),
+        }
+    }
+}
+
+/// Parse a comma-, semicolon-, or newline-separated Krea 2 LoRA setting into
+/// typed specs (`PATH` or `PATH:STRENGTH`).
+pub fn parse_krea2_lora_specs(
+    raw: Option<&str>,
+) -> Result<Vec<klearu_diffusion::krea2::lora::Krea2LoraSpec>> {
+    let mut loras = Vec::new();
+    if let Some(raw_list) = raw {
+        for entry in raw_list.split([',', ';', '\n']) {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let spec = klearu_diffusion::krea2::lora::parse_lora_spec(trimmed)
+                .map_err(|e| DesktopError::bad_input(format!("image.krea2_loras: {e}")))?;
+            loras.push(spec);
+        }
+    }
+    Ok(loras)
+}
+
+/// Readiness status for one companion file slot needed (or optionally used) by
+/// the currently active checkpoint.
+#[derive(Debug, Clone, Serialize)]
+pub struct SlotStatus {
+    /// Settings key (e.g. `"image.krea2_vae"`).
+    pub key: String,
+    /// Short user-facing title (e.g. `"VAE (image decoder)"`).
+    pub label: String,
+    /// Plain-English explanation of what this file is for.
+    pub why: String,
+    /// `"ok"` | `"auto"` | `"missing"` | `"invalid"` | `"optional"`
+    pub state: String,
+    /// Human-readable status pill text.
+    pub status_text: String,
+    /// Placeholder hint when empty.
+    pub placeholder: String,
+    pub accepts_file: bool,
+    pub accepts_dir: bool,
+    pub append: bool,
+}
+
+/// Lightweight, header-only summary of the currently configured image
+/// checkpoint, surfaced in the desktop UI before any GPU allocation happens.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointInfo {
+    /// `"krea2"` | `"flux"` | `"hidream"` | `"sd15"` | `"sdxl"` | `"unknown"` | `"none"`
+    pub family: String,
+    /// `"dir"` | `"safetensors"` | `"gguf"` | `"missing"` | `"none"`
+    pub format: String,
+    /// `"turbo"` | `"raw"` when `family == "krea2"`.
+    pub krea2_variant: Option<String>,
+    /// True when a single-file Krea 2 checkpoint embeds Qwen-Image VAE weights.
+    pub has_embedded_vae: bool,
+    /// True when a single-file Krea 2 checkpoint embeds Qwen3-VL text encoder weights.
+    pub has_embedded_text_encoder: bool,
+    /// True when companion FP8 scale tensors (`*.scale_weight`, `*.weight_scale*`) are present.
+    pub has_scaled_fp8: bool,
+    /// Number of configured Krea 2 LoRAs that parsed cleanly.
+    pub lora_count: usize,
+    /// First LoRA syntax or missing-file error, if any.
+    pub lora_error: Option<String>,
+    /// True when the checkpoint + every required companion slot is ready to generate.
+    pub ready: bool,
+    /// Only the companion slots that apply to this checkpoint family.
+    pub slots: Vec<SlotStatus>,
+}
+
+fn slot_from_file_opt(
+    key: &str,
+    label: &str,
+    why: &str,
+    placeholder: &str,
+    val: Option<&PathBuf>,
+    bundled: bool,
+    required: bool,
+) -> SlotStatus {
+    let (state, status_text) = if let Some(p) = val {
+        if p.is_file() {
+            ("ok".into(), "Configured".into())
+        } else {
+            ("invalid".into(), "File not found".into())
+        }
+    } else if bundled {
+        ("auto".into(), "Included in checkpoint".into())
+    } else if required {
+        ("missing".into(), "Needed to generate".into())
+    } else {
+        ("optional".into(), "Optional".into())
+    };
+    SlotStatus {
+        key: key.into(),
+        label: label.into(),
+        why: why.into(),
+        state,
+        status_text,
+        placeholder: placeholder.into(),
+        accepts_file: true,
+        accepts_dir: false,
+        append: false,
+    }
+}
+
+/// Inspect the configured checkpoint headers without loading tensor payloads.
+pub fn probe_checkpoint(cfg: &DiffusionConfig) -> CheckpointInfo {
+    let (lora_count, lora_error) = match parse_krea2_lora_specs(cfg.krea2_loras.as_deref()) {
+        Ok(specs) => {
+            let missing = specs.iter().find(|s| !s.path.is_file());
+            match missing {
+                Some(m) => (specs.len(), Some(format!("LoRA file not found: {}", m.path.display()))),
+                None => (specs.len(), None),
+            }
+        }
+        Err(e) => (0, Some(e.to_string())),
+    };
+
+    let Some(ck) = cfg.checkpoint.as_ref() else {
+        return CheckpointInfo {
+            family: "none".into(),
+            format: "none".into(),
+            krea2_variant: None,
+            has_embedded_vae: false,
+            has_embedded_text_encoder: false,
+            has_scaled_fp8: false,
+            lora_count,
+            lora_error,
+            ready: false,
+            slots: Vec::new(),
+        };
+    };
+    if !ck.exists() {
+        return CheckpointInfo {
+            family: "unknown".into(),
+            format: "missing".into(),
+            krea2_variant: None,
+            has_embedded_vae: false,
+            has_embedded_text_encoder: false,
+            has_scaled_fp8: false,
+            lora_count,
+            lora_error,
+            ready: false,
+            slots: Vec::new(),
+        };
+    }
+
+    let format = if ck.is_dir() {
+        "dir".to_string()
+    } else if ck.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        "gguf".to_string()
+    } else if ck.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("safetensors")) {
+        "safetensors".to_string()
+    } else {
+        "file".to_string()
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        if klearu_diffusion::krea2::runner::is_krea2_checkpoint(ck) {
+            use klearu_diffusion::krea2::runner::{
+                probe_krea2_companions, CompanionResolution, Krea2LoadSpec, Krea2Variant,
+            };
+            let variant = match cfg.krea2_variant.as_deref() {
+                Some("turbo") => "turbo",
+                Some("raw") => "raw",
+                _ => match klearu_diffusion::krea2::runner::detect_variant(ck) {
+                    Krea2Variant::Turbo => "turbo",
+                    Krea2Variant::Raw => "raw",
+                },
+            };
+            let (has_embedded_vae, has_embedded_text_encoder, has_scaled_fp8) = if ck.is_file() {
+                klearu_diffusion::weight::loader::ComponentTensors::open_file(ck)
+                    .map(|c| {
+                        let vae = klearu_diffusion::vae3d::weight::has_qwen_vae(&c);
+                        let te = klearu_diffusion::krea2::text::has_qwen3_text(&c);
+                        let fp8 = has_fp8_scales(&c);
+                        (vae, te, fp8)
+                    })
+                    .unwrap_or((false, false, false))
+            } else {
+                let fp8 = klearu_diffusion::weight::loader::ComponentTensors::open_dir(&ck.join("transformer"))
+                    .map(|c| has_fp8_scales(&c))
+                    .unwrap_or(false);
+                (false, false, fp8)
+            };
+            let spec = Krea2LoadSpec {
+                checkpoint: ck.clone(),
+                text_encoder: cfg.krea2_text_encoder.clone(),
+                tokenizer: cfg.krea2_tokenizer.clone(),
+                vae: cfg.krea2_vae.clone(),
+                ..Default::default()
+            };
+            let comps = probe_krea2_companions(&spec);
+            let map_res = |r: &CompanionResolution| -> (String, String) {
+                match r {
+                    CompanionResolution::Explicit(_) => ("ok".into(), "Configured".into()),
+                    CompanionResolution::Embedded => ("auto".into(), "Embedded in checkpoint".into()),
+                    CompanionResolution::Beside(_) => ("auto".into(), "Auto-found beside checkpoint".into()),
+                    CompanionResolution::HfCache(_) => ("auto".into(), "Auto-found in HF cache".into()),
+                    CompanionResolution::Invalid(msg) => ("invalid".into(), msg.clone()),
+                    CompanionResolution::Missing => ("missing".into(), "Needed — pick file/dir or scan a folder".into()),
+                }
+            };
+            let (te_state, te_text) = map_res(&comps.text_encoder);
+            let (tok_state, tok_text) = map_res(&comps.tokenizer);
+            let (vae_state, vae_text) = map_res(&comps.vae);
+            let (lora_state, lora_text) = if let Some(err) = &lora_error {
+                ("invalid".into(), err.clone())
+            } else if lora_count > 0 {
+                ("ok".into(), format!("{lora_count} active"))
+            } else {
+                ("optional".into(), "Optional".into())
+            };
+            let slots = vec![
+                SlotStatus {
+                    key: "image.krea2_text_encoder".into(),
+                    label: "Text encoder (Qwen3-VL-4B)".into(),
+                    why: "Turns your prompt into conditioning vectors for Krea 2.".into(),
+                    state: te_state,
+                    status_text: te_text,
+                    placeholder: "auto — .safetensors, .gguf, or text_encoder/ dir".into(),
+                    accepts_file: true,
+                    accepts_dir: true,
+                    append: false,
+                },
+                SlotStatus {
+                    key: "image.krea2_tokenizer".into(),
+                    label: "Tokenizer (Qwen tokenizer.json)".into(),
+                    why: "Splits prompt text into token IDs for Qwen3-VL.".into(),
+                    state: tok_state,
+                    status_text: tok_text,
+                    placeholder: "auto — tokenizer.json".into(),
+                    accepts_file: true,
+                    accepts_dir: false,
+                    append: false,
+                },
+                SlotStatus {
+                    key: "image.krea2_vae".into(),
+                    label: "VAE (Qwen-Image image decoder)".into(),
+                    why: "Decodes Krea 2 latents into final RGB pixels (Diffusers or ComfyUI naming).".into(),
+                    state: vae_state,
+                    status_text: vae_text,
+                    placeholder: "auto — .safetensors, .gguf, or vae/ dir".into(),
+                    accepts_file: true,
+                    accepts_dir: true,
+                    append: false,
+                },
+                SlotStatus {
+                    key: "image.krea2_loras".into(),
+                    label: "LoRAs / DoRAs".into(),
+                    why: "Optional style/concept adapters merged at load time (path or path:strength).".into(),
+                    state: lora_state,
+                    status_text: lora_text,
+                    placeholder: "optional — path[:strength], comma-separated (.safetensors)".into(),
+                    accepts_file: false,
+                    accepts_dir: false,
+                    append: true,
+                },
+            ];
+            let ready = slots.iter().all(|s| matches!(s.state.as_str(), "ok" | "auto" | "optional"));
+            return CheckpointInfo {
+                family: "krea2".into(),
+                format,
+                krea2_variant: Some(variant.into()),
+                has_embedded_vae,
+                has_embedded_text_encoder,
+                has_scaled_fp8,
+                lora_count,
+                lora_error,
+                ready,
+                slots,
+            };
+        }
+        if klearu_diffusion::hidream::runner::is_hidream_dir(ck) {
+            return CheckpointInfo {
+                family: "hidream".into(),
+                format,
+                krea2_variant: None,
+                has_embedded_vae: false,
+                has_embedded_text_encoder: false,
+                has_scaled_fp8: false,
+                lora_count,
+                lora_error,
+                ready: true,
+                slots: Vec::new(),
+            };
+        }
+        if klearu_diffusion::flux_runner::is_flux_checkpoint(ck) {
+            let (vae_bundled, clip_bundled, t5_bundled) = if ck.is_dir() {
+                (true, true, true)
+            } else {
+                klearu_diffusion::weight::loader::ComponentTensors::open_file(ck)
+                    .map(|c| {
+                        let v = c.has("ae.encoder.conv_in.weight") || c.has("vae.encoder.conv_in.weight");
+                        let cl = c.tensors.keys().any(|k| k.starts_with("text_encoders.clip_l."));
+                        let t5 = c.tensors.keys().any(|k| k.starts_with("text_encoders.t5xxl."));
+                        (v, cl, t5)
+                    })
+                    .unwrap_or((false, false, false))
+            };
+            let slots = vec![
+                slot_from_file_opt(
+                    "image.tokenizer_l",
+                    "CLIP-L tokenizer.json",
+                    "Tokenizes prompts for Flux's CLIP-L encoder.",
+                    "CLIP-L tokenizer.json",
+                    cfg.tokenizer_l.as_ref(),
+                    false,
+                    true,
+                ),
+                slot_from_file_opt(
+                    "image.flux_t5_tokenizer",
+                    "T5 tokenizer.json",
+                    "Tokenizes prompts for Flux's T5-XXL encoder.",
+                    "T5 tokenizer.json",
+                    cfg.flux_t5_tokenizer.as_ref(),
+                    false,
+                    true,
+                ),
+                slot_from_file_opt(
+                    "image.flux_vae",
+                    "Flux VAE (ae.safetensors)",
+                    "16-channel AutoEncoder (only needed if checkpoint is transformer-only).",
+                    "ae.safetensors",
+                    cfg.flux_vae.as_ref(),
+                    vae_bundled,
+                    !vae_bundled,
+                ),
+                slot_from_file_opt(
+                    "image.flux_clip_l",
+                    "Flux CLIP-L weights",
+                    "CLIP-L encoder weights (only needed if checkpoint is transformer-only).",
+                    "clip_l.safetensors",
+                    cfg.flux_clip_l.as_ref(),
+                    clip_bundled,
+                    !clip_bundled,
+                ),
+                slot_from_file_opt(
+                    "image.flux_t5",
+                    "Flux T5-XXL weights",
+                    "T5-XXL encoder weights (only needed if checkpoint is transformer-only).",
+                    "t5xxl_fp16.safetensors",
+                    cfg.flux_t5.as_ref(),
+                    t5_bundled,
+                    !t5_bundled,
+                ),
+            ];
+            let ready = slots.iter().all(|s| matches!(s.state.as_str(), "ok" | "auto" | "optional"));
+            return CheckpointInfo {
+                family: "flux".into(),
+                format,
+                krea2_variant: None,
+                has_embedded_vae: vae_bundled,
+                has_embedded_text_encoder: clip_bundled && t5_bundled,
+                has_scaled_fp8: false,
+                lora_count,
+                lora_error,
+                ready,
+                slots,
+            };
+        }
+    }
+
+    let family = if format == "safetensors" {
+        klearu_diffusion::weight::SingleFileLoader::open(ck)
+            .ok()
+            .map(|l| match l.metadata.architecture_variant() {
+                klearu_diffusion::weight::SDFormat::Sd15 => "sd15",
+                klearu_diffusion::weight::SDFormat::Sdxl => "sdxl",
+                _ => "unknown",
+            })
+            .unwrap_or("unknown")
+            .to_string()
+    } else {
+        "unknown".to_string()
+    };
+
+    let slots = match family.as_str() {
+        "sd15" => vec![slot_from_file_opt(
+            "image.tokenizer_l",
+            "CLIP-L tokenizer.json",
+            "Splits prompts into token IDs for SD 1.5.",
+            "CLIP-L tokenizer.json",
+            cfg.tokenizer_l.as_ref(),
+            false,
+            true,
+        )],
+        "sdxl" => vec![
+            slot_from_file_opt(
+                "image.tokenizer_l",
+                "CLIP-L tokenizer.json",
+                "First CLIP tokenizer required by SDXL.",
+                "CLIP-L tokenizer.json",
+                cfg.tokenizer_l.as_ref(),
+                false,
+                true,
+            ),
+            slot_from_file_opt(
+                "image.tokenizer_g",
+                "CLIP-G tokenizer.json",
+                "Second CLIP tokenizer required by SDXL.",
+                "CLIP-G tokenizer.json",
+                cfg.tokenizer_g.as_ref(),
+                false,
+                true,
+            ),
+        ],
+        _ => Vec::new(),
+    };
+    let ready = family != "unknown"
+        && slots.iter().all(|s| matches!(s.state.as_str(), "ok" | "auto" | "optional"));
+
+    CheckpointInfo {
+        family,
+        format,
+        krea2_variant: None,
+        has_embedded_vae: false,
+        has_embedded_text_encoder: false,
+        has_scaled_fp8: false,
+        lora_count,
+        lora_error,
+        ready,
+        slots,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_fp8_scales(comp: &klearu_diffusion::weight::loader::ComponentTensors) -> bool {
+    comp.tensors.keys().any(|k| {
+        k.ends_with(".scale_weight")
+            || k.ends_with(".weight_scale")
+            || k.ends_with(".weight_scale_inv")
+            || k.ends_with("_scale")
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,7 +1011,8 @@ impl DiffusionEngine {
                 .await;
         }
 
-        // Krea 2: directory or standalone transformer plus companion components.
+        // Krea 2: directory, single-file transformer (.safetensors / .gguf), or
+        // all-in-one bundled checkpoint plus optional companion components & LoRAs.
         #[cfg(target_os = "macos")]
         if klearu_diffusion::krea2::runner::is_krea2_checkpoint(&checkpoint) {
             use klearu_diffusion::krea2::runner::{Krea2LoadSpec, Krea2Variant};
@@ -542,15 +1022,17 @@ impl DiffusionEngine {
                 Some("raw") => Some(Krea2Variant::Raw),
                 Some(_) => return Err(DesktopError::bad_input("image.krea2_variant must be auto, turbo, or raw")),
             };
+            let loras = parse_krea2_lora_specs(cfg.krea2_loras.as_deref())?;
             let spec = Krea2LoadSpec {
                 checkpoint,
                 text_encoder: cfg.krea2_text_encoder,
                 tokenizer: cfg.krea2_tokenizer,
                 vae: cfg.krea2_vae,
+                loras,
                 variant,
-                ..Default::default()
+                offload_text_encoder: cfg.krea2_offload_text_encoder,
             };
-            // Component and variant changes invalidate the resident runner too.
+            // Component, LoRA, offload, and variant changes invalidate the resident runner too.
             let signature = format!("krea2|{spec:?}");
             return self
                 .generate_krea2_in_process(spec, signature, req, job_id, events)
@@ -1424,5 +1906,103 @@ mod tests {
     fn ignores_unrelated_lines() {
         assert!(parse_progress(0, "steps: 30, seed: 42").is_none());
         assert!(parse_progress(0, "[generate] loading UNet").is_none());
+    }
+
+    #[test]
+    fn parses_krea2_lora_lists_and_probes_civitai_checkpoints() {
+        let specs = parse_krea2_lora_specs(Some("/a/one.safetensors:0.7, /b/two.safetensors\n/c/three.safetensors:-0.25")).unwrap();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].path, PathBuf::from("/a/one.safetensors"));
+        assert!((specs[0].strength - 0.7).abs() < 1e-6);
+        assert_eq!(specs[1].path, PathBuf::from("/b/two.safetensors"));
+        assert!((specs[1].strength - 1.0).abs() < 1e-6);
+        assert_eq!(specs[2].path, PathBuf::from("/c/three.safetensors"));
+        assert!((specs[2].strength + 0.25).abs() < 1e-6);
+
+        let dir = std::env::temp_dir().join(format!("klearu-desktop-krea2-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. GGUF Krea 2 Turbo checkpoint
+        let gguf_path = dir.join("krea2-turbo-Q4_K_M.gguf");
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            let name = b"model.diffusion_model.txtfusion.projector.weight";
+            buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            while buf.len() % 32 != 0 { buf.push(0); }
+            buf.extend_from_slice(&1.0_f32.to_le_bytes());
+            std::fs::write(&gguf_path, &buf).unwrap();
+        }
+        let lora_path = dir.join("style.safetensors");
+        std::fs::write(&lora_path, b"dummy").unwrap();
+
+        let cfg_gguf = DiffusionConfig {
+            checkpoint: Some(gguf_path),
+            krea2_loras: Some(format!("{}:0.8", lora_path.display())),
+            ..Default::default()
+        };
+        let info = probe_checkpoint(&cfg_gguf);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(info.family, "krea2");
+            assert_eq!(info.format, "gguf");
+            assert_eq!(info.krea2_variant.as_deref(), Some("turbo"));
+            assert!(!info.has_embedded_vae);
+            assert!(!info.has_embedded_text_encoder);
+            assert!(!info.has_scaled_fp8);
+            assert_eq!(info.lora_count, 1);
+            assert!(info.lora_error.is_none());
+        }
+
+        // 2. Bundled all-in-one scaled-FP8 Krea 2 Raw checkpoint + missing LoRA
+        let bundled_path = dir.join("civitai-krea2-raw-aio.safetensors");
+        {
+            // Minimal valid safetensors containing transformer, FP8 scale, VAE, and TE markers.
+            let header = serde_json::json!({
+                "model.diffusion_model.txtfusion.projector.weight": { "dtype": "F32", "shape": [1], "data_offsets": [0, 4] },
+                "model.diffusion_model.blocks.0.attn.wq.scale_weight": { "dtype": "F32", "shape": [1], "data_offsets": [4, 8] },
+                "first_stage_model.encoder.conv1.weight": { "dtype": "F32", "shape": [1], "data_offsets": [8, 12] },
+                "first_stage_model.decoder.conv1.weight": { "dtype": "F32", "shape": [1], "data_offsets": [12, 16] },
+                "cond_stage_model.embed_tokens.weight": { "dtype": "F32", "shape": [1], "data_offsets": [16, 20] },
+                "cond_stage_model.layers.0.self_attn.q_proj.weight": { "dtype": "F32", "shape": [1], "data_offsets": [20, 24] }
+            })
+            .to_string();
+            let hb = header.as_bytes();
+            let mut st = Vec::with_capacity(8 + hb.len() + 24);
+            st.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            st.extend_from_slice(hb);
+            for _ in 0..6 {
+                st.extend_from_slice(&1.0_f32.to_le_bytes());
+            }
+            std::fs::write(&bundled_path, &st).unwrap();
+        }
+        let cfg_aio = DiffusionConfig {
+            checkpoint: Some(bundled_path),
+            krea2_loras: Some(dir.join("missing.safetensors").display().to_string()),
+            ..Default::default()
+        };
+        let info_aio = probe_checkpoint(&cfg_aio);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(info_aio.family, "krea2");
+            assert_eq!(info_aio.format, "safetensors");
+            assert_eq!(info_aio.krea2_variant.as_deref(), Some("raw"));
+            assert!(info_aio.has_embedded_vae);
+            assert!(info_aio.has_embedded_text_encoder);
+            assert!(info_aio.has_scaled_fp8);
+            assert_eq!(info_aio.lora_count, 1);
+            assert!(info_aio.lora_error.as_deref().unwrap_or("").contains("not found"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

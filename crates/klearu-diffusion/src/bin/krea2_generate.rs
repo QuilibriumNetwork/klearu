@@ -16,6 +16,7 @@ use std::process::ExitCode;
 #[cfg(feature = "metal")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use klearu_diffusion::image_io::save_png;
+    use klearu_diffusion::krea2::lora::parse_lora_spec;
     use klearu_diffusion::krea2::runner::{Krea2GenOpts, Krea2LoadSpec, Krea2Runner, Krea2Variant};
     use std::sync::atomic::AtomicBool;
 
@@ -26,11 +27,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(other) => return Err(format!("--variant must be turbo or raw, not {other}").into()),
         None => None,
     };
+    let loras = args
+        .loras
+        .iter()
+        .map(|raw| parse_lora_spec(raw))
+        .collect::<klearu_diffusion::Result<Vec<_>>>()?;
     let spec = Krea2LoadSpec {
         checkpoint: args.model_path.clone(),
         text_encoder: args.text_encoder.clone(),
         tokenizer: args.tokenizer.clone(),
         vae: args.vae.clone(),
+        loras,
         variant,
         // One image per process: nothing to gain from keeping it resident.
         offload_text_encoder: true,
@@ -75,6 +82,7 @@ struct Args {
     text_encoder: Option<PathBuf>,
     tokenizer: Option<PathBuf>,
     vae: Option<PathBuf>,
+    loras: Vec<String>,
     variant: Option<String>,
     prompt: String,
     negative: String,
@@ -96,6 +104,7 @@ impl Args {
             text_encoder: None,
             tokenizer: None,
             vae: None,
+            loras: Vec::new(),
             variant: None,
             prompt: "a fox walking in the snow".to_string(),
             negative: String::new(),
@@ -117,6 +126,7 @@ impl Args {
                 "--text-encoder" => a.text_encoder = Some(PathBuf::from(val())),
                 "--tokenizer" => a.tokenizer = Some(PathBuf::from(val())),
                 "--vae" => a.vae = Some(PathBuf::from(val())),
+                "--lora" => a.loras.push(val()),
                 "--variant" => a.variant = Some(val()),
                 "--prompt" => a.prompt = val(),
                 "--negative" => a.negative = val(),
