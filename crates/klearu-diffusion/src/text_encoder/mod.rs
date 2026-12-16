@@ -203,6 +203,61 @@ impl CLIPTextModel {
         Ok(x)
     }
 
+    /// Single-pass encode returning both the hidden state after `return_layer_index`
+    /// (pre-`final_layer_norm`) and the final pooled EOS projection. Avoids running
+    /// CLIP-G's encoder stack twice in SDXL dual encoding.
+    pub fn forward_layers_with_pooled(
+        &self,
+        input_ids: &[u32],
+        return_layer_index: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let seq = input_ids.len();
+        if seq > self.config.max_position_embeddings {
+            return Err(DiffusionError::Unsupported(
+                format!("seq_len {seq} > max_position {}", self.config.max_position_embeddings),
+            ));
+        }
+        let h = self.config.hidden_size;
+
+        let mut x = vec![0.0f32; seq * h];
+        for (i, &tok) in input_ids.iter().enumerate() {
+            let tok = tok as usize;
+            if tok >= self.config.vocab_size {
+                return Err(DiffusionError::Unsupported(
+                    format!("token id {tok} >= vocab_size {}", self.config.vocab_size),
+                ));
+            }
+            for j in 0..h {
+                x[i * h + j] = self.token_embedding[tok * h + j]
+                             + self.position_embedding[i * h + j];
+            }
+        }
+
+        let capture_at = return_layer_index.min(self.layers.len() - 1);
+        let mut intermediate = Vec::new();
+        for (idx, layer) in self.layers.iter().enumerate() {
+            layer.forward(&mut x, /*n=*/ 1, seq);
+            if idx == capture_at {
+                intermediate = x.clone();
+            }
+        }
+        self.final_layer_norm.forward_inplace(&mut x);
+
+        let eos_pos = input_ids.iter()
+            .position(|&t| t == 49407 /* CLIP <|endoftext|> */)
+            .unwrap_or(input_ids.len() - 1);
+        let pooled = &x[eos_pos * h..(eos_pos + 1) * h];
+        let proj = match &self.text_projection {
+            Some(p) => {
+                let mut out = vec![0.0f32; p.out_features];
+                p.forward(pooled, &mut out);
+                out
+            }
+            None => pooled.to_vec(),
+        };
+        Ok((intermediate, proj))
+    }
+
     /// Load weights from an opened CLIP component (text_encoder/ or text_encoder_2/).
     /// Tensor naming follows HF transformers CLIPTextModel convention.
     pub fn load_from(&mut self, comp: &ComponentTensors) -> Result<()> {
@@ -314,10 +369,7 @@ impl SDXLDualTextEncoder {
         let penult_l = self.clip_l.config.num_hidden_layers.saturating_sub(2);
         let penult_g = self.clip_g.config.num_hidden_layers.saturating_sub(2);
         let h_l = self.clip_l.forward_layers(ids_l, Some(penult_l))?;
-        let h_g = self.clip_g.forward_layers(ids_g, Some(penult_g))?;
-        // Pooled CLIP-G uses the FULL forward (with final_layer_norm) and
-        // a learned text_projection. pooled_forward already does this.
-        let pooled_g = self.clip_g.pooled_forward(ids_g)?;
+        let (h_g, pooled_g) = self.clip_g.forward_layers_with_pooled(ids_g, penult_g)?;
 
         let dl = self.clip_l.config.hidden_size;
         let dg = self.clip_g.config.hidden_size;
@@ -372,12 +424,31 @@ impl SDXLDualTextEncoder {
         let penult_g = self.clip_g.config.num_hidden_layers.saturating_sub(2);
 
         let h_l = self.clip_l.forward_chunked(chunks_l, Some(penult_l))?;
-        let h_g = self.clip_g.forward_chunked(chunks_g, Some(penult_g))?;
-        // Pooled CLIP-G from the first chunk only.
-        let pooled_g = self.clip_g.pooled_forward(&chunks_g[0])?;
+        // Single-pass CLIP-G for chunk 0 (produces both penultimate hidden and
+        // pooled EOS projection), then standard penultimate pass for chunks 1..
+        let dg = self.clip_g.config.hidden_size;
+        let seq_g = self.clip_g.config.max_position_embeddings;
+        let (first_g, pooled_g) = self.clip_g.forward_layers_with_pooled(&chunks_g[0], penult_g)?;
+        if first_g.len() != seq_g * dg {
+            return Err(DiffusionError::ShapeMismatch {
+                expected: format!("{seq_g}*{dg} = {} f32 per chunk", seq_g * dg),
+                got: format!("{}", first_g.len()),
+            });
+        }
+        let mut h_g = Vec::with_capacity(chunks_g.len() * seq_g * dg);
+        h_g.extend_from_slice(&first_g);
+        for chunk in &chunks_g[1..] {
+            let part = self.clip_g.forward_layers(chunk, Some(penult_g))?;
+            if part.len() != seq_g * dg {
+                return Err(DiffusionError::ShapeMismatch {
+                    expected: format!("{seq_g}*{dg} = {} f32 per chunk", seq_g * dg),
+                    got: format!("{}", part.len()),
+                });
+            }
+            h_g.extend_from_slice(&part);
+        }
 
         let dl = self.clip_l.config.hidden_size;
-        let dg = self.clip_g.config.hidden_size;
         let n = h_l.len() / dl;
         let ng = h_g.len() / dg;
         if n != ng {

@@ -146,6 +146,10 @@ impl LinearNoBias {
         Self { weight: vec![0.0; in_f * out_f], in_features: in_f, out_features: out_f }
     }
 
+    pub fn new_empty(in_f: usize, out_f: usize) -> Self {
+        Self { weight: Vec::new(), in_features: in_f, out_features: out_f }
+    }
+
     /// out [n_tokens, out_features] = x [n_tokens, in_features] · W^T
     pub fn forward(&self, x: &[f32], n_tokens: usize, out: &mut [f32]) {
         let inf = self.in_features;
@@ -179,7 +183,18 @@ impl T5FF {
         }
     }
 
+    pub fn new_empty(cfg: &T5Config) -> Self {
+        Self {
+            layer_norm: T5LayerNorm::new(cfg.d_model, cfg.layer_norm_eps),
+            wi_0: LinearNoBias::new_empty(cfg.d_model, cfg.d_ff),
+            wi_1: LinearNoBias::new_empty(cfg.d_model, cfg.d_ff),
+            wo: LinearNoBias::new_empty(cfg.d_ff, cfg.d_model),
+            act: cfg.dense_act,
+        }
+    }
+
     pub fn forward_residual(&self, x: &mut [f32], n_tokens: usize) {
+        use rayon::prelude::*;
         let d = self.layer_norm.gamma.len();
         let dff = self.wi_0.out_features;
         let mut x_norm = x.to_vec();
@@ -188,13 +203,13 @@ impl T5FF {
         let mut u = vec![0.0_f32; n_tokens * dff];
         self.wi_0.forward(&x_norm, n_tokens, &mut g);
         self.wi_1.forward(&x_norm, n_tokens, &mut u);
-        // gelu(g) ⊙ u — T5 uses the exact (erf-based) GELU.
-        for i in 0..g.len() {
-            g[i] = match self.act {
-                GeluKind::Erf => gelu_exact(g[i]),
-                GeluKind::Tanh => gelu_tanh(g[i]),
-            } * u[i];
-        }
+        let act = self.act;
+        g.par_iter_mut().zip(u.par_iter()).for_each(|(gv, &uv)| {
+            *gv = match act {
+                GeluKind::Erf => gelu_exact(*gv),
+                GeluKind::Tanh => gelu_tanh(*gv),
+            } * uv;
+        });
         let mut down = vec![0.0_f32; n_tokens * d];
         self.wo.forward(&g, n_tokens, &mut down);
         for i in 0..x.len() { x[i] += down[i]; }
@@ -230,6 +245,26 @@ impl T5SelfAttn {
             o: LinearNoBias::new(inner, cfg.d_model),
             relative_attention_bias: if is_first_block {
                 Some(vec![0.0; cfg.relative_attention_num_buckets * cfg.num_heads])
+            } else {
+                None
+            },
+            num_heads: cfg.num_heads,
+            head_dim: cfg.d_kv,
+            num_buckets: cfg.relative_attention_num_buckets,
+            max_distance: cfg.relative_attention_max_distance,
+        }
+    }
+
+    pub fn new_empty(cfg: &T5Config, is_first_block: bool) -> Self {
+        let inner = cfg.num_heads * cfg.d_kv;
+        Self {
+            layer_norm: T5LayerNorm::new(cfg.d_model, cfg.layer_norm_eps),
+            q: LinearNoBias::new_empty(cfg.d_model, inner),
+            k: LinearNoBias::new_empty(cfg.d_model, inner),
+            v: LinearNoBias::new_empty(cfg.d_model, inner),
+            o: LinearNoBias::new_empty(inner, cfg.d_model),
+            relative_attention_bias: if is_first_block {
+                Some(Vec::new())
             } else {
                 None
             },
@@ -311,42 +346,67 @@ impl T5SelfAttn {
         self.v.forward(&x_norm, seq_len, &mut v);
 
         // T5 attention does NOT scale by 1/sqrt(head_dim) — the relative
-        // bias absorbs that effect, by design.
-        let mut out = vec![0.0_f32; seq_len * inner];
-        for hi in 0..h {
-            let bias_h = &bias[hi * seq_len * seq_len..(hi + 1) * seq_len * seq_len];
-            for qi in 0..seq_len {
-                // Compute scores[qi, kj] for all kj.
+        // bias absorbs that effect, by design. Parallelize across heads and
+        // reuse a single scores scratch buffer per head.
+        use rayon::prelude::*;
+        let head_outs: Vec<Vec<f32>> = (0..h)
+            .into_par_iter()
+            .map(|hi| {
+                let bias_h = &bias[hi * seq_len * seq_len..(hi + 1) * seq_len * seq_len];
+                let mut head_out = vec![0.0_f32; seq_len * dh];
                 let mut scores = vec![0.0_f32; seq_len];
-                let q_off = qi * inner + hi * dh;
-                for kj in 0..seq_len {
-                    let k_off = kj * inner + hi * dh;
-                    let mut s = 0.0_f32;
-                    for d_i in 0..dh { s += q[q_off + d_i] * k[k_off + d_i]; }
-                    s += bias_h[qi * seq_len + kj];
-                    if let Some(mask) = attn_mask {
-                        if !mask[kj] { s = f32::NEG_INFINITY; }
+                for qi in 0..seq_len {
+                    let q_h = &q[qi * inner + hi * dh..qi * inner + (hi + 1) * dh];
+                    let bias_row = &bias_h[qi * seq_len..(qi + 1) * seq_len];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for kj in 0..seq_len {
+                        let s = if attn_mask.is_some_and(|m| !m[kj]) {
+                            f32::NEG_INFINITY
+                        } else {
+                            let k_h = &k[kj * inner + hi * dh..kj * inner + (hi + 1) * dh];
+                            let mut dot = 0.0_f32;
+                            for d_i in 0..dh {
+                                dot += q_h[d_i] * k_h[d_i];
+                            }
+                            dot + bias_row[kj]
+                        };
+                        scores[kj] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
                     }
-                    scores[kj] = s;
+                    let mut sum = 0.0_f32;
+                    for s in scores.iter_mut() {
+                        *s = if max_s == f32::NEG_INFINITY { 0.0 } else { (*s - max_s).exp() };
+                        sum += *s;
+                    }
+                    if sum > 0.0 {
+                        let inv = 1.0 / sum;
+                        for s in scores.iter_mut() {
+                            *s *= inv;
+                        }
+                    }
+                    let dst = &mut head_out[qi * dh..(qi + 1) * dh];
+                    for kj in 0..seq_len {
+                        let w = scores[kj];
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let v_h = &v[kj * inner + hi * dh..kj * inner + (hi + 1) * dh];
+                        for d_i in 0..dh {
+                            dst[d_i] += w * v_h[d_i];
+                        }
+                    }
                 }
-                // softmax
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0_f32;
-                for s in scores.iter_mut() {
-                    *s = if max == f32::NEG_INFINITY { 0.0 } else { (*s - max).exp() };
-                    sum += *s;
-                }
-                if sum > 0.0 {
-                    let inv = 1.0 / sum;
-                    for s in scores.iter_mut() { *s *= inv; }
-                }
-                let out_off = qi * inner + hi * dh;
-                for kj in 0..seq_len {
-                    let v_off = kj * inner + hi * dh;
-                    let w = scores[kj];
-                    if w == 0.0 { continue; }
-                    for d_i in 0..dh { out[out_off + d_i] += w * v[v_off + d_i]; }
-                }
+                head_out
+            })
+            .collect();
+
+        let mut out = vec![0.0_f32; seq_len * inner];
+        for (hi, ho) in head_outs.iter().enumerate() {
+            for qi in 0..seq_len {
+                out[qi * inner + hi * dh..qi * inner + (hi + 1) * dh]
+                    .copy_from_slice(&ho[qi * dh..(qi + 1) * dh]);
             }
         }
 
@@ -380,6 +440,20 @@ impl T5Encoder {
         let final_layer_norm = T5LayerNorm::new(cfg.d_model, cfg.layer_norm_eps);
         let embed = vec![0.0; cfg.vocab_size * cfg.d_model];
         Self { config: cfg, embed, blocks, final_layer_norm }
+    }
+
+    /// Construct a shell with unallocated weight vectors for immediate
+    /// [`Self::load_from`], avoiding ~23 GB of wasted zero-initialized host
+    /// allocations on T5-XXL / umT5-XXL startup.
+    pub fn from_config_empty(cfg: T5Config) -> Self {
+        let blocks: Vec<T5Block> = (0..cfg.num_layers)
+            .map(|i| T5Block {
+                attn: T5SelfAttn::new_empty(&cfg, i == 0 || cfg.relative_bias_per_layer),
+                ff: T5FF::new_empty(&cfg),
+            })
+            .collect();
+        let final_layer_norm = T5LayerNorm::new(cfg.d_model, cfg.layer_norm_eps);
+        Self { config: cfg, embed: Vec::new(), blocks, final_layer_norm }
     }
 
     /// Every tensor name this encoder will ask for, in load order.

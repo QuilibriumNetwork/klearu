@@ -17,12 +17,14 @@ use super::flux::{
     Linear, MLPEmbedder, SingleBlock,
 };
 use crate::metal_backend::{
-    bias_add_f16_gpu, blit_copy_f16, eadd_f16_gpu, gate_mul_f16_gpu, gelu_erf_f16_gpu,
-    layer_norm_f16_gpu, modulate_f16_gpu, mpsgraph_sdpa_bf16_gpu, permute_hl_to_lh_f16_gpu,
-    permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_pairs_f16_gpu, set_use_f32_sgemm,
+    begin_batch, bias_add_f16_gpu, blit_copy_f16, concat_cols_f16_gpu,
+    flash_attention_best_f16_gpu, gate_add_f16_gpu, gelu_erf_f16_gpu,
+    layer_norm_f16_gpu_out, modulate_f16_gpu, permute_hl_to_lh_f16_gpu,
+    permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_pairs_f16_gpu, scoped_f32_sgemm,
     sgemm_f16_a_btrans_buf, slice_cols_f16_gpu, upload_f32_as_f16_buffer, GpuTensor,
 };
 use metal::Buffer;
+use std::sync::Mutex;
 
 const EPS: f32 = 1e-6;
 
@@ -55,21 +57,22 @@ impl GpuLinear {
     }
 }
 
-/// Plain LayerNorm (no affine) on `x [n, d]`, in place — Flux modulates with
-/// AdaLN externally so the norm itself has γ=1, β=0.
-fn layer_norm_no_affine(x: &mut GpuTensor, _n: usize, d: usize, gamma: &Buffer, zeros: &Buffer) {
-    layer_norm_f16_gpu(x, gamma, zeros, d, EPS);
+/// Plain LayerNorm (no affine) out-of-place on `x [n, d]` — Flux modulates
+/// with AdaLN externally so the norm itself has γ=1, β=0.
+fn layer_norm_no_affine_out(x: &GpuTensor, d: usize, gamma: &Buffer, zeros: &Buffer) -> GpuTensor {
+    layer_norm_f16_gpu_out(x, gamma, zeros, d, EPS)
 }
 
 /// Joint scaled-dot-product attention over `q,k,v [n, nh·dh]` (no mask).
-/// Returns `[n, nh·dh]`.
+/// Uses O(L) tiled FlashAttention (4.3 TF/s) instead of O(L²) MPSGraph SDPA,
+/// keeping the entire forward pass inside a single Metal batch.
 fn joint_attention(q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, n: usize, nh: usize, dh: usize) -> GpuTensor {
     let scale = 1.0_f32 / (dh as f32).sqrt();
     let q_hl = permute_lh_to_hl_f16_gpu(q, 1, n, nh, dh); // [nh, n, dh]
     let k_hl = permute_lh_to_hl_f16_gpu(k, 1, n, nh, dh);
     let v_hl = permute_lh_to_hl_f16_gpu(v, 1, n, nh, dh);
     let mut o_hl = GpuTensor::new_f16(vec![nh * n * dh]);
-    mpsgraph_sdpa_bf16_gpu(&q_hl, &k_hl, &v_hl, &mut o_hl, 1, nh, n, n, dh, scale);
+    flash_attention_best_f16_gpu(&q_hl, &k_hl, &v_hl, &mut o_hl, 1, nh, n, n, dh, scale);
     permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh) // [n, nh*dh]
 }
 
@@ -159,11 +162,9 @@ impl GpuDoubleBlock {
         let tm = self.txt_mod.forward(vec_silu, 1);
 
         // ---- attention sub-block ----
-        let mut in_norm = img.clone_data();
-        layer_norm_no_affine(&mut in_norm, l_img, h, gamma, zeros);
+        let mut in_norm = layer_norm_no_affine_out(img, h, gamma, zeros);
         modulate_f16_gpu(&mut in_norm, &im.buffer, h, &im.buffer, 0, l_img, h);
-        let mut tn_norm = txt.clone_data();
-        layer_norm_no_affine(&mut tn_norm, l_txt, h, gamma, zeros);
+        let mut tn_norm = layer_norm_no_affine_out(txt, h, gamma, zeros);
         modulate_f16_gpu(&mut tn_norm, &tm.buffer, h, &tm.buffer, 0, l_txt, h);
 
         let img_qkv = self.img_qkv.forward(&in_norm, l_img);
@@ -180,38 +181,31 @@ impl GpuDoubleBlock {
         rope_pairs_f16_gpu(&mut k, cos, sin, l_j, nh, dh);
         let attn = joint_attention(&q, &k, &vv, l_j, nh, dh);
 
-        // Split attn → (txt, img), proj, gate, residual.
-        let mut txt_attn = GpuTensor::new_f16(vec![l_txt, h]);
+        // Split attn → (txt, img), proj, fused gate+residual.
+        let txt_attn = GpuTensor::new_f16(vec![l_txt, h]);
         blit_copy_f16(&attn.buffer, 0, &txt_attn.buffer, 0, l_txt * h);
-        let mut img_attn = GpuTensor::new_f16(vec![l_img, h]);
+        let img_attn = GpuTensor::new_f16(vec![l_img, h]);
         blit_copy_f16(&attn.buffer, l_txt * h, &img_attn.buffer, 0, l_img * h);
-        let _ = (&mut txt_attn, &mut img_attn);
 
-        let mut img_p = self.img_proj.forward(&img_attn, l_img);
-        gate_mul_f16_gpu(&mut img_p, &im.buffer, 2 * h, l_img, h);
-        eadd_f16_gpu(img, &img_p);
-        let mut txt_p = self.txt_proj.forward(&txt_attn, l_txt);
-        gate_mul_f16_gpu(&mut txt_p, &tm.buffer, 2 * h, l_txt, h);
-        eadd_f16_gpu(txt, &txt_p);
+        let img_p = self.img_proj.forward(&img_attn, l_img);
+        gate_add_f16_gpu(img, &img_p, &im.buffer, 2 * h, l_img, h);
+        let txt_p = self.txt_proj.forward(&txt_attn, l_txt);
+        gate_add_f16_gpu(txt, &txt_p, &tm.buffer, 2 * h, l_txt, h);
 
         // ---- MLP sub-block ----
-        let mut in2 = img.clone_data();
-        layer_norm_no_affine(&mut in2, l_img, h, gamma, zeros);
+        let mut in2 = layer_norm_no_affine_out(img, h, gamma, zeros);
         modulate_f16_gpu(&mut in2, &im.buffer, 4 * h, &im.buffer, 3 * h, l_img, h);
         let mut ih = self.img_mlp0.forward(&in2, l_img);
         gelu_erf_f16_gpu(&mut ih);
-        let mut io = self.img_mlp2.forward(&ih, l_img);
-        gate_mul_f16_gpu(&mut io, &im.buffer, 5 * h, l_img, h);
-        eadd_f16_gpu(img, &io);
+        let io = self.img_mlp2.forward(&ih, l_img);
+        gate_add_f16_gpu(img, &io, &im.buffer, 5 * h, l_img, h);
 
-        let mut tn2 = txt.clone_data();
-        layer_norm_no_affine(&mut tn2, l_txt, h, gamma, zeros);
+        let mut tn2 = layer_norm_no_affine_out(txt, h, gamma, zeros);
         modulate_f16_gpu(&mut tn2, &tm.buffer, 4 * h, &tm.buffer, 3 * h, l_txt, h);
         let mut th = self.txt_mlp0.forward(&tn2, l_txt);
         gelu_erf_f16_gpu(&mut th);
-        let mut to = self.txt_mlp2.forward(&th, l_txt);
-        gate_mul_f16_gpu(&mut to, &tm.buffer, 5 * h, l_txt, h);
-        eadd_f16_gpu(txt, &to);
+        let to = self.txt_mlp2.forward(&th, l_txt);
+        gate_add_f16_gpu(txt, &to, &tm.buffer, 5 * h, l_txt, h);
     }
 }
 
@@ -257,8 +251,7 @@ impl GpuSingleBlock {
         // chunks: 0 shift, h scale, 2h gate.
         let m = self.modulation.forward(vec_silu, 1);
 
-        let mut xn = x.clone_data();
-        layer_norm_no_affine(&mut xn, l, h, gamma, zeros);
+        let mut xn = layer_norm_no_affine_out(x, h, gamma, zeros);
         modulate_f16_gpu(&mut xn, &m.buffer, h, &m.buffer, 0, l, h);
 
         // linear1 → [l, 3h + mlp_h]; split q/k/v (each h) + mlp_in (mlp_h).
@@ -277,15 +270,11 @@ impl GpuSingleBlock {
 
         gelu_erf_f16_gpu(&mut mlp_in); // [l, mlp_h]
 
-        // linear2 input = [attn | mlp_act] concat along feature axis → [l, h+mlp_h].
-        let combined = GpuTensor::new_f16(vec![l, h + mlp_h]);
-        for t in 0..l {
-            blit_copy_f16(&attn.buffer, t * h, &combined.buffer, t * (h + mlp_h), h);
-            blit_copy_f16(&mlp_in.buffer, t * mlp_h, &combined.buffer, t * (h + mlp_h) + h, mlp_h);
-        }
-        let mut update = self.linear2.forward(&combined, l);
-        gate_mul_f16_gpu(&mut update, &m.buffer, 2 * h, l, h);
-        eadd_f16_gpu(x, &update);
+        // Single-dispatch column concat `[attn | mlp_in]` → [l, h+mlp_h]
+        // (replaces 2*l individual blit_copy command buffers per block!).
+        let combined = concat_cols_f16_gpu(&attn, h, &mlp_in, mlp_h, l);
+        let update = self.linear2.forward(&combined, l);
+        gate_add_f16_gpu(x, &update, &m.buffer, 2 * h, l, h);
     }
 }
 
@@ -311,8 +300,7 @@ impl GpuFinalLayer {
     fn forward(&self, img: &GpuTensor, l_img: usize, vec_silu: &GpuTensor, gamma: &Buffer, zeros: &Buffer) -> GpuTensor {
         let h = self.h;
         let m = self.ada_ln.forward(vec_silu, 1); // [1, 2h]: shift@0, scale@h
-        let mut x = img.clone_data();
-        layer_norm_no_affine(&mut x, l_img, h, gamma, zeros);
+        let mut x = layer_norm_no_affine_out(img, h, gamma, zeros);
         modulate_f16_gpu(&mut x, &m.buffer, h, &m.buffer, 0, l_img, h);
         self.linear.forward(&x, l_img)
     }
@@ -334,6 +322,7 @@ pub struct GpuFluxTransformer {
     final_layer: GpuFinalLayer,
     ln_gamma: Buffer, // ones[hidden]
     ln_zeros: Buffer, // zeros[hidden]
+    rope_cache: Mutex<Option<((usize, usize, usize), Buffer, Buffer)>>,
 }
 
 impl GpuFluxTransformer {
@@ -354,6 +343,7 @@ impl GpuFluxTransformer {
             final_layer: GpuFinalLayer::from_cpu(&m.final_layer),
             ln_gamma: upload_f32_as_f16_buffer(&vec![1.0_f32; h]),
             ln_zeros: upload_f32_as_f16_buffer(&vec![0.0_f32; h]),
+            rope_cache: Mutex::new(None),
         }
     }
 
@@ -407,6 +397,7 @@ impl GpuFluxTransformer {
             final_layer: GpuFinalLayer::from_cpu(&fl),
             ln_gamma: upload_f32_as_f16_buffer(&vec![1.0_f32; h]),
             ln_zeros: upload_f32_as_f16_buffer(&vec![0.0_f32; h]),
+            rope_cache: Mutex::new(None),
         })
     }
 
@@ -420,8 +411,8 @@ impl GpuFluxTransformer {
         pooled_clip: &[f32],
         timestep: f32, guidance: f32,
     ) -> Vec<f32> {
-        // Flux activations are large; force the f32-accumulate sgemm scratch.
-        set_use_f32_sgemm(true);
+        // Flux activations are large; keep f32-accum GEMM scoped safely (restored even on panic).
+        let _f32_guard = scoped_f32_sgemm(true);
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let p = cfg.patch_size;
@@ -430,7 +421,7 @@ impl GpuFluxTransformer {
         let in_c = cfg.in_channels;
         let patch_dim = in_c * p * p;
 
-        // ---- patchify (CPU) → img_in (GPU) ----
+        // ---- patchify (CPU) ----
         let mut img_tokens = vec![0.0_f32; l_img * patch_dim];
         for hi in 0..h_p {
             for wi in 0..w_p {
@@ -447,11 +438,6 @@ impl GpuFluxTransformer {
                 }
             }
         }
-        let img_tok_gpu = GpuTensor::upload_f32_as_f16(vec![l_img, patch_dim], &img_tokens);
-        let mut img = self.img_in.forward(&img_tok_gpu, l_img);
-        let t5_gpu = GpuTensor::upload_f32_as_f16(vec![l_txt, cfg.t5_dim], t5_embed);
-        let mut txt = self.txt_in.forward(&t5_gpu, l_txt);
-
         // ---- conditioning vec (CPU) ----
         let t_emb = timestep_embedding(timestep, cfg.time_emb_dim, 10_000.0);
         let mut vec_cond = self.time_in.forward(&t_emb);
@@ -463,17 +449,37 @@ impl GpuFluxTransformer {
             for (a, b) in vec_cond.iter_mut().zip(g.iter()) { *a += b; }
         }
         for v in vec_cond.iter_mut() { *v /= 1.0 + (-*v).exp(); } // silu
+
+        // ---- RoPE tables (cached across steps for the same (l_txt, h_p, w_p)) ----
+        let rope_key = (l_txt, h_p, w_p);
+        let (cos_buf, sin_buf) = {
+            let mut guard = self.rope_cache.lock().unwrap();
+            if let Some((k, cb, sb)) = guard.as_ref().filter(|(k, _, _)| *k == rope_key) {
+                let _ = k;
+                (cb.clone(), sb.clone())
+            } else {
+                let mut seq_ids: Vec<(u32, u32, u32)> = Vec::with_capacity(l_txt + l_img);
+                for _ in 0..l_txt { seq_ids.push((0, 0, 0)); }
+                for hi in 0..h_p {
+                    for wi in 0..w_p { seq_ids.push((0, hi as u32, wi as u32)); }
+                }
+                let (cos, sin) = build_rope_2d(&seq_ids, cfg.head_dim, cfg.axes_dim, cfg.rope_theta);
+                let cb = upload_f32_as_f16_buffer(&cos);
+                let sb = upload_f32_as_f16_buffer(&sin);
+                *guard = Some((rope_key, cb.clone(), sb.clone()));
+                (cb, sb)
+            }
+        };
+
+        // Upload all inputs BEFORE begin_batch() so the entire 19+38 block
+        // forward stays inside batched command buffers with zero mid-pass syncs.
+        let img_tok_gpu = GpuTensor::upload_f32_as_f16(vec![l_img, patch_dim], &img_tokens);
+        let t5_gpu = GpuTensor::upload_f32_as_f16(vec![l_txt, cfg.t5_dim], t5_embed);
         let vec_silu = GpuTensor::upload_f32_as_f16(vec![1, h], &vec_cond);
 
-        // ---- RoPE tables (CPU build → GPU) ----
-        let mut seq_ids: Vec<(u32, u32, u32)> = Vec::with_capacity(l_txt + l_img);
-        for _ in 0..l_txt { seq_ids.push((0, 0, 0)); }
-        for hi in 0..h_p {
-            for wi in 0..w_p { seq_ids.push((0, hi as u32, wi as u32)); }
-        }
-        let (cos, sin) = build_rope_2d(&seq_ids, cfg.head_dim, cfg.axes_dim, cfg.rope_theta);
-        let cos_buf = upload_f32_as_f16_buffer(&cos);
-        let sin_buf = upload_f32_as_f16_buffer(&sin);
+        begin_batch();
+        let mut img = self.img_in.forward(&img_tok_gpu, l_img);
+        let mut txt = self.txt_in.forward(&t5_gpu, l_txt);
 
         // ---- double blocks ----
         for blk in &self.double_blocks {
@@ -488,9 +494,8 @@ impl GpuFluxTransformer {
         }
 
         // ---- final layer (img tokens only) ----
-        let mut img_final = GpuTensor::new_f16(vec![l_img, h]);
+        let img_final = GpuTensor::new_f16(vec![l_img, h]);
         blit_copy_f16(&joint.buffer, l_txt * h, &img_final.buffer, 0, l_img * h);
-        let _ = &mut img_final;
         let img_out = self.final_layer.forward(&img_final, l_img, &vec_silu, &self.ln_gamma, &self.ln_zeros).download_to_f32();
 
         // ---- unpatchify (CPU) ----

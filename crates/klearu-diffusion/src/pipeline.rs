@@ -796,49 +796,84 @@ pub fn generate(
             } else {
                 None
             };
-        let cn_cpu = if cn_in_window {
-            residents.controlnet.as_ref().and_then(|cn| {
-                let img = control_image_buf.as_ref().unwrap();
-                cn.forward(
-                    &latent_input,
-                    t_f,
-                    &text_emb_run,
-                    img,
-                    img_h,
-                    img_w,
-                    cn_pooled_ref,
-                    cn_addl,
-                )
-                .ok()
-            })
-        } else {
-            None
-        };
-        let mut cn_cpu_scaled = cn_cpu;
-        if let Some((dr, mr)) = cn_cpu_scaled.as_mut() {
-            if req.controlnet_weight != 1.0 {
-                for d in dr.iter_mut() {
-                    for v in d.iter_mut() {
+
+        // UNet + ControlNet forward. Run ControlNet on GPU when `gpu_residence`
+        // is enabled (avoiding the wasted CPU ControlNet pass whose residuals
+        // were previously discarded!).
+        let run_cpu_unet_and_cn = || -> Result<Vec<f32>> {
+            let mut cn_cpu_scaled = if cn_in_window {
+                residents.controlnet.as_ref().and_then(|cn| {
+                    let img = control_image_buf.as_ref().unwrap();
+                    cn.forward(
+                        &latent_input,
+                        t_f,
+                        &text_emb_run,
+                        img,
+                        img_h,
+                        img_w,
+                        cn_pooled_ref,
+                        cn_addl,
+                    )
+                    .ok()
+                })
+            } else {
+                None
+            };
+            if let Some((dr, mr)) = cn_cpu_scaled.as_mut() {
+                if req.controlnet_weight != 1.0 {
+                    for d in dr.iter_mut() {
+                        for v in d.iter_mut() {
+                            *v *= req.controlnet_weight;
+                        }
+                    }
+                    for v in mr.iter_mut() {
                         *v *= req.controlnet_weight;
                     }
                 }
-                for v in mr.iter_mut() {
-                    *v *= req.controlnet_weight;
-                }
             }
-        }
-
-        // UNet forward. Metal path branches on `residents.gpu_residence`
-        // and uses the GPU-resident model + KV cache for ~10-50× speedup
-        // on Apple Silicon. ControlNet residuals: CPU forwards already
-        // hold them as `Vec<Vec<f32>>`; GPU forwards expect them as
-        // `GpuTensor`s, so we recompute under the GPU branch when CN is
-        // active. (CN is None for the desktop path today — the GPU CN
-        // branch is here for forward-compat once we wire it through.)
+            let dr_ref = cn_cpu_scaled.as_ref().map(|(d, _)| d.as_slice());
+            let mr_ref = cn_cpu_scaled.as_ref().map(|(_, m)| m.as_slice());
+            match residents.variant {
+                SDVariant::Sdxl => residents.unet.forward_sdxl_with_controlnet(
+                    &latent_input,
+                    t_f,
+                    &text_emb_run,
+                    pooled_run.as_ref().ok_or_else(|| {
+                        DiffusionError::Unsupported("SDXL requires pooled embedding".into())
+                    })?,
+                    SDXLAdditionalConditioning::default_1024(),
+                    dr_ref,
+                    mr_ref,
+                ),
+                _ => residents.unet.forward_with_controlnet(
+                    &latent_input, t_f, &text_emb_run, dr_ref, mr_ref,
+                ),
+            }
+        };
         let eps_batched = {
             #[cfg(feature = "metal")]
             {
                 if residents.gpu_residence {
+                    let cn_gpu = if cn_in_window {
+                        residents.controlnet.as_ref().and_then(|cn| {
+                            let img = control_image_buf.as_ref().unwrap();
+                            cn.forward_gpu(
+                                &latent_input,
+                                t_f,
+                                &text_emb_run,
+                                img,
+                                img_h,
+                                img_w,
+                                cn_pooled_ref,
+                                cn_addl,
+                            )
+                            .ok()
+                        })
+                    } else {
+                        None
+                    };
+                    let dr_ref = cn_gpu.as_ref().map(|(d, _)| d.as_slice());
+                    let mr_ref = cn_gpu.as_ref().map(|(_, m)| m);
                     let pooled_for_sdxl = pooled_run.as_ref().ok_or_else(|| {
                         DiffusionError::Unsupported("SDXL requires pooled embedding".into())
                     });
@@ -849,60 +884,26 @@ pub fn generate(
                             &text_emb_run,
                             pooled_for_sdxl?,
                             SDXLAdditionalConditioning::default_1024(),
-                            None,
-                            None,
+                            dr_ref,
+                            mr_ref,
                             req.controlnet_weight,
                         ),
                         _ => residents.unet.forward_gpu_with_controlnet(
                             &latent_input,
                             t_f,
                             &text_emb_run,
-                            None,
-                            None,
+                            dr_ref,
+                            mr_ref,
                             req.controlnet_weight,
                         ),
                     }
                 } else {
-                    let dr_ref = cn_cpu_scaled.as_ref().map(|(d, _)| d.as_slice());
-                    let mr_ref = cn_cpu_scaled.as_ref().map(|(_, m)| m.as_slice());
-                    match residents.variant {
-                        SDVariant::Sdxl => residents.unet.forward_sdxl_with_controlnet(
-                            &latent_input,
-                            t_f,
-                            &text_emb_run,
-                            pooled_run.as_ref().ok_or_else(|| {
-                                DiffusionError::Unsupported("SDXL requires pooled embedding".into())
-                            })?,
-                            SDXLAdditionalConditioning::default_1024(),
-                            dr_ref,
-                            mr_ref,
-                        ),
-                        _ => residents.unet.forward_with_controlnet(
-                            &latent_input, t_f, &text_emb_run, dr_ref, mr_ref,
-                        ),
-                    }
+                    run_cpu_unet_and_cn()
                 }
             }
             #[cfg(not(feature = "metal"))]
             {
-                let dr_ref = cn_cpu_scaled.as_ref().map(|(d, _)| d.as_slice());
-                let mr_ref = cn_cpu_scaled.as_ref().map(|(_, m)| m.as_slice());
-                match residents.variant {
-                    SDVariant::Sdxl => residents.unet.forward_sdxl_with_controlnet(
-                        &latent_input,
-                        t_f,
-                        &text_emb_run,
-                        pooled_run.as_ref().ok_or_else(|| {
-                            DiffusionError::Unsupported("SDXL requires pooled embedding".into())
-                        })?,
-                        SDXLAdditionalConditioning::default_1024(),
-                        dr_ref,
-                        mr_ref,
-                    ),
-                    _ => residents.unet.forward_with_controlnet(
-                        &latent_input, t_f, &text_emb_run, dr_ref, mr_ref,
-                    ),
-                }
+                run_cpu_unet_and_cn()
             }
         }
         .map_err(|e| DiffusionError::Unsupported(format!("UNet step {step_idx}: {e}")))?;
@@ -1090,8 +1091,8 @@ pub fn generate_video(
     // For video CFG, we replicate embeddings across `batch * num_frames`.
     // The UNet sees n = cfg_batch * num_frames total samples.
     // batch=1 for both cond and uncond → cfg_batch=2, n = 2 * nf.
-    let (text_emb_run, pooled_run, n_unet) = if do_cfg {
-        // Encode negative.
+    let (text_emb_run, pooled_run, neg_emb_opt, n_unet) = if do_cfg {
+        // Encode negative once (reused for both full and per-frame paths).
         let neg_chunks_l = residents.tok_l.encode_chunks(&req.negative_prompt)
             .unwrap_or_default();
         let mut neg_cl = neg_chunks_l;
@@ -1112,23 +1113,20 @@ pub fn generate_video(
         let (neg_emb, neg_pooled) = d.forward_chunked(&neg_cl, &neg_cg)
             .map_err(|e| DiffusionError::Unsupported(format!("neg encode: {e}")))?;
 
-        // Replicate embeddings: each batch element (uncond/cond) gets the
-        // same text embedding repeated nf times (one per frame in that
-        // batch-half). Shape: [2*nf, seq, cad].
         let single_emb_len = text_emb.len();
         let mut run = Vec::with_capacity(single_emb_len * 2 * nf);
         for _ in 0..nf { run.extend_from_slice(&neg_emb); }
         for _ in 0..nf { run.extend_from_slice(&text_emb); }
-        // Pooled: just [neg_pooled, cond_pooled] for per-frame usage.
         let mut pr = Vec::with_capacity(neg_pooled.len() + pooled.len());
         pr.extend_from_slice(&neg_pooled);
         pr.extend_from_slice(&pooled);
-        (run, pr, 2 * nf)
+        (run, pr, Some(neg_emb), 2 * nf)
     } else {
         let mut run = Vec::with_capacity(text_emb.len() * nf);
         for _ in 0..nf { run.extend_from_slice(&text_emb); }
-        (run, pooled.clone(), nf)
+        (run, pooled.clone(), None, nf)
     };
+    let _ = &text_emb_run;
 
     // 2. Scheduler. Video keeps DDIM for now (AnimateDiff was tuned on it).
     let mut scheduler = crate::scheduler::build_sd_scheduler(
@@ -1154,30 +1152,9 @@ pub fn generate_video(
         for f in &noise_frames { latent.extend_from_slice(f); }
     }
 
-    // 4. Precompute KV cache.
-    // For the per-frame GPU path, the KV cache should match n_per_frame
-    // (cfg_batch), NOT the full n=cfg_batch*nf. Build a per-frame text
-    // slice: [uncond_text, cond_text] (or just [cond_text] without CFG).
+    // 4. Precompute KV cache (reuses neg_emb from step 1 instead of re-encoding!).
     let text_seq = text_emb.len() / cad;
-    let text_per_frame: Vec<f32> = if do_cfg {
-        let neg_chunks_l2 = residents.tok_l.encode_chunks(&req.negative_prompt).unwrap_or_default();
-        let mut ncl = neg_chunks_l2;
-        let el = residents.tok_l.encode_chunks("").unwrap_or_default();
-        while ncl.len() < n_chunks { ncl.push(el[0].clone()); }
-        ncl.truncate(n_chunks);
-        let ncg = match residents.tok_g.as_ref() {
-            Some(t) => {
-                let mut c = t.encode_chunks_with(&req.negative_prompt, 0).unwrap_or_else(|_| ncl.clone());
-                let eg = t.encode_chunks_with("", 0).unwrap_or_default();
-                while c.len() < n_chunks && !eg.is_empty() { c.push(eg[0].clone()); }
-                c.truncate(n_chunks);
-                if c.len() != n_chunks { ncl.clone() } else { c }
-            }
-            None => ncl.clone(),
-        };
-        let d2 = residents.dual.as_ref().unwrap();
-        let (neg_emb, _) = d2.forward_chunked(&ncl, &ncg)
-            .map_err(|e| DiffusionError::Unsupported(format!("neg: {e}")))?;
+    let text_per_frame: Vec<f32> = if let Some(neg_emb) = neg_emb_opt {
         let mut pf = Vec::with_capacity(neg_emb.len() + text_emb.len());
         pf.extend_from_slice(&neg_emb);
         pf.extend_from_slice(&text_emb);

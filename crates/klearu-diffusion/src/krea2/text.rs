@@ -142,8 +142,7 @@ mod gpu_encoder {
             assert!(seq > PREFIX_TOKENS, "token sequence shorter than the system prefix");
 
             // Qwen3-VL's massive activations exceed f16 in the MLP outputs.
-            crate::metal_backend::set_use_f32_sgemm(true);
-            let barrier = crate::metal_backend::set_mps_barrier(true);
+            let _f32_guard = crate::metal_backend::scoped_f32_sgemm(true);
 
             let table = self.comp.get_bf16(&self.embed_name).expect("embed table vanished");
             let mut states = vec![0.0_f32; seq * hidden];
@@ -167,6 +166,7 @@ mod gpu_encoder {
             let n = seq - PREFIX_TOKENS;
             let mut taps = vec![0.0_f32; n * n_layers * hidden];
             let mut hg = GpuTensor::upload_f32_as_f16(vec![seq, hidden], &states);
+            crate::metal_backend::begin_batch();
             for (i, layer) in self.layers.iter().enumerate() {
                 causal_layer_forward(layer, &mut hg, seq, &cos, &sin);
                 // hidden_states[i + 1] is the stream after layer i.
@@ -176,10 +176,9 @@ mod gpu_encoder {
                         let src = &h[(PREFIX_TOKENS + t) * hidden..][..hidden];
                         taps[(t * n_layers + slot) * hidden..][..hidden].copy_from_slice(src);
                     }
+                    crate::metal_backend::begin_batch();
                 }
             }
-            crate::metal_backend::set_use_f32_sgemm(false);
-            crate::metal_backend::set_mps_barrier(barrier);
             (taps, n)
         }
     }
@@ -196,11 +195,13 @@ mod gpu_encoder {
         layer: &GpuDecoderLayer, hidden: &mut GpuTensor, n: usize, cos: &metal::Buffer, sin: &metal::Buffer,
     ) {
         use crate::metal_backend::{
-            eadd_f16_gpu, flash_attention_causal_metal, gqa_repeat_f16_gpu, permute_hl_to_lh_f16_gpu,
-            permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_apply_f16_gpu,
+            begin_batch, eadd_f16_gpu, flash_attention_causal_metal, flash_attention_gqa_f16_gpu,
+            gqa_repeat_f16_gpu, permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu,
+            rms_norm_f16_gpu, rope_apply_f16_gpu, AttentionMask,
         };
         let a = &layer.self_attn;
         let (nh, nkv, dh) = (a.num_heads, a.num_kv_heads, a.head_dim);
+        let scale = 1.0 / (dh as f32).sqrt();
 
         let mut normed = hidden.clone_data();
         rms_norm_f16_gpu(&mut normed, &layer.input_ln_buf, n, layer.hidden, layer.rms_eps);
@@ -215,16 +216,21 @@ mod gpu_encoder {
         let qh = permute_lh_to_hl_f16_gpu(&q, 1, n, nh, dh);
         let kh0 = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh);
         let vh0 = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
-        let mut kh = GpuTensor::new_f16(vec![nh * n * dh]);
-        let mut vh = GpuTensor::new_f16(vec![nh * n * dh]);
-        gqa_repeat_f16_gpu(&kh0, &mut kh, nh / nkv, n * dh);
-        gqa_repeat_f16_gpu(&vh0, &mut vh, nh / nkv, n * dh);
-        // The causal kernel takes host f32 slices; at prompt lengths the
-        // round trip is a few MB per layer.
-        let (qf, kf, vf) = (qh.download_to_f32(), kh.download_to_f32(), vh.download_to_f32());
-        let mut of = vec![0.0_f32; nh * n * dh];
-        flash_attention_causal_metal(&qf, &kf, &vf, &mut of, 1, nh, n, n, dh, 1.0 / (dh as f32).sqrt());
-        let oh = GpuTensor::upload_f32_as_f16(vec![nh * n * dh], &of);
+        let mut oh = GpuTensor::new_f16(vec![nh * n * dh]);
+        if !flash_attention_gqa_f16_gpu(
+            &qh, &kh0, &vh0, &mut oh, 1, nh, nkv, n, n, n, dh, scale, AttentionMask::Causal,
+        ) {
+            // Fallback for unsupported head dims.
+            let mut kh = GpuTensor::new_f16(vec![nh * n * dh]);
+            let mut vh = GpuTensor::new_f16(vec![nh * n * dh]);
+            gqa_repeat_f16_gpu(&kh0, &mut kh, nh / nkv, n * dh);
+            gqa_repeat_f16_gpu(&vh0, &mut vh, nh / nkv, n * dh);
+            let (qf, kf, vf) = (qh.download_to_f32(), kh.download_to_f32(), vh.download_to_f32());
+            let mut of = vec![0.0_f32; nh * n * dh];
+            flash_attention_causal_metal(&qf, &kf, &vf, &mut of, 1, nh, n, n, dh, scale);
+            oh = GpuTensor::upload_f32_as_f16(vec![nh * n * dh], &of);
+            begin_batch();
+        }
         let ctx = permute_hl_to_lh_f16_gpu(&oh, 1, n, nh, dh);
         let attn = a.o_proj.forward(&ctx, n);
         eadd_f16_gpu(hidden, &attn);

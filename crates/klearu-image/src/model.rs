@@ -255,7 +255,7 @@ impl ImageTransformer {
             embed: vec![0.0; unified * d],
             pos_embed: vec![0.0; max_seq * d],
             blocks,
-            final_norm: RmsNorm::new(d, 1e-5),
+            final_norm: RmsNorm::new(d, config.rms_norm_eps),
             lm_head,
             config,
         }

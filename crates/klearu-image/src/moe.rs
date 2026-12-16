@@ -710,7 +710,7 @@ impl MoeImageTransformer {
             embed: vec![0.0; config.unified_vocab_size() * d],
             pos_embed: vec![0.0; config.max_seq_len() * d],
             blocks,
-            final_norm: RmsNorm::new(d, 1e-5),
+            final_norm: RmsNorm::new(d, config.rms_norm_eps),
             lm_head: LinearNoBias::new(d, config.vocab_image),
             config,
             moe_config,

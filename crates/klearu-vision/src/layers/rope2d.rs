@@ -38,9 +38,9 @@ impl RoPE2d {
                 let token = y * max_w + x;
                 let base = token * num_pairs;
 
-                // First half of pairs: row position encoding
+                // First half of pairs: row position encoding (exponent p / half_pairs in [0, 1))
                 for p in 0..half_pairs {
-                    let freq = 1.0 / theta.powf(2.0 * p as f32 / half_pairs as f32);
+                    let freq = 1.0 / theta.powf(p as f32 / half_pairs as f32);
                     let angle = y as f32 * freq;
                     cos[base + p] = angle.cos();
                     sin[base + p] = angle.sin();
@@ -48,7 +48,7 @@ impl RoPE2d {
 
                 // Second half of pairs: column position encoding
                 for p in 0..half_pairs {
-                    let freq = 1.0 / theta.powf(2.0 * p as f32 / half_pairs as f32);
+                    let freq = 1.0 / theta.powf(p as f32 / half_pairs as f32);
                     let angle = x as f32 * freq;
                     cos[base + half_pairs + p] = angle.cos();
                     sin[base + half_pairs + p] = angle.sin();
@@ -57,7 +57,7 @@ impl RoPE2d {
                 // If odd number of half-pairs, last pair gets col encoding
                 if num_pairs % 2 == 1 {
                     let p = num_pairs - 1;
-                    let freq = 1.0 / theta.powf(2.0 * (half_pairs) as f32 / half_pairs as f32);
+                    let freq = 1.0 / theta.powf(half_pairs as f32 / (half_pairs + 1) as f32);
                     let angle = x as f32 * freq;
                     cos[base + p] = angle.cos();
                     sin[base + p] = angle.sin();

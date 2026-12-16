@@ -37,10 +37,44 @@ pub struct Attention {
 
 #[cfg(feature = "metal")]
 pub struct CachedKvGpu {
+    /// Pre-permuted `[n, num_heads, l_kv, head_dim]` fp16 buffers so every
+    /// denoising step reuses K/V directly without repeating `permute_lh_to_hl`.
     pub k: metal::Buffer,
     pub v: metal::Buffer,
     pub n: usize,
     pub l_kv: usize,
+}
+
+#[cfg(feature = "metal")]
+fn dispatch_sdpa_gpu(
+    q_perm: &crate::metal_backend::GpuTensor,
+    k_perm: &crate::metal_backend::GpuTensor,
+    v_perm: &crate::metal_backend::GpuTensor,
+    o_perm: &mut crate::metal_backend::GpuTensor,
+    n: usize, h: usize, l_q: usize, l_kv: usize, d: usize, scale: f32,
+) {
+    use crate::metal_backend::*;
+    static DISABLE_MPSGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static USE_MPSGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let disable_mpsgraph = *DISABLE_MPSGRAPH
+        .get_or_init(|| std::env::var_os("KLEARU_DISABLE_MPSGRAPH_SDPA").is_some());
+    let prefer_mpsgraph = !disable_mpsgraph
+        && !force_flash_attn()
+        && *USE_MPSGRAPH
+            .get_or_init(|| std::env::var_os("KLEARU_USE_MPSGRAPH_SDPA").is_some());
+
+    // Prefer our batched Apple7 FlashAttention kernel (no command-buffer flush,
+    // no O(L^2) score matrix) for supported head dims {32, 64, 96, 128}.
+    if !prefer_mpsgraph && flash_attention_tiled_f16_gpu(
+        q_perm, k_perm, v_perm, o_perm, n, h, l_q, l_kv, d, scale,
+    ) {
+        return;
+    }
+    if disable_mpsgraph || force_flash_attn() {
+        flash_attention_f16_gpu(q_perm, k_perm, v_perm, o_perm, n, h, l_q, l_kv, d, scale);
+    } else {
+        mpsgraph_sdpa_bf16_gpu(q_perm, k_perm, v_perm, o_perm, n, h, l_q, l_kv, d, scale);
+    }
 }
 
 #[cfg(feature = "metal")]
@@ -124,18 +158,23 @@ impl Attention {
     #[cfg(feature = "metal")]
     pub fn precompute_kv_gpu_from_f32(&self, kv_in_f32: &[f32], n: usize, l_kv: usize) {
         use crate::metal_backend::*;
-        let inner = self.num_heads * self.head_dim;
+        let h = self.num_heads;
+        let d = self.head_dim;
+        let inner = h * d;
         let mut k_f32 = vec![0.0f32; n * l_kv * inner];
         let mut v_f32 = vec![0.0f32; n * l_kv * inner];
         // CPU fp32 forward — uses Accelerate (or matrixmultiply) sgemm.
         self.to_k.forward_batch(kv_in_f32, &mut k_f32);
         self.to_v.forward_batch(kv_in_f32, &mut v_f32);
-        // Upload as fp16 for the GPU attention dispatch.
-        let k_gpu = GpuTensor::upload_f32_as_f16(vec![n * l_kv, inner], &k_f32);
-        let v_gpu = GpuTensor::upload_f32_as_f16(vec![n * l_kv, inner], &v_f32);
+        // Pre-permute to [n, h, l_kv, d] once so per-step cross-attention skips
+        // two GPU permute dispatches per layer.
+        let k_perm = permute_lh_to_hl(&k_f32, n, l_kv, h, d);
+        let v_perm = permute_lh_to_hl(&v_f32, n, l_kv, h, d);
+        let k_gpu = GpuTensor::upload_f32_as_f16(vec![n, h, l_kv, d], &k_perm);
+        let v_gpu = GpuTensor::upload_f32_as_f16(vec![n, h, l_kv, d], &v_perm);
         *self.cached_kv_gpu.borrow_mut() = Some(CachedKvGpu {
-            k: k_gpu.buffer,
-            v: v_gpu.buffer,
+            k: k_gpu.into_buffer(),
+            v: v_gpu.into_buffer(),
             n,
             l_kv,
         });
@@ -149,9 +188,11 @@ impl Attention {
         debug_assert_eq!(kv_in.dtype, GpuDtype::F16);
         let k = self.to_k.forward_gpu(kv_in);
         let v = self.to_v.forward_gpu(kv_in);
+        let k_perm = permute_lh_to_hl_f16_gpu(&k, n, l_kv, self.num_heads, self.head_dim);
+        let v_perm = permute_lh_to_hl_f16_gpu(&v, n, l_kv, self.num_heads, self.head_dim);
         *self.cached_kv_gpu.borrow_mut() = Some(CachedKvGpu {
-            k: k.buffer,
-            v: v.buffer,
+            k: k_perm.into_buffer(),
+            v: v_perm.into_buffer(),
             n,
             l_kv,
         });
@@ -431,27 +472,23 @@ impl Attention {
         let q_perm = permute_lh_to_hl_f16_gpu(&q, n, l_q, h, d);
         drop(q);
 
-        // K, V come from the cache when available (cross-attention with
-        // text embedding stable across timesteps), else freshly computed.
+        // K, V come from the cache when available (already pre-permuted to
+        // [n, h, l_kv, d]), else freshly projected and permuted.
         let cache_ref = self.cached_kv_gpu.borrow();
         let (k_perm, v_perm) = match &*cache_ref {
             Some(cached) if cached.n == n && cached.l_kv == l_kv => {
-                // Wrap cached buffers as GpuTensors. Buffer.clone() bumps the
-                // ObjC retain count; the wrappers drop normally and the cache
-                // retains its refcount = 1 reference.
-                let k_t = GpuTensor {
-                    buffer: cached.k.clone(),
-                    shape: vec![n * l_kv, inner],
-                    dtype: GpuDtype::F16,
-                };
-                let v_t = GpuTensor {
-                    buffer: cached.v.clone(),
-                    shape: vec![n * l_kv, inner],
-                    dtype: GpuDtype::F16,
-                };
-                let k_perm = permute_lh_to_hl_f16_gpu(&k_t, n, l_kv, h, d);
-                let v_perm = permute_lh_to_hl_f16_gpu(&v_t, n, l_kv, h, d);
-                drop(k_t); drop(v_t);
+                // Non-pooled wrappers: dropping them releases only our cloned
+                // handle while the cache retains its own reference.
+                let k_perm = GpuTensor::from_buffer(
+                    cached.k.clone(),
+                    vec![n, h, l_kv, d],
+                    GpuDtype::F16,
+                );
+                let v_perm = GpuTensor::from_buffer(
+                    cached.v.clone(),
+                    vec![n, h, l_kv, d],
+                    GpuDtype::F16,
+                );
                 (k_perm, v_perm)
             }
             _ => {
@@ -465,22 +502,11 @@ impl Attention {
         };
         drop(cache_ref);
 
-        // Fused attention. Default uses Apple's MPSGraph SDPA
-        // (graph-compiled, picks tile sizes per shape). Set
-        // KLEARU_DISABLE_MPSGRAPH_SDPA=1 to route through the hand-rolled
-        // flash-attention kernel instead (slower but more numerically stable).
         let mut o_perm = GpuTensor::new_f16(vec![n, h, l_q, d]);
-        if std::env::var_os("KLEARU_DISABLE_MPSGRAPH_SDPA").is_some() {
-            flash_attention_f16_gpu(
-                &q_perm, &k_perm, &v_perm, &mut o_perm,
-                n, h, l_q, l_kv, d, self.scale,
-            );
-        } else {
-            mpsgraph_sdpa_bf16_gpu(
-                &q_perm, &k_perm, &v_perm, &mut o_perm,
-                n, h, l_q, l_kv, d, self.scale,
-            );
-        }
+        dispatch_sdpa_gpu(
+            &q_perm, &k_perm, &v_perm, &mut o_perm,
+            n, h, l_q, l_kv, d, self.scale,
+        );
         drop(q_perm); drop(k_perm); drop(v_perm);
 
         // Permute back and output-project.
@@ -550,7 +576,7 @@ impl Attention {
             bcat.extend_from_slice(bq);
             bcat.extend_from_slice(bk);
             bcat.extend_from_slice(bv);
-            let bb = weight_f16_buffer(&bcat);
+            let bb = upload_f32_as_f16_buffer(&bcat);
             let mut qkv_mut = qkv;
             bias_add_f16_gpu(&mut qkv_mut, &bb, 1, 3 * inner);
             return self.finish_self_attn(qkv_mut, n, l, h, d, inner);
@@ -581,17 +607,10 @@ impl Attention {
         drop(qkv);
 
         let mut o_perm = GpuTensor::new_f16(vec![n, h, l, d]);
-        if std::env::var_os("KLEARU_DISABLE_MPSGRAPH_SDPA").is_some() {
-            flash_attention_f16_gpu(
-                &q_perm, &k_perm, &v_perm, &mut o_perm,
-                n, h, l, l, d, self.scale,
-            );
-        } else {
-            mpsgraph_sdpa_bf16_gpu(
-                &q_perm, &k_perm, &v_perm, &mut o_perm,
-                n, h, l, l, d, self.scale,
-            );
-        }
+        dispatch_sdpa_gpu(
+            &q_perm, &k_perm, &v_perm, &mut o_perm,
+            n, h, l, l, d, self.scale,
+        );
         drop(q_perm); drop(k_perm); drop(v_perm);
 
         let o = permute_hl_to_lh_f16_gpu(&o_perm, n, l, h, d);

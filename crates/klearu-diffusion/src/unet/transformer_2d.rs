@@ -526,29 +526,21 @@ impl Transformer2DModel {
                           n, c, h, w,
                           self.norm.num_groups, self.norm.eps);
 
-        // proj_in: Conv 1×1 (SD 1.5) OR Linear (SDXL with use_linear_projection).
-        let mut x_proj = match &self.proj_in {
+        // proj_in: Conv 1×1 (SD 1.5) → NCHW→NHWC, OR Linear (SDXL) → stay in NHWC directly!
+        let mut seq = match &self.proj_in {
             ProjIn::Conv(conv) => {
-                let (out, _, _) = conv.forward_gpu(&x, n, h, w);
-                out
+                let (x_proj, _, _) = conv.forward_gpu(&x, n, h, w);
+                drop(x);
+                nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw)
             }
             ProjIn::Linear(lin) => {
-                // Linear path: NCHW → NHWC reshape, Linear, NHWC → NCHW.
+                // Single NCHW→NHWC + Linear straight into sequence layout (eliminates
+                // the redundant NHWC→NCHW→NHWC roundtrip).
                 let nhwc = nchw_to_nhwc_f16_gpu(&x, n, c, hw);
-                let proj = lin.forward_gpu(&nhwc);  // [n*hw, c]
-                drop(nhwc);
-                // proj shape is [n*hw, c]; reshape to [n, hw, c] then to [n, c, h, w].
-                let proj = proj.reshape(vec![n, hw, c]);
-                let nchw = nhwc_to_nchw_f16_gpu(&proj, n, c, hw);
-                drop(proj);
-                // After nhwc_to_nchw the shape is [n, c, hw] — reshape to [n, c, h, w].
-                nchw.reshape(vec![n, c, h, w])
+                drop(x);
+                lin.forward_gpu(&nhwc).reshape(vec![n, hw, c])
             }
         };
-        drop(x);
-
-        // Reshape [N, C, H*W] → [N, H*W, C] for transformer-block sequence layout.
-        let mut seq = nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw);
 
         // Upload text_emb via the cached path. text_emb is stable across all
         // ~25 timesteps and is referenced by every Transformer2DModel — the
@@ -562,26 +554,21 @@ impl Transformer2DModel {
             seq = block.forward_gpu(&seq, n, hw, &text_emb_gpu, text_seq);
         }
 
-        // Reshape back [N, H*W, C] → [N, C, H, W].
-        x_proj = nhwc_to_nchw_f16_gpu(&seq, n, c, hw).reshape(vec![n, c, h, w]);
-        drop(seq);
-
-        // proj_out: Conv 1×1 OR Linear, then residual add with input.
+        // proj_out: Linear runs directly in NHWC followed by ONE NHWC→NCHW
+        // (eliminating the redundant NHWC→NCHW→NHWC roundtrip).
         let mut out = match &self.proj_out {
             ProjOut::Conv(conv) => {
+                let x_proj = nhwc_to_nchw_f16_gpu(&seq, n, c, hw).reshape(vec![n, c, h, w]);
+                drop(seq);
                 let (out, _, _) = conv.forward_gpu(&x_proj, n, h, w);
                 out
             }
             ProjOut::Linear(lin) => {
-                let nhwc = nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw);
-                let proj = lin.forward_gpu(&nhwc).reshape(vec![n, hw, c]);
-                drop(nhwc);
-                let nchw = nhwc_to_nchw_f16_gpu(&proj, n, c, hw);
-                drop(proj);
-                nchw.reshape(vec![n, c, h, w])
+                let proj = lin.forward_gpu(&seq).reshape(vec![n, hw, c]);
+                drop(seq);
+                nhwc_to_nchw_f16_gpu(&proj, n, c, hw).reshape(vec![n, c, h, w])
             }
         };
-        drop(x_proj);
 
         // Residual: out += input.
         eadd_f16_gpu(&mut out, input);

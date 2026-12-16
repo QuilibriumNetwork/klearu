@@ -39,3 +39,11 @@ Qwen3.5-0.8B/
 *.swp
 *.swo
 *~
+
+# Local image-training corpora and checkpoints
+/.venv-image/
+/data/image-training/
+/data/coco/
+/data/coco-pets/
+/runs/image-pilot/
+/runs/image-natural/

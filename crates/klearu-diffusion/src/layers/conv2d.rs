@@ -202,10 +202,38 @@ impl Conv2d {
         use crate::metal_backend::*;
         debug_assert_eq!(input.dtype, GpuDtype::F16);
 
+        let h_out = (h_in + 2 * self.padding - self.kernel_h) / self.stride + 1;
+        let w_out = (w_in + 2 * self.padding - self.kernel_w) / self.stride + 1;
+        let kk = self.in_channels * self.kernel_h * self.kernel_w;
+        let hw_in = h_in * w_in;
+        let hw_out = h_out * w_out;
+
+        // 1×1 stride-1 pad-0 convolution is a direct GEMM on the input buffer
+        // (weight [C_out, C_in] · input[ni] [C_in, H*W]) — zero im2col copy,
+        // zero staging buffer, and stays inside the active command batch.
+        if self.kernel_h == 1 && self.kernel_w == 1 && self.stride == 1 && self.padding == 0 {
+            let mut out = GpuTensor::new_f16(vec![n, self.out_channels, h_out, w_out]);
+            let w_buf = weight_f16_buffer(&self.weight);
+            for ni in 0..n {
+                sgemm_f16_buf_with_offsets(
+                    &out.buffer, ni * self.out_channels * hw_out,
+                    &w_buf, 0,
+                    &input.buffer, ni * self.in_channels * hw_in,
+                    self.out_channels, hw_out, self.in_channels,
+                );
+            }
+            if let Some(bias) = &self.bias {
+                let b_buf = weight_f16_buffer(bias);
+                bias_add_f16_gpu(&mut out, &b_buf, hw_out, self.out_channels);
+            }
+            return (out, h_out, w_out);
+        }
+
         // MPSGraph path (opt-in via KLEARU_MPSGRAPH_CONV=1). Apple's
         // optimised conv kernel — replaces the per-batch im2col + sgemm
         // loop with a single fused conv. Cached graph per (weight, shape).
-        if std::env::var_os("KLEARU_MPSGRAPH_CONV").is_some() {
+        static USE_MPSGRAPH_CONV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *USE_MPSGRAPH_CONV.get_or_init(|| std::env::var_os("KLEARU_MPSGRAPH_CONV").is_some()) {
             let (out_buf, h_out, w_out) = mpsgraph_conv2d(
                 // The layer owns its weights for its whole life, so the
                 // address is a stable id here. See `next_weight_id`.
@@ -214,11 +242,11 @@ impl Conv2d {
                 self.out_channels, self.kernel_h, self.kernel_w,
                 self.stride, self.padding,
             );
-            let mut out = GpuTensor {
-                buffer: out_buf,
-                shape: vec![n, self.out_channels, h_out, w_out],
-                dtype: GpuDtype::F16,
-            };
+            let mut out = GpuTensor::from_pooled_buffer(
+                out_buf,
+                vec![n, self.out_channels, h_out, w_out],
+                GpuDtype::F16,
+            );
             if let Some(bias) = &self.bias {
                 let b_buf = weight_f16_buffer(bias);
                 bias_add_f16_gpu(&mut out, &b_buf, h_out * w_out, self.out_channels);
@@ -226,39 +254,12 @@ impl Conv2d {
             return (out, h_out, w_out);
         }
 
-        let h_out = (h_in + 2 * self.padding - self.kernel_h) / self.stride + 1;
-        let w_out = (w_in + 2 * self.padding - self.kernel_w) / self.stride + 1;
-        let kk = self.in_channels * self.kernel_h * self.kernel_w;
-        let hw_in = h_in * w_in;
-        let hw_out = h_out * w_out;
-
         let out = GpuTensor::new_f16(vec![n, self.out_channels, h_out, w_out]);
         let w_buf = weight_f16_buffer(&self.weight);
 
         // Per-batch im2col → sgemm.
         for ni in 0..n {
-            // im2col input: a view of input[ni] as [C_in, H_in, W_in].
-            // We dispatch GPU im2col directly on the offset region of the
-            // shared input buffer by encoding the slice's offset implicitly
-            // via a temporary "view buffer" — Metal doesn't support buffer
-            // offsets on set_buffer when contents() is used by kernels in
-            // shape-implicit mode. Easiest portable path: make a small
-            // staging buffer that mirrors the per-batch slice.
-            //
-            // For batch=1 (typical), this is a no-op aliasing case.
-            let input_per_batch = if n == 1 {
-                // Just reuse the input buffer directly — no copy needed.
-                None
-            } else {
-                // Alias by absolute offset is awkward through the half-typed
-                // device pointer in MSL; instead we set_buffer with an offset.
-                Some(())
-            };
-            // Actual dispatch: regardless of batch, we can use set_buffer's
-            // offset parameter to point at the per-batch slice.
             let col_buf = acquire_f16_buffer(kk * hw_out);
-            let col_bytes = (kk * hw_out) * 2;
-            let _ = (input_per_batch, col_bytes);
 
             // im2col with batched offset:
             im2col_per_batch_dispatch(

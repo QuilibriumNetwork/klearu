@@ -111,9 +111,13 @@ impl SwinModel {
                 None
             };
 
+            // Disable cyclic window shift when the stage feature map fits inside
+            // a single window (e.g. Stage 3 at 7x7 with window_size=7), matching
+            // official Swin Transformer.
+            let stage_res = (config.image_size / config.patch_size) >> s;
             let blocks = (0..config.depths[s])
                 .map(|i| {
-                    let shift = if i % 2 == 1 { ws / 2 } else { 0 };
+                    let shift = if i % 2 == 1 && stage_res > ws { ws / 2 } else { 0 };
                     SwinBlock::new(dim, num_heads, ws, shift, mlp_hidden, eps)
                 })
                 .collect();

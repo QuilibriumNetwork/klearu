@@ -58,10 +58,15 @@ pub struct DeltaNetState {
     /// Current write position in conv state (ring buffer index).
     pub conv_pos: usize,
 
+    #[allow(dead_code)]
     num_heads: usize,
+    #[allow(dead_code)]
     key_dim: usize,
+    #[allow(dead_code)]
     value_dim: usize,
+    #[allow(dead_code)]
     conv_dim: usize,
+    #[allow(dead_code)]
     kernel_size: usize,
 }
 
@@ -92,6 +97,7 @@ impl DeltaNetState {
     }
 
     /// Get mutable slice for head h's S matrix [key_dim × value_dim].
+    #[allow(dead_code)]
     fn s_head_mut(&mut self, h: usize) -> &mut [f32] {
         let size = self.key_dim * self.value_dim;
         let offset = h * size;
@@ -99,6 +105,7 @@ impl DeltaNetState {
     }
 
     /// Get slice for head h's S matrix [key_dim × value_dim].
+    #[allow(dead_code)]
     fn s_head(&self, h: usize) -> &[f32] {
         let size = self.key_dim * self.value_dim;
         let offset = h * size;
@@ -291,50 +298,67 @@ impl GatedDeltaNet {
             beta[h] = sigmoid(b_proj[h]);
         }
 
-        // 5. Per-value-head recurrence and output. Each value head h_v shares its
-        // q/k with key head h_k = h_v / group_size.
+        // 5. Per-value-head recurrence and output fused into 2 passes over S
+        // (down from 4) and parallelized across value heads.
         let mut output_heads = vec![0.0f32; z_dim];
-        let mut err = vec![0.0f32; self.value_dim];
+        let key_dim = self.key_dim;
+        let value_dim = self.value_dim;
+        let head_elems = key_dim * value_dim;
 
-        for h_v in 0..self.num_value_heads {
+        let run_head = |h_v: usize, s: &mut [f32], o_h: &mut [f32]| {
             let h_k = h_v / group_size;
-            let q_h = &q_data[h_k * self.key_dim..(h_k + 1) * self.key_dim];
-            let k_h = &k_data[h_k * self.key_dim..(h_k + 1) * self.key_dim];
-            let v_h = &v_data[h_v * self.value_dim..(h_v + 1) * self.value_dim];
-
-            let s = state.s_head_mut(h_v);
-
+            let q_h = &q_data[h_k * key_dim..(h_k + 1) * key_dim];
+            let k_h = &k_data[h_k * key_dim..(h_k + 1) * key_dim];
+            let v_h = &v_data[h_v * value_dim..(h_v + 1) * value_dim];
             let a = alpha[h_v];
-            for val in s.iter_mut() {
-                *val *= a;
-            }
-
-            err.copy_from_slice(v_h);
-            for i in 0..self.key_dim {
-                let k_i = k_h[i];
-                let s_row = &s[i * self.value_dim..(i + 1) * self.value_dim];
-                for j in 0..self.value_dim {
-                    err[j] -= s_row[j] * k_i;
-                }
-            }
-
             let b = beta[h_v];
-            for i in 0..self.key_dim {
-                let bk = b * k_h[i];
-                let s_row = &mut s[i * self.value_dim..(i + 1) * self.value_dim];
-                for j in 0..self.value_dim {
-                    s_row[j] += bk * err[j];
+
+            // Pass 1: decay S *= a and compute err = v - S^T k in one sweep.
+            let mut err = vec![0.0f32; value_dim];
+            err.copy_from_slice(v_h);
+            for i in 0..key_dim {
+                let k_i = k_h[i];
+                let s_row = &mut s[i * value_dim..(i + 1) * value_dim];
+                for j in 0..value_dim {
+                    let sv = s_row[j] * a;
+                    s_row[j] = sv;
+                    err[j] -= sv * k_i;
                 }
             }
 
-            let o_h = &mut output_heads[h_v * self.value_dim..(h_v + 1) * self.value_dim];
+            // Pass 2: rank-1 delta update S += (b * k) * err^T and query o = S^T q in one sweep.
             o_h.fill(0.0);
-            for i in 0..self.key_dim {
+            for i in 0..key_dim {
+                let bk = b * k_h[i];
                 let q_i = q_h[i];
-                let s_row = &s[i * self.value_dim..(i + 1) * self.value_dim];
-                for j in 0..self.value_dim {
-                    o_h[j] += s_row[j] * q_i;
+                let s_row = &mut s[i * value_dim..(i + 1) * value_dim];
+                for j in 0..value_dim {
+                    let sv = s_row[j] + bk * err[j];
+                    s_row[j] = sv;
+                    o_h[j] += sv * q_i;
                 }
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            state
+                .ssm_state
+                .par_chunks_mut(head_elems)
+                .zip(output_heads.par_chunks_mut(value_dim))
+                .enumerate()
+                .for_each(|(h_v, (s, o_h))| run_head(h_v, s, o_h));
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            for (h_v, (s, o_h)) in state
+                .ssm_state
+                .chunks_mut(head_elems)
+                .zip(output_heads.chunks_mut(value_dim))
+                .enumerate()
+            {
+                run_head(h_v, s, o_h);
             }
         }
 

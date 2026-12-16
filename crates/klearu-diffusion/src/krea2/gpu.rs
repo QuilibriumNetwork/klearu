@@ -24,13 +24,13 @@ use metal::Buffer;
 use super::config::Krea2Config;
 use super::model::{check_inventory, get_checked, image_positions, Rope, TimeEmbed};
 use crate::metal_backend::{
-    bias_add_f16_gpu, blit_copy_f16, eadd_f16_gpu, emul_f16_gpu, final_modulate_f16_gpu,
-    flash_attention_best_f16_gpu, flash_attention_masked_f16_gpu, gate_rows_f16_gpu, gelu_f16_gpu, gqa_repeat_f16_gpu,
-    modulate_rows_f16_gpu, permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu,
-    rms_norm_wf32_f16_gpu, rope_pairs_f16_gpu, sgemm_f16_buf, sgemm_f16_buf_with_offsets,
-    sigmoid_gate_f16_gpu,
-    silu_f16_gpu, transpose_outer_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer,
-    upload_f32_buffer, zero_buffer_gpu, zero_range_gpu, GpuDtype, GpuTensor, ModLayout,
+    begin_batch, bias_add_f16_gpu, blit_copy_f16, eadd_f16_gpu, final_modulate_f16_gpu,
+    flash_attention_best_f16_gpu, flash_attention_gqa_f16_gpu, gate_rows_add_f16_gpu,
+    gelu_f16_gpu, gqa_repeat_f16_gpu, modulate_rows_f16_gpu, permute_hl_to_lh_f16_gpu,
+    permute_lh_to_hl_f16_gpu, rms_norm_wf32_f16_gpu, rope_pairs_f16_gpu, scoped_f32_sgemm,
+    sgemm_f16_buf, sgemm_f16_buf_with_offsets, sigmoid_gate_f16_gpu, swiglu_f16_gpu,
+    transpose_outer_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer, upload_f32_buffer,
+    zero_range_gpu, AttentionMask, GpuDtype, GpuTensor, ModLayout,
 };
 use crate::wan::gpu::prof;
 use crate::weight::loader::ComponentTensors;
@@ -130,13 +130,13 @@ impl GpuLinear {
         let name = format!("{p}.weight");
         expect_numel(comp, &name, in_f * out_f)?;
         let raw = comp.get_bf16(&name)?;
-        let src = GpuTensor {
-            buffer: upload_bf16_bytes(&raw),
-            shape: vec![out_f, in_f],
-            dtype: GpuDtype::F16,
-        };
+        let src = GpuTensor::from_buffer(
+            upload_bf16_bytes(&raw),
+            vec![out_f, in_f],
+            GpuDtype::F16,
+        );
         drop(raw);
-        let weight = transpose_outer_f16_gpu(&src, out_f, in_f, 1).buffer;
+        let weight = transpose_outer_f16_gpu(&src, out_f, in_f, 1).into_buffer();
         let bias = if bias {
             let name = format!("{p}.bias");
             expect_numel(comp, &name, out_f)?;
@@ -314,63 +314,68 @@ impl GpuAttention {
 
         prof::phase("attn.permute_gqa");
         let qh = permute_lh_to_hl_f16_gpu(&q, groups, seq, h, dh);
-        let kv_heads = |k: &GpuTensor, v: &GpuTensor, l: usize| -> (GpuTensor, GpuTensor) {
-            let kh0 = permute_lh_to_hl_f16_gpu(k, groups, l, kvh, dh);
-            let vh0 = permute_lh_to_hl_f16_gpu(v, groups, l, kvh, dh);
-            if h == kvh {
-                return (kh0, vh0);
-            }
-            // Query head i reads kv head i / (h / kvh) — repeat_interleave.
-            let mut kh = GpuTensor::new_f16(vec![groups * h * l * dh]);
-            let mut vh = GpuTensor::new_f16(vec![groups * h * l * dh]);
-            gqa_repeat_f16_gpu(&kh0, &mut kh, h / kvh, l * dh);
-            gqa_repeat_f16_gpu(&vh0, &mut vh, h / kvh, l * dh);
-            (kh, vh)
-        };
-        let (kh, vh) = kv_heads(&k, &v, seq);
+        let kh0 = permute_lh_to_hl_f16_gpu(&k, groups, seq, kvh, dh);
+        let vh0 = permute_lh_to_hl_f16_gpu(&v, groups, seq, kvh, dh);
         let mut oh = GpuTensor::new_f16(vec![groups * h * seq * dh]);
         let scale = 1.0 / (dh as f32).sqrt();
         prof::phase("attn.flash");
-        // Flash, not MPSGraph SDPA: MPSGraph was ~40% faster on attention
-        // alone at 1024² but only ~5% on the whole forward, and its O(L²)
-        // scores (~55 GB at 2048²) do not fit this machine.
-        let attend = |qh: &GpuTensor, kh: &GpuTensor, vh: &GpuTensor, oh: &mut GpuTensor, nh: usize| {
-            if seq_kv == seq {
-                flash_attention_best_f16_gpu(qh, kh, vh, oh, groups, nh, seq, seq, dh, scale);
-                true
-            } else {
-                flash_attention_masked_f16_gpu(qh, kh, vh, oh, groups, nh, seq, seq, seq_kv, dh, scale)
-            }
-        };
-        // Heads per dispatch. Each dispatch is its own command buffer, and one
-        // over all 48 heads at 2048² is ~6.6 TFLOP — seconds on the GPU,
-        // which is the regime where macOS kills command buffers. At 1024² the
-        // whole thing fits one call.
-        let per_head = 4.0 * seq as f64 * seq as f64 * dh as f64;
+
+        // Native GQA FlashAttention (~4.3 TF/s, zero gqa_repeat, handles ragged seq_kv).
+        let n_rep = h / kvh;
+        let per_head = 4.0 * seq as f64 * seq_kv as f64 * dh as f64;
         let hpc = ((attn_flops_per_call() / per_head) as usize).clamp(1, h);
-        let ok = if groups == 1 && hpc < h {
+        let gqa_ok = if groups == 1 && hpc < h {
+            // Chunk by KV head groups (or sub-groups within one KV head) so native GQA stays exact.
+            let step = if hpc >= n_rep { (hpc / n_rep) * n_rep } else { hpc };
             let mut all = true;
-            for h0 in (0..h).step_by(hpc) {
-                let hn = hpc.min(h - h0);
-                let slice = |t: &GpuTensor| {
-                    let out = GpuTensor::new_f16(vec![hn * seq * dh]);
-                    blit_copy_f16(&t.buffer, h0 * seq * dh, &out.buffer, 0, hn * seq * dh);
+            let mut h0 = 0;
+            while h0 < h {
+                let hn = if hpc >= n_rep {
+                    step.min(h - h0)
+                } else {
+                    // Stay within a single KV head when step < n_rep.
+                    let kv_end = (h0 / n_rep + 1) * n_rep;
+                    step.min(kv_end - h0).min(h - h0)
+                };
+                let kv0 = h0 / n_rep;
+                let kvn = (hn / n_rep).max(1);
+                let slice_h = |t: &GpuTensor, start: usize, cnt: usize| {
+                    let out = GpuTensor::new_f16(vec![cnt * seq * dh]);
+                    blit_copy_f16(&t.buffer, start * seq * dh, &out.buffer, 0, cnt * seq * dh);
                     out
                 };
-                let (qs, ks, vs) = (slice(&qh), slice(&kh), slice(&vh));
+                let qs = slice_h(&qh, h0, hn);
+                let ks = slice_h(&kh0, kv0, kvn);
+                let vs = slice_h(&vh0, kv0, kvn);
                 let mut os = GpuTensor::new_f16(vec![hn * seq * dh]);
-                all &= attend(&qs, &ks, &vs, &mut os, hn);
+                if !flash_attention_gqa_f16_gpu(
+                    &qs, &ks, &vs, &mut os, 1, hn, kvn, seq, seq, seq_kv, dh, scale, AttentionMask::None,
+                ) {
+                    all = false;
+                    break;
+                }
                 blit_copy_f16(&os.buffer, 0, &oh.buffer, h0 * seq * dh, hn * seq * dh);
+                h0 += hn;
             }
             all
         } else {
-            attend(&qh, &kh, &vh, &mut oh, h)
+            flash_attention_gqa_f16_gpu(
+                &qh, &kh0, &vh0, &mut oh, groups, h, kvh, seq, seq, seq_kv, dh, scale, AttentionMask::None,
+            )
         };
-        if !ok {
-            // No register kernel for this shape (small test configs, or a
-            // stride that is not a multiple of 8): attend over just the real
-            // keys with the general kernel.
-            let (kh, vh) = kv_heads(&k, &v, seq_kv);
+        if !gqa_ok {
+            // Fallback for tiny test head_dims (e.g. dh = 8, 16) not in {32, 64, 96, 128}.
+            let kh_small = permute_lh_to_hl_f16_gpu(&k, groups, seq_kv, kvh, dh);
+            let vh_small = permute_lh_to_hl_f16_gpu(&v, groups, seq_kv, kvh, dh);
+            let (kh, vh) = if h == kvh {
+                (kh_small, vh_small)
+            } else {
+                let mut kh = GpuTensor::new_f16(vec![groups * h * seq_kv * dh]);
+                let mut vh = GpuTensor::new_f16(vec![groups * h * seq_kv * dh]);
+                gqa_repeat_f16_gpu(&kh_small, &mut kh, n_rep, seq_kv * dh);
+                gqa_repeat_f16_gpu(&vh_small, &mut vh, n_rep, seq_kv * dh);
+                (kh, vh)
+            };
             flash_attention_best_f16_gpu(&qh, &kh, &vh, &mut oh, groups, h, seq, seq_kv, dh, scale);
         }
 
@@ -410,8 +415,7 @@ impl GpuSwiGlu {
         mag::probe("ff.gate", &g, g.elements());
         mag::probe("ff.up", &u, u.elements());
         prof::phase("ffn.silu_mul");
-        silu_f16_gpu(&mut g);
-        emul_f16_gpu(&mut g, &u);
+        swiglu_f16_gpu(&mut g, &u);
         mag::probe("ff.mid", &g, g.elements());
         prof::phase("ffn.down_matmul");
         let out = self.down.forward(&g, rows);
@@ -493,19 +497,17 @@ impl GpuBlock {
         let mut h = x.clone_data();
         self.norm1.forward(&mut h, rows);
         modulate_rows_f16_gpu(&mut h, &self.table, temb_mod, rows, d, lay, 0, 1);
-        let mut a = self.attn.forward(&h, 1, rows, n_kv, Some(rope));
+        let a = self.attn.forward(&h, 1, rows, n_kv, Some(rope));
         prof::phase("block.gate_add");
-        gate_rows_f16_gpu(&mut a, &self.table, temb_mod, rows, d, lay, 2);
-        eadd_f16_gpu(x, &a);
+        gate_rows_add_f16_gpu(x, &a, &self.table, temb_mod, rows, d, lay, 2);
 
         prof::phase("block.norm_mod");
         let mut h = x.clone_data();
         self.norm2.forward(&mut h, rows);
         modulate_rows_f16_gpu(&mut h, &self.table, temb_mod, rows, d, lay, 3, 4);
-        let mut f = self.ff.forward(&h, rows);
+        let f = self.ff.forward(&h, rows);
         prof::phase("block.gate_add");
-        gate_rows_f16_gpu(&mut f, &self.table, temb_mod, rows, d, lay, 5);
-        eadd_f16_gpu(x, &f);
+        gate_rows_add_f16_gpu(x, &f, &self.table, temb_mod, rows, d, lay, 5);
     }
 }
 
@@ -696,25 +698,22 @@ impl GpuKrea2Transformer {
         let rows = ctx.rows();
         assert_eq!(img.len(), n_img * cfg.in_channels, "image tokens do not match the context grid");
 
-        // Diagnostic: `KLEARU_KREA2_F32_SGEMM=1` runs the MPS matmuls through
-        // the f32 scratch path instead of f16.
+        // Diagnostic: `KLEARU_KREA2_F32_SGEMM=1` runs the matmuls through the
+        // full f32-range bf16 MMA kernel instead of half-MMA bf16.
         let f32_sgemm = std::env::var_os("KLEARU_KREA2_F32_SGEMM").is_some();
-        crate::metal_backend::set_use_f32_sgemm(f32_sgemm);
-        // Unfenced, a chain of matmuls at the 6144x16384 FFN shape can still
-        // garble a block of rows (see `set_mps_barrier`); fenced, it never has.
-        let barrier = crate::metal_backend::set_mps_barrier(true);
+        let _f32_guard = scoped_f32_sgemm(f32_sgemm);
 
         let (temb, temb_mod) = self.time.forward(t);
         let temb_buf = upload_f32_as_f16_buffer(&temb);
         let mod_buf = upload_f32_as_f16_buffer(&temb_mod);
 
         let img_g = GpuTensor::upload_f32_as_f16(vec![n_img, cfg.in_channels], img);
+        begin_batch();
         let img_tok = self.img_in.forward(&img_g, n_img);
         let mut x = GpuTensor::new_f16(vec![rows, d]);
         if ctx.n_pad > 0 {
-            // Padding rows are never keys and never read back, but they are
-            // normalised like every other row; zeros keep them finite.
-            zero_buffer_gpu(&x.buffer, rows * d * 2);
+            // Zero only the padding tail (n_img + n_txt are overwritten right below).
+            zero_range_gpu(&x.buffer, n_kv * d * 2, ctx.n_pad * d * 2);
         }
         blit_copy_f16(&img_tok.buffer, 0, &x.buffer, 0, n_img * d);
         blit_copy_f16(&ctx.txt.buffer, 0, &x.buffer, n_img * d, ctx.n_txt * d);
@@ -729,13 +728,12 @@ impl GpuKrea2Transformer {
         mag::report();
 
         prof::phase("tail");
-        self.final_norm.forward(&mut x, rows);
-        final_modulate_f16_gpu(&mut x, &self.final_table, &temb_buf, rows, d, ModLayout::PerSample);
+        // Only the first `n_img` rows are unembedded — skip norm/mod on text+pad tail.
+        self.final_norm.forward(&mut x, n_img);
+        final_modulate_f16_gpu(&mut x, &self.final_table, &temb_buf, n_img, d, ModLayout::PerSample);
         let out = self.final_linear.forward(&x, n_img).download_to_f32();
         prof::phase("tail");
         prof::report();
-        crate::metal_backend::set_use_f32_sgemm(false);
-        crate::metal_backend::set_mps_barrier(barrier);
         out
     }
 }

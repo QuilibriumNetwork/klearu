@@ -24,11 +24,13 @@
 use metal::Buffer;
 
 use crate::metal_backend::{
-    add_shifted_f16_gpu, bias_add_f16_gpu, blit_copy_f16, dup_up_3d_f16_gpu, eadd_f16_gpu,
-    interleave_time_f16_gpu, mpsgraph_conv2d, mpsgraph_conv2d_half, nearest_upsample_2x_f16_gpu,
-    extract_frame_pc_f16_gpu, insert_frame_pc_f16_gpu, rms_norm_channels_f16_gpu,
-    sgemm_f16_a_btrans_buf, sgemm_f16_buf, silu_f16_gpu, softmax_rows_scaled_f16_gpu,
-    transpose_outer_f16_gpu, upload_f32_as_half_buffer, upload_f32_as_f16_buffer, zero_buffer_gpu, GpuTensor,
+    add_shifted_f16_gpu, bias_add_f16_gpu, blit_copy_f16, concat_time_u16_gpu, dup_up_3d_f16_gpu,
+    eadd_f16_gpu, extract_frame_pc_f16_gpu, insert_frame_pc_f16_gpu, interleave_time_f16_gpu,
+    nearest_upsample_2x_f16_gpu, release_pool_buffer, rms_norm_channels_f16_gpu,
+    rms_norm_channels_silu_f16_gpu_inplace, rms_norm_channels_silu_f16_gpu_out, scoped_f32_sgemm,
+    scoped_use_f32_conv, sgemm_f16_a_btrans_buf, sgemm_f16_buf, silu_f16_gpu,
+    softmax_rows_scaled_f16_gpu, tail_frames_u16_gpu, transpose_outer_f16_gpu, zero_buffer_gpu,
+    GpuTensor, MetalFlagGuard,
 };
 
 use super::blocks::{Resample, ResampleMode};
@@ -282,11 +284,11 @@ impl GpuCausalConv3d {
                 self.out_c, self.kh, self.kw,
                 self.stride_hw, self.pad_hw,
             );
-            let mut out = GpuTensor {
-                buffer: y,
-                shape: vec![self.out_c, 1, h_out, w_out],
-                dtype: decoder_dtype(),
-            };
+            let mut out = GpuTensor::from_pooled_buffer(
+                y,
+                vec![self.out_c, 1, h_out, w_out],
+                decoder_dtype(),
+            );
             if let Some(b) = &self.bias {
                 bias_add_f16_gpu(&mut out, b, h_out * w_out, self.out_c);
             }
@@ -323,9 +325,7 @@ impl GpuCausalConv3d {
         zero_buffer_gpu(&acc.buffer, acc.elements() * 2);
         let frame_out = self.out_c * h_out * w_out;
 
-        // Input frame `s` feeds output frame `(s + left - a) / stride_t`, and
-        // only when that divides exactly — with stride 1 every frame lands,
-        // with stride 2 every other one does.
+        let frame_in_pad = self.in_c * h_pad * w_pad;
         let lands = |s: usize, a: usize| -> Option<usize> {
             let shifted = s as isize + left as isize - a as isize;
             if shifted < 0 || shifted % self.stride_t as isize != 0 {
@@ -335,27 +335,70 @@ impl GpuCausalConv3d {
             (dst < t_out).then_some(dst)
         };
         for (a, tap) in self.taps.iter().enumerate() {
-            // A tap none of whose frames land contributes nothing; skip its
-            // convolution rather than compute and discard it.
-            if !(0..eff_t).any(|s| lands(s, a).is_some()) {
-                continue;
-            }
-            let (y, _, _) = mpsgraph_conv2d_dyn(
-                &input.buffer,
-                tap,
-                self.tap_ids[a],
-                eff_t, self.in_c, h_pad, w_pad,
-                self.out_c, self.kh, self.kw,
-                self.stride_hw, self.pad_hw,
-            );
-            for s in 0..eff_t {
-                let Some(dst) = lands(s, a) else { continue };
+            if self.stride_t == 1 {
+                // For stride_t == 1, the input frames that land for tap `a` form
+                // a single contiguous slice `s_start..s_end`, avoiding 33%–67%
+                // wasted conv2d FLOPs and reusing smaller `N = s_end - s_start`
+                // MPSGraph conv plans (e.g. N=1 in steady-state video decode).
+                let s_start = a.saturating_sub(left);
+                let s_end = (t_out + a).saturating_sub(left).min(eff_t);
+                if s_start >= s_end {
+                    continue;
+                }
+                let n_frames = s_end - s_start;
+                let dst_start = s_start + left - a;
+                let slice_opt = if n_frames == eff_t {
+                    None
+                } else {
+                    let sl = new_decoder_tensor(vec![n_frames, self.in_c, h_pad, w_pad]);
+                    blit_copy_f16(
+                        &input.buffer, s_start * frame_in_pad,
+                        &sl.buffer, 0,
+                        n_frames * frame_in_pad,
+                    );
+                    Some(sl)
+                };
+                let conv_in_buf = slice_opt.as_ref().map_or(&input.buffer, |sl| &sl.buffer);
+                let (y, _, _) = mpsgraph_conv2d_dyn(
+                    conv_in_buf,
+                    tap,
+                    self.tap_ids[a],
+                    n_frames, self.in_c, h_pad, w_pad,
+                    self.out_c, self.kh, self.kw,
+                    self.stride_hw, self.pad_hw,
+                );
                 add_shifted_f16_gpu(
-                    &acc.buffer, dst * frame_out,
-                    &y, s * frame_out,
-                    frame_out,
+                    &acc.buffer, dst_start * frame_out,
+                    &y, 0,
+                    n_frames * frame_out,
                     acc.dtype,
                 );
+                release_pool_buffer(y);
+                drop(slice_opt);
+            } else {
+                // A tap none of whose frames land contributes nothing; skip its
+                // convolution rather than compute and discard it.
+                if !(0..eff_t).any(|s| lands(s, a).is_some()) {
+                    continue;
+                }
+                let (y, _, _) = mpsgraph_conv2d_dyn(
+                    &input.buffer,
+                    tap,
+                    self.tap_ids[a],
+                    eff_t, self.in_c, h_pad, w_pad,
+                    self.out_c, self.kh, self.kw,
+                    self.stride_hw, self.pad_hw,
+                );
+                for s in 0..eff_t {
+                    let Some(dst) = lands(s, a) else { continue };
+                    add_shifted_f16_gpu(
+                        &acc.buffer, dst * frame_out,
+                        &y, s * frame_out,
+                        frame_out,
+                        acc.dtype,
+                    );
+                }
+                release_pool_buffer(y);
             }
         }
 
@@ -404,22 +447,20 @@ impl GpuResidualBlock {
         w: usize,
         caches: Option<(&GpuTensor, &GpuTensor)>,
     ) -> GpuTensor {
-        let residual = match &self.shortcut {
-            Some(sc) => sc.forward(x, t, h, w).0,
-            None => x.clone_data(),
-        };
-
-        let mut y = x.clone_data();
-        self.norm1.forward(&mut y, t, h, w);
-        silu_f16_gpu(&mut y);
+        let y = rms_norm_channels_silu_f16_gpu_out(x, &self.norm1.gamma, self.norm1.channels, t * h * w);
         let (mut y, t1, h1, w1) =
             self.conv1.forward_cached(&y, t, h, w, caches.map(|c| c.0));
 
-        self.norm2.forward(&mut y, t1, h1, w1);
-        silu_f16_gpu(&mut y);
+        rms_norm_channels_silu_f16_gpu_inplace(&mut y, &self.norm2.gamma, self.norm2.channels, t1 * h1 * w1);
         let (mut y, ..) = self.conv2.forward_cached(&y, t1, h1, w1, caches.map(|c| c.1));
 
-        eadd_f16_gpu(&mut y, &residual);
+        match &self.shortcut {
+            Some(sc) => {
+                let residual = sc.forward(x, t, h, w).0;
+                eadd_f16_gpu(&mut y, &residual);
+            }
+            None => eadd_f16_gpu(&mut y, x),
+        }
         y
     }
 
@@ -433,21 +474,19 @@ impl GpuResidualBlock {
         w: usize,
         cache: &mut GpuFeatCache,
     ) -> (GpuTensor, usize, usize, usize) {
-        let residual = match &self.shortcut {
-            Some(sc) => sc.forward(x, t, h, w).0,
-            None => x.clone_data(),
-        };
-
-        let mut y = x.clone_data();
-        self.norm1.forward(&mut y, t, h, w);
-        silu_f16_gpu(&mut y);
+        let y = rms_norm_channels_silu_f16_gpu_out(x, &self.norm1.gamma, self.norm1.channels, t * h * w);
         let (mut y, t1, h1, w1) = self.conv1.forward_slot(&y, t, h, w, cache);
 
-        self.norm2.forward(&mut y, t1, h1, w1);
-        silu_f16_gpu(&mut y);
+        rms_norm_channels_silu_f16_gpu_inplace(&mut y, &self.norm2.gamma, self.norm2.channels, t1 * h1 * w1);
         let (mut y, t2, h2, w2) = self.conv2.forward_slot(&y, t1, h1, w1, cache);
 
-        eadd_f16_gpu(&mut y, &residual);
+        match &self.shortcut {
+            Some(sc) => {
+                let residual = sc.forward(x, t, h, w).0;
+                eadd_f16_gpu(&mut y, &residual);
+            }
+            None => eadd_f16_gpu(&mut y, x),
+        }
         (y, t2, h2, w2)
     }
 }
@@ -579,16 +618,11 @@ impl GpuCausalConv3d {
     }
 }
 
-/// Concatenate two `[C, *, P]` volumes along time.
+/// Concatenate two `[C, *, P]` volumes along time in a single GPU dispatch.
 fn concat_time_gpu(
     a: &GpuTensor, at: usize, b: &GpuTensor, bt: usize, c: usize, p: usize,
 ) -> GpuTensor {
-    let out = new_decoder_tensor(vec![c, at + bt, p]);
-    for ci in 0..c {
-        blit_copy_f16(&a.buffer, ci * at * p, &out.buffer, ci * (at + bt) * p, at * p);
-        blit_copy_f16(&b.buffer, ci * bt * p, &out.buffer, (ci * (at + bt) + at) * p, bt * p);
-    }
-    out
+    concat_time_u16_gpu(a, at, b, bt, c, p)
 }
 
 /// Spatial resample plus, for the 3d modes, a temporal convolution.
@@ -660,7 +694,7 @@ impl GpuResample {
             return (y, yt, yh, yw);
         }
 
-        let mut cur = x.clone_data();
+        let mut cur_owned: Option<GpuTensor> = None;
         let mut cur_t = t;
 
         if self.mode == ResampleMode::Upsample3d {
@@ -674,15 +708,35 @@ impl GpuResample {
                         GpuSlot::Frames { data, .. } => Some(data),
                         _ => None,
                     };
-                    let cache_x = tail_frames_gpu(x, self.dim, t, h * w, super::CACHE_T);
+                    // Mirror `blocks::Resample::forward`: when this chunk has
+                    // fewer than 2 frames, backfill the cache slot from the
+                    // previous slot (or zeros after `Rep`) so frames `ti >= 3`
+                    // preserve their 2-frame causal history.
+                    let mut cache_x = tail_frames_gpu(x, self.dim, t, h * w, super::CACHE_T);
+                    let mut cache_t = super::CACHE_T.min(t);
+                    if cache_t < 2 {
+                        match &slot {
+                            GpuSlot::Frames { data, t: pt } => {
+                                let last = tail_frames_gpu(data, self.dim, *pt, h * w, 1);
+                                cache_x = concat_time_gpu(&last, 1, &cache_x, cache_t, self.dim, h * w);
+                                cache_t += 1;
+                            }
+                            GpuSlot::Rep => {
+                                let z = new_decoder_tensor(vec![self.dim, cache_t, h * w]);
+                                zero_buffer_gpu(&z.buffer, z.elements() * 2);
+                                cache_x = concat_time_gpu(&z, cache_t, &cache_x, cache_t, self.dim, h * w);
+                                cache_t *= 2;
+                            }
+                            GpuSlot::Empty => {}
+                        }
+                    }
                     let (conv_out, ct, ..) =
-                        tc.forward_cached(&cur, cur_t, h, w, prev);
+                        tc.forward_cached(x, cur_t, h, w, prev);
                     // [2c, t] -> [c, 2t]: the channel halves interleave into
                     // consecutive frames.
-                    cur = interleave_time_f16_gpu(&conv_out, self.dim, ct, h * w);
+                    cur_owned = Some(interleave_time_f16_gpu(&conv_out, self.dim, ct, h * w));
                     cur_t = ct * 2;
-                    cache.slots[i] =
-                        GpuSlot::Frames { data: cache_x, t: super::CACHE_T.min(t) };
+                    cache.slots[i] = GpuSlot::Frames { data: cache_x, t: cache_t };
                 }
             }
         }
@@ -690,23 +744,16 @@ impl GpuResample {
         // Spatial 2x nearest, then the per-frame conv. The volume is [C, T, P]
         // and the upsample is purely spatial, so each (c, t) plane is
         // independent — pass C*T planes.
-        let up = nearest_upsample_2x_f16_gpu(&cur, 1, self.dim * cur_t, h, w);
+        let cur_ref = cur_owned.as_ref().unwrap_or(x);
+        let up = nearest_upsample_2x_f16_gpu(cur_ref, 1, self.dim * cur_t, h, w);
+        drop(cur_owned);
         self.conv.forward(&up, cur_t, h * 2, w * 2)
     }
 }
 
-/// The last `n` frames of a `[C, T, P]` volume, as a fresh tensor.
+/// The last `n` frames of a `[C, T, P]` volume, in a single GPU dispatch.
 fn tail_frames_gpu(x: &GpuTensor, c: usize, t: usize, p: usize, n: usize) -> GpuTensor {
-    let n = n.min(t);
-    let out = new_decoder_tensor(vec![c, n, p]);
-    for ci in 0..c {
-        blit_copy_f16(
-            &x.buffer, (ci * t + (t - n)) * p,
-            &out.buffer, ci * n * p,
-            n * p,
-        );
-    }
-    out
+    tail_frames_u16_gpu(x, c, t, p, n)
 }
 
 /// `DupUp3D` shortcut on the GPU.
@@ -829,9 +876,12 @@ impl GpuAttentionBlock {
                     let r0 = if last { p - rows } else { start };
                     blit_copy_f16(&qb.buffer, r0 * d, &qc.buffer, 0, rows * d);
                     sgemm_f16_a_btrans_buf(&sc.buffer, &qc.buffer, &kb.buffer, rows, p, d);
+                    static VAE_PROBE_BLOCK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let probe_block = *VAE_PROBE_BLOCK
+                        .get_or_init(|| std::env::var_os("KLEARU_VAE_PROBE").is_some());
                     let bad_rows = |what: &str, g: &GpuTensor, n: usize| {
                         // `KLEARU_VAE_PROBE=1`: rows of this block that came out non-finite.
-                        if std::env::var_os("KLEARU_VAE_PROBE").is_none() {
+                        if !probe_block {
                             return;
                         }
                         let v = g.download_to_f32();
@@ -923,14 +973,15 @@ impl GpuResidualUpBlock {
         cache: &mut GpuFeatCache,
         first_chunk: bool,
     ) -> (GpuTensor, usize, usize, usize) {
-        let (mut y, mut yt, mut yh, mut yw) = (x.clone_data(), t, h, w);
-        for r in &self.resnets {
-            let (o, ot, oh, ow) = r.forward_slot(&y, yt, yh, yw, cache);
-            y = o;
-            yt = ot;
-            yh = oh;
-            yw = ow;
-        }
+        let (mut y, mut yt, mut yh, mut yw) = if let Some((first, rest)) = self.resnets.split_first() {
+            let mut cur = first.forward_slot(x, t, h, w, cache);
+            for r in rest {
+                cur = r.forward_slot(&cur.0, cur.1, cur.2, cur.3, cache);
+            }
+            cur
+        } else {
+            (x.clone_data(), t, h, w)
+        };
         if let Some(u) = &self.upsampler {
             let (o, ot, oh, ow) = u.forward(&y, yt, yh, yw, cache);
             y = o;
@@ -989,17 +1040,25 @@ impl GpuResidualDownBlock {
         w: usize,
         cache: &mut GpuFeatCache,
     ) -> (GpuTensor, usize, usize, usize) {
-        let (mut y, mut yt, mut yh, mut yw) = (x.clone_data(), t, h, w);
-        for (i, r) in self.resnets.iter().enumerate() {
-            let (o, ot, oh, ow) = r.forward_slot(&y, yt, yh, yw, cache);
-            y = o;
-            yt = ot;
-            yh = oh;
-            yw = ow;
-            if let Some(a) = self.attentions.get(i) {
+        let (mut y, mut yt, mut yh, mut yw) = if let Some((first, rest)) = self.resnets.split_first() {
+            let (mut y, mut yt, mut yh, mut yw) = first.forward_slot(x, t, h, w, cache);
+            if let Some(a) = self.attentions.first() {
                 y = a.forward(&y, yt, yh, yw);
             }
-        }
+            for (i, r) in rest.iter().enumerate() {
+                let (o, ot, oh, ow) = r.forward_slot(&y, yt, yh, yw, cache);
+                y = o;
+                yt = ot;
+                yh = oh;
+                yw = ow;
+                if let Some(a) = self.attentions.get(i + 1) {
+                    y = a.forward(&y, yt, yh, yw);
+                }
+            }
+            (y, yt, yh, yw)
+        } else {
+            (x.clone_data(), t, h, w)
+        };
         if let Some(d) = &self.downsampler {
             let (o, ot, oh, ow) = d.forward(&y, yt, yh, yw, cache);
             y = o;
@@ -1103,8 +1162,7 @@ impl GpuEncoder3d {
             m = resnet.forward_slot(&m, yt, yh, yw, cache).0;
         }
 
-        self.norm_out.forward(&mut m, yt, yh, yw);
-        silu_f16_gpu(&mut m);
+        rms_norm_channels_silu_f16_gpu_inplace(&mut m, &self.norm_out.gamma, self.norm_out.channels, yt * yh * yw);
         let (feat, ft, fh, fw) = self.conv_out.forward_slot(&m, yt, yh, yw, cache);
         // `quant_conv` has no temporal padding, so it takes no cache slot.
         self.quant_conv.forward(&feat, ft, fh, fw)
@@ -1159,11 +1217,11 @@ impl GpuDecoder3d {
         // `decode_all` without those flushes scores 0.99990. If synchronising
         // recovers the accuracy, the residue is an ordering bug rather than
         // arithmetic.
-        let sync = std::env::var_os("KLEARU_VAE_SYNC").is_some();
+        static VAE_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static VAE_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sync = *VAE_SYNC.get_or_init(|| std::env::var_os("KLEARU_VAE_SYNC").is_some());
         let sync_pt = || if sync { crate::metal_backend::flush() };
-        // `KLEARU_VAE_PROBE=1`: after each stage, its non-finite count, peak
-        // magnitude and first bad row — to find where a decode goes bad.
-        let probe = std::env::var_os("KLEARU_VAE_PROBE").is_some();
+        let probe = *VAE_PROBE.get_or_init(|| std::env::var_os("KLEARU_VAE_PROBE").is_some());
         let probe_pt = |what: &str, g: &GpuTensor, xh: usize, xw: usize| {
             if !probe {
                 return;
@@ -1205,46 +1263,26 @@ impl GpuDecoder3d {
             probe_pt(&format!("up_block{i}"), &x, xh, xw);
         }
 
-        self.norm_out.forward(&mut x, xt, xh, xw);
-        silu_f16_gpu(&mut x);
+        rms_norm_channels_silu_f16_gpu_inplace(&mut x, &self.norm_out.gamma, self.norm_out.channels, xt * xh * xw);
         self.conv_out.forward_slot(&x, xt, xh, xw, cache)
     }
 
     /// Full chunked decode of a `[z_dim, T, H, W]` latent, one frame at a
     /// time, matching `WanVae::decode` minus the patchify/clamp tail.
     pub fn decode_all(&self, z: &Vol) -> Vol {
-        // VAE activations run large — the 2D VAE decoder flips this for the
-        // same reason. Without it the sgemm scratch is IEEE f16, whose output
-        // cast clamps at 65504 and loses precision well before that.
-        crate::metal_backend::set_use_f32_sgemm(true);
-        // f32 convolutions are available (`KLEARU_VAE_F32_CONV=1`) but OFF by
-        // default: they were tried against the GPU-vs-diffusers gap and changed
-        // nothing (cos_sim 0.99845 f32 vs 0.99849 f16), for 2x the conv memory
-        // and time. So f16 accumulation over a 3x3x1024 sum is NOT that gap,
-        // however plausible it looked.
-        crate::metal_backend::set_use_f32_conv(
-            std::env::var_os("KLEARU_VAE_F32_CONV").is_some(),
-        );
+        let _scope = VaeGpuScope::enter();
         let mut cache = GpuFeatCache::new(self.convs);
         let mut out: Option<Vol> = None;
-        let report = std::env::var_os("KLEARU_VAE_MEM").is_some();
+        static VAE_MEM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let report = *VAE_MEM.get_or_init(|| std::env::var_os("KLEARU_VAE_MEM").is_some());
         for ti in 0..z.t {
             if report {
                 crate::metal_backend::gpu_memory_report(&format!("vae frame {ti}"));
             }
-            // Drop the pooled scratch from the previous frame before building
-            // this one's. The pool is keyed by exact byte size and never
-            // shrinks on its own; at 704x1280 each frame's conv/sgemm scratch
-            // runs to gigabytes, and the sizes differ enough frame to frame
-            // that nothing gets reused. Measured without this: GPU allocation
-            // climbed 0 -> 7.4 -> 22.9 -> 38.1 GB over four frames and the
-            // process was killed. 49 frames would need 700+ GB.
-            crate::metal_backend::drain_pool();
-            // Release conv graphs not used by the previous frame. Without this
-            // the cache keeps a full set of MPSGraphs for each of the three
-            // batch-size regimes the causal cache produces (frame 0, frame 1,
-            // steady state) — 294 graphs holding full-resolution intermediates.
-            crate::metal_backend::conv_graph_end_generation();
+            if ti > 0 {
+                crate::metal_backend::drain_pool();
+                crate::metal_backend::conv_graph_end_generation();
+            }
             cache.rewind();
             let frame = frame_of(z, ti);
             let (g, gt, gh, gw) =
@@ -1255,8 +1293,6 @@ impl GpuDecoder3d {
                 Some(prev) => Vol::concat_time(&prev, &dec),
             });
         }
-        crate::metal_backend::set_use_f32_sgemm(false);
-        crate::metal_backend::set_use_f32_conv(false);
         out.expect("decode_all: empty latent")
     }
 }
@@ -1265,32 +1301,28 @@ impl GpuDecoder3d {
 // Single-image driver
 // ---------------------------------------------------------------------------
 
-/// Sets the VAE's GPU precision modes for one decode/encode and puts them back
-/// afterwards, the way [`GpuDecoder3d::decode_all`] does around a clip.
-struct VaeGpuScope;
+/// Sets the VAE's GPU precision modes for one decode/encode and restores them
+/// via RAII guards (even on panic).
+pub(crate) struct VaeGpuScope {
+    _f32_sgemm: MetalFlagGuard,
+    _f32_conv: MetalFlagGuard,
+}
 
 impl VaeGpuScope {
-    fn enter() -> Self {
-        // The mid-block attention's matmuls see large activations; with an
-        // f16 sgemm scratch their output cast clamps at 65504. See
-        // `decode_all` for the measurements behind both switches.
-        crate::metal_backend::set_use_f32_sgemm(true);
-        crate::metal_backend::set_use_f32_conv(std::env::var_os("KLEARU_VAE_F32_CONV").is_some());
-        // Start from an empty buffer pool and retire conv graphs that the
-        // previous call did not use, so a run of images at changing sizes
-        // keeps at most two sizes' graphs alive rather than one per size.
+    pub(crate) fn enter() -> Self {
+        static VAE_F32_CONV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let f32_conv = *VAE_F32_CONV
+            .get_or_init(|| std::env::var_os("KLEARU_VAE_F32_CONV").is_some());
+        let _f32_sgemm = scoped_f32_sgemm(true);
+        let _f32_conv = scoped_use_f32_conv(f32_conv);
         crate::metal_backend::drain_pool();
         crate::metal_backend::conv_graph_end_generation();
-        VaeGpuScope
+        VaeGpuScope { _f32_sgemm, _f32_conv }
     }
 }
 
 impl Drop for VaeGpuScope {
     fn drop(&mut self) {
-        crate::metal_backend::set_use_f32_sgemm(false);
-        crate::metal_backend::set_use_f32_conv(false);
-        // Hand the scratch back before whatever runs next (the transformer,
-        // for the next image) allocates its own.
         crate::metal_backend::drain_pool();
     }
 }

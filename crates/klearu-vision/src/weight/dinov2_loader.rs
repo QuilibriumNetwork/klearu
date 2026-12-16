@@ -125,10 +125,22 @@ fn load_block_weight(
     shape: &[usize],
 ) -> Result<()> {
     match suffix {
-        "norm1.weight" | "ls1.gamma" => load_1d_into_vec(&mut block.norm1.weight, data, shape),
+        "norm1.weight" => load_1d_into_vec(&mut block.norm1.weight, data, shape),
         "norm1.bias" => load_1d_into_vec(&mut block.norm1.bias, data, shape),
-        "norm2.weight" | "ls2.gamma" => load_1d_into_vec(&mut block.norm2.weight, data, shape),
+        "ls1.gamma" => {
+            let mut gamma = vec![0.0f32; block.norm1.weight.len()];
+            load_1d_into_vec(&mut gamma, data, shape)?;
+            block.ls1 = Some(crate::layers::LayerScale { gamma });
+            Ok(())
+        }
+        "norm2.weight" => load_1d_into_vec(&mut block.norm2.weight, data, shape),
         "norm2.bias" => load_1d_into_vec(&mut block.norm2.bias, data, shape),
+        "ls2.gamma" => {
+            let mut gamma = vec![0.0f32; block.norm2.weight.len()];
+            load_1d_into_vec(&mut gamma, data, shape)?;
+            block.ls2 = Some(crate::layers::LayerScale { gamma });
+            Ok(())
+        }
         "attn.qkv.weight" => load_2d_into_store(&mut block.attn.qkv.weights, data, shape),
         "attn.qkv.bias" => load_1d_into_vec(&mut block.attn.qkv.bias, data, shape),
         "attn.proj.weight" => load_2d_into_store(&mut block.attn.proj.weights, data, shape),

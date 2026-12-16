@@ -271,12 +271,17 @@ impl WanVae {
     /// Downsample3d's stride-2 temporal conv.
     #[cfg(feature = "metal")]
     pub fn encode_gpu(&self, pixels: &Vol) -> Option<Vol> {
+        let _scope = super::gpu::VaeGpuScope::enter();
         let enc = super::gpu::GpuEncoder3d::from_cpu(&self.encoder, &self.quant_conv);
         let x = patchify(pixels, self.cfg.patch_size);
         let mut cache = super::gpu::GpuFeatCache::new(self.encoder.convs());
         let iters = self.encoded_frame_count(x.t);
         let mut out: Option<Vol> = None;
         for i in 0..iters {
+            if i > 0 {
+                crate::metal_backend::drain_pool();
+                crate::metal_backend::conv_graph_end_generation();
+            }
             cache.rewind();
             // 1 frame, then 4 at a time: the causal VAE's chunking, mirrored
             // from `encode` so the two produce the same latent.

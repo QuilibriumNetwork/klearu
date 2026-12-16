@@ -19,15 +19,12 @@ pub struct Linear {
 impl Linear {
     pub fn new(in_features: usize, out_features: usize) -> Self {
         let store = ContiguousWeightStore::new(out_features, in_features);
-        // On WASM, don't pre-allocate q32 to save memory (~2× reduction).
-        // q32 weights are computed on-the-fly via q32_weights() instead.
-        #[cfg(not(target_arch = "wasm32"))]
-        let weights_q32 = vec![0i64; store.as_raw_slice().len()];
-        #[cfg(target_arch = "wasm32")]
-        let weights_q32 = Vec::new();
+        // Lazily allocate `weights_q32` only when `sync_q32()` is called for
+        // MPC inference, avoiding 3x host memory bloat (8 bytes/param) on
+        // standard inference runs.
         Self {
             weights: store,
-            weights_q32,
+            weights_q32: Vec::new(),
             in_features,
             out_features,
         }
@@ -69,9 +66,9 @@ impl Linear {
         self.out_features
     }
 
-    /// Minimum total FLOPs (out × in) before switching to rayon parallelism.
+    /// Minimum total MACs (out × in) before switching to rayon parallelism.
     #[cfg(feature = "parallel")]
-    const PARALLEL_THRESHOLD: usize = 4_000_000;
+    const PARALLEL_THRESHOLD: usize = 131_072;
 
     /// Dense forward: `output[i] = dot(weights[i], input)` for all output neurons.
     /// Auto-parallelizes with rayon when `out_features * in_features >= 4M`
@@ -106,6 +103,23 @@ impl Linear {
     /// Sparse forward: only compute selected output indices.
     pub fn forward_sparse(&self, input: &[f32], indices: &[usize], output: &mut [f32]) {
         debug_assert_eq!(input.len(), self.in_features);
+        debug_assert!(output.len() >= indices.len());
+
+        #[cfg(feature = "parallel")]
+        {
+            if indices.len() * self.in_features >= Self::PARALLEL_THRESHOLD {
+                let in_feat = self.in_features;
+                let weights = &self.weights;
+                output[..indices.len()]
+                    .par_iter_mut()
+                    .zip(indices.par_iter())
+                    .for_each(|(out, &neuron_idx)| {
+                        let w = weights.get_weights(neuron_idx);
+                        *out = dense_dot_dense_simd(&w[..in_feat], input);
+                    });
+                return;
+            }
+        }
 
         for (out_idx, &neuron_idx) in indices.iter().enumerate() {
             let w = self.weights.get_weights(neuron_idx);

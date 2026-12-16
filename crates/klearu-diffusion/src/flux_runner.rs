@@ -283,7 +283,7 @@ impl FluxRunner {
             let v = self.transformer.forward(&latent, lat_h, lat_w, &t5_embed, l_txt, &pooled, t, guidance);
             latent = scheduler.step(&v, step, &latent);
 
-            if let Some(x0) = &init_x0 {
+            if let (Some(x0), Some(mk)) = (&init_x0, &mask_latent) {
                 let next_sigma = if step + 1 < scheduler.sigmas().len() { scheduler.sigma_at(step + 1) } else { 0.0 };
                 let noise = sample_gaussian(
                     &[in_c, lat_h, lat_w],
@@ -291,7 +291,7 @@ impl FluxRunner {
                 );
                 let lat_pixel = lat_h * lat_w;
                 for j in 0..latent.len() {
-                    let m = mask_latent.as_ref().map(|mk| mk[j % lat_pixel]).unwrap_or(1.0);
+                    let m = mk[j % lat_pixel];
                     let unmasked = (1.0 - next_sigma) * x0[j] + next_sigma * noise[j];
                     latent[j] = m * latent[j] + (1.0 - m) * unmasked;
                 }

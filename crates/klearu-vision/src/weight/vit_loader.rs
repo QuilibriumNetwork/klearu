@@ -15,12 +15,14 @@ enum ViTWeightTarget {
     PosEmbed,
     BlockNorm1Weight(usize),
     BlockNorm1Bias(usize),
+    BlockLs1Gamma(usize),
     BlockAttnQkvWeight(usize),
     BlockAttnQkvBias(usize),
     BlockAttnProjWeight(usize),
     BlockAttnProjBias(usize),
     BlockNorm2Weight(usize),
     BlockNorm2Bias(usize),
+    BlockLs2Gamma(usize),
     BlockMlpFc1Weight(usize),
     BlockMlpFc1Bias(usize),
     BlockMlpFc2Weight(usize),
@@ -70,12 +72,14 @@ fn parse_vit_weight_name(name: &str) -> Option<ViTWeightTarget> {
     match suffix {
         "norm1.weight" => Some(ViTWeightTarget::BlockNorm1Weight(block_idx)),
         "norm1.bias" => Some(ViTWeightTarget::BlockNorm1Bias(block_idx)),
+        "ls1.gamma" => Some(ViTWeightTarget::BlockLs1Gamma(block_idx)),
         "attn.qkv.weight" => Some(ViTWeightTarget::BlockAttnQkvWeight(block_idx)),
         "attn.qkv.bias" => Some(ViTWeightTarget::BlockAttnQkvBias(block_idx)),
         "attn.proj.weight" => Some(ViTWeightTarget::BlockAttnProjWeight(block_idx)),
         "attn.proj.bias" => Some(ViTWeightTarget::BlockAttnProjBias(block_idx)),
-        "norm2.weight" | "ls2.gamma" => Some(ViTWeightTarget::BlockNorm2Weight(block_idx)),
+        "norm2.weight" => Some(ViTWeightTarget::BlockNorm2Weight(block_idx)),
         "norm2.bias" => Some(ViTWeightTarget::BlockNorm2Bias(block_idx)),
+        "ls2.gamma" => Some(ViTWeightTarget::BlockLs2Gamma(block_idx)),
         "mlp.fc1.weight" => Some(ViTWeightTarget::BlockMlpFc1Weight(block_idx)),
         "mlp.fc1.bias" => Some(ViTWeightTarget::BlockMlpFc1Bias(block_idx)),
         "mlp.fc2.weight" => Some(ViTWeightTarget::BlockMlpFc2Weight(block_idx)),
@@ -189,6 +193,11 @@ fn load_vit_weight(
         ViTWeightTarget::BlockNorm1Bias(i) => {
             load_1d_into_vec(&mut model.blocks[*i].norm1.bias, data, shape)?;
         }
+        ViTWeightTarget::BlockLs1Gamma(i) => {
+            let mut gamma = vec![0.0f32; model.config.embed_dim];
+            load_1d_into_vec(&mut gamma, data, shape)?;
+            model.blocks[*i].ls1 = Some(crate::layers::LayerScale { gamma });
+        }
         ViTWeightTarget::BlockAttnQkvWeight(i) => {
             load_2d_into_store(&mut model.blocks[*i].attn.qkv.weights, data, shape)?;
         }
@@ -206,6 +215,11 @@ fn load_vit_weight(
         }
         ViTWeightTarget::BlockNorm2Bias(i) => {
             load_1d_into_vec(&mut model.blocks[*i].norm2.bias, data, shape)?;
+        }
+        ViTWeightTarget::BlockLs2Gamma(i) => {
+            let mut gamma = vec![0.0f32; model.config.embed_dim];
+            load_1d_into_vec(&mut gamma, data, shape)?;
+            model.blocks[*i].ls2 = Some(crate::layers::LayerScale { gamma });
         }
         ViTWeightTarget::BlockMlpFc1Weight(i) => {
             load_2d_into_store(&mut model.blocks[*i].mlp_fc1.weights, data, shape)?;

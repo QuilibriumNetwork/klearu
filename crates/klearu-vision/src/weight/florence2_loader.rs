@@ -35,9 +35,8 @@ pub fn load_florence2_vision(model_dir: &Path) -> Result<DaViTModel> {
 
     let model = DaViTModel::new(config);
 
-    // Weight loading uses the same DaViT loader with prefix stripping
-    // Full implementation would iterate safetensors and strip "vision_tower." prefix
-    // before delegating to `load_weight_into_model`.
-
-    Ok(model)
+    let _ = model;
+    Err(VisionError::WeightLoad(
+        "load_florence2_vision is incomplete: safetensors loading for vision_tower.* is not yet implemented; refusing to return a zero-initialized backbone".into(),
+    ))
 }

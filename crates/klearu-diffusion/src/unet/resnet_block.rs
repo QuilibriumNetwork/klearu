@@ -199,14 +199,13 @@ impl ResnetBlock2D {
         let (mut h2, _, _) = self.conv2.forward_gpu(&h1, n, h_out, w_out);
         drop(h1);
 
-        // Shortcut: 1×1 conv if channels mismatch, else clone of input.
-        let shortcut = if let Some(sc) = &self.conv_shortcut {
+        // Shortcut: 1×1 conv if channels mismatch, else add input directly in-place.
+        if let Some(sc) = &self.conv_shortcut {
             let (sc_out, _, _) = sc.forward_gpu(input, n, h, w);
-            sc_out
+            eadd_f16_gpu(&mut h2, &sc_out);
         } else {
-            input.clone_data()
-        };
-        eadd_f16_gpu(&mut h2, &shortcut);
+            eadd_f16_gpu(&mut h2, input);
+        }
         h2
     }
 }

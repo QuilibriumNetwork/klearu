@@ -190,6 +190,28 @@ impl KvCacheStore {
         Self { caches }
     }
 
+    /// Allocate full KV buffers only for layers where `needs_kv[i]` is true;
+    /// linear-attention layers receive zero-capacity placeholders so layer
+    /// indexing stays unchanged while cutting hybrid-model KV memory by 4x.
+    pub fn new_masked(
+        needs_kv: &[bool],
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+    ) -> Self {
+        let caches = needs_kv
+            .iter()
+            .map(|&need| {
+                if need {
+                    KvCache::new(num_kv_heads, max_seq_len, head_dim)
+                } else {
+                    KvCache::new(0, 0, 0)
+                }
+            })
+            .collect();
+        Self { caches }
+    }
+
     pub fn layer(&self, idx: usize) -> &KvCache {
         &self.caches[idx]
     }

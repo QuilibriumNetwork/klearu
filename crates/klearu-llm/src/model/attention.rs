@@ -115,7 +115,30 @@ impl Attention {
         kv_cache: &mut KvCache,
         output: &mut [f32],
     ) {
-        self.forward_into_opt_entropy(input, position, rope, kv_cache, output, None);
+        self.forward_into_opt(input, position, rope, kv_cache, output, None, None);
+    }
+
+    /// Forward pass that also records the exact per-head L2 norm of each head's
+    /// attention output (`||head_out[h]||_2`, after optional output gating)
+    /// into `head_norms_out` (length == `num_heads`). Used by DejaVu sparsity
+    /// calibration.
+    pub fn forward_into_with_head_norms(
+        &self,
+        input: &[f32],
+        position: usize,
+        rope: &RotaryEmbedding,
+        kv_cache: &mut KvCache,
+        output: &mut [f32],
+        head_norms_out: &mut [f32],
+    ) {
+        assert_eq!(
+            head_norms_out.len(),
+            self.num_heads,
+            "head_norms_out.len() ({}) must equal num_heads ({})",
+            head_norms_out.len(),
+            self.num_heads
+        );
+        self.forward_into_opt(input, position, rope, kv_cache, output, None, Some(head_norms_out));
     }
 
     /// Forward pass that additionally records the Shannon entropy of each
@@ -139,10 +162,11 @@ impl Attention {
             entropy_out.len(),
             self.num_heads
         );
-        self.forward_into_opt_entropy(input, position, rope, kv_cache, output, Some(entropy_out));
+        self.forward_into_opt(input, position, rope, kv_cache, output, Some(entropy_out), None);
     }
 
-    fn forward_into_opt_entropy(
+    #[allow(clippy::too_many_arguments)]
+    fn forward_into_opt(
         &self,
         input: &[f32],
         position: usize,
@@ -150,6 +174,7 @@ impl Attention {
         kv_cache: &mut KvCache,
         output: &mut [f32],
         mut entropy_out: Option<&mut [f32]>,
+        mut head_norms_out: Option<&mut [f32]>,
     ) {
         let q_dim = self.num_heads * self.head_dim;
         let kv_dim = self.num_kv_heads * self.head_dim;
@@ -261,6 +286,15 @@ impl Attention {
             }
         }
 
+        // Optional exact per-head L2 norm capture (post-gate, pre-o_proj).
+        if let Some(ref mut norms) = head_norms_out {
+            for h in 0..self.num_heads {
+                let slice = &attn_concat[h * self.head_dim..(h + 1) * self.head_dim];
+                let sq: f32 = slice.iter().map(|&v| v * v).sum();
+                norms[h] = sq.sqrt();
+            }
+        }
+
         // Output projection
         output.iter_mut().for_each(|v| *v = 0.0);
         self.o_proj.forward(&attn_concat, output);
@@ -331,6 +365,9 @@ impl Attention {
 
         let seq_len = kv_cache.current_len();
         let inv_sqrt_dk = 1.0 / (self.head_dim as f32).sqrt();
+        if scratch.scores.len() < seq_len {
+            scratch.scores.resize(seq_len, 0.0);
+        }
 
         // Zero attn_concat for accumulation
         scratch.attn_concat[..q_dim].fill(0.0);

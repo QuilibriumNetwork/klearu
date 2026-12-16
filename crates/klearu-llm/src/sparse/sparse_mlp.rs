@@ -18,19 +18,49 @@ pub fn forward_sparse(mlp: &Mlp, input: &[f32], active_neurons: &[usize]) -> Vec
         *g = silu(*g) * u;
     }
 
-    // Down projection: compute using sparse input.
+    // Down projection: compute using sparse input (parallelized across hidden rows).
     // down_proj has shape [hidden_size × intermediate_size]
     // output[j] = sum_i (down_proj[j][active_neurons[i]] * gate_sparse[i])
     let hidden_size = mlp.down_proj.out_features();
     let mut output = vec![0.0f32; hidden_size];
+    let down_weights = &mlp.down_proj.weights;
+
+    let compute_row = |j: usize| -> f32 {
+        let w = down_weights.get_weights(j);
+        let mut sum0 = 0.0f32;
+        let mut sum1 = 0.0f32;
+        let mut sum2 = 0.0f32;
+        let mut sum3 = 0.0f32;
+        let mut idx = 0usize;
+        while idx + 4 <= k {
+            sum0 += w[active_neurons[idx]] * gate_sparse[idx];
+            sum1 += w[active_neurons[idx + 1]] * gate_sparse[idx + 1];
+            sum2 += w[active_neurons[idx + 2]] * gate_sparse[idx + 2];
+            sum3 += w[active_neurons[idx + 3]] * gate_sparse[idx + 3];
+            idx += 4;
+        }
+        let mut sum = (sum0 + sum1) + (sum2 + sum3);
+        while idx < k {
+            sum += w[active_neurons[idx]] * gate_sparse[idx];
+            idx += 1;
+        }
+        sum
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        if hidden_size * k >= 131_072 {
+            output
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(j, out)| *out = compute_row(j));
+            return output;
+        }
+    }
 
     for (j, out) in output.iter_mut().enumerate() {
-        let w = mlp.down_proj.weights.get_weights(j);
-        let mut sum = 0.0f32;
-        for (idx, &neuron) in active_neurons.iter().enumerate() {
-            sum += w[neuron] * gate_sparse[idx];
-        }
-        *out = sum;
+        *out = compute_row(j);
     }
 
     output

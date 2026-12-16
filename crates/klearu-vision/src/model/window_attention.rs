@@ -332,17 +332,9 @@ pub fn compute_shift_mask(h: usize, w: usize, window_size: usize, shift_size: us
         }
     }
 
-    // Roll the region map (same shift as applied to features)
-    let mut rolled_map = vec![0usize; h * w];
-    for y in 0..h {
-        for x in 0..w {
-            let src_y = (y + shift_size) % h;
-            let src_x = (x + shift_size) % w;
-            rolled_map[y * w + x] = region_map[src_y * w + src_x];
-        }
-    }
-
-    // For each window, create attention mask
+    // `region_map` is already defined in the post-shift (rolled) coordinate frame
+    // matching official Swin `calculate_mask` (`h_splits = [0, h-ws, h-shift, h]`):
+    // rolling it again would double-shift every mask boundary.
     let mut masks = Vec::with_capacity(num_windows);
     for wy in 0..num_windows_h {
         for wx in 0..num_windows_w {
@@ -350,11 +342,11 @@ pub fn compute_shift_mask(h: usize, w: usize, window_size: usize, shift_size: us
             for qi_y in 0..ws {
                 for qi_x in 0..ws {
                     let qi = qi_y * ws + qi_x;
-                    let qi_region = rolled_map[(wy * ws + qi_y) * w + (wx * ws + qi_x)];
+                    let qi_region = region_map[(wy * ws + qi_y) * w + (wx * ws + qi_x)];
                     for ki_y in 0..ws {
                         for ki_x in 0..ws {
                             let ki = ki_y * ws + ki_x;
-                            let ki_region = rolled_map[(wy * ws + ki_y) * w + (wx * ws + ki_x)];
+                            let ki_region = region_map[(wy * ws + ki_y) * w + (wx * ws + ki_x)];
                             if qi_region != ki_region {
                                 mask[qi * ws2 + ki] = -100.0;
                             }
@@ -492,6 +484,17 @@ mod tests {
                 assert!(v == 0.0 || v == -100.0, "unexpected mask value: {v}");
             }
         }
+        // Top-left interior window (wy=0, wx=0) contains only contiguous non-wrapped
+        // tokens and must be completely unmasked (all 0.0).
+        assert!(
+            mask.masks[0].iter().all(|&v| v == 0.0),
+            "interior window 0 should have no masked entries"
+        );
+        // Bottom-right corner window straddles both wrapped seams and must contain -100.0.
+        assert!(
+            mask.masks[3].iter().any(|&v| v == -100.0),
+            "corner window 3 should mask across wrapped seams"
+        );
     }
 
     #[test]

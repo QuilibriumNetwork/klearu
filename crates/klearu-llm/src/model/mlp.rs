@@ -51,6 +51,30 @@ impl Mlp {
         self.down_proj.forward(&gate_buf[..self.intermediate_size], output);
     }
 
+    /// Forward pass that also records the per-neuron SwiGLU activation magnitude
+    /// `|silu(gate[i]) * up[i]|` into `neuron_acts_out` (length >= `intermediate_size`).
+    /// Used by DejaVu sparsity calibration to measure real per-neuron importance.
+    pub fn forward_into_with_neuron_acts(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        gate_buf: &mut [f32],
+        up_buf: &mut [f32],
+        neuron_acts_out: &mut [f32],
+    ) {
+        self.gate_proj.forward(input, gate_buf);
+        self.up_proj.forward(input, up_buf);
+
+        for i in 0..self.intermediate_size {
+            let act = silu(gate_buf[i]) * up_buf[i];
+            gate_buf[i] = act;
+            neuron_acts_out[i] = act.abs();
+        }
+
+        output.iter_mut().for_each(|v| *v = 0.0);
+        self.down_proj.forward(&gate_buf[..self.intermediate_size], output);
+    }
+
     /// Forward pass that additionally copies the pre-SiLU gate projection
     /// (i.e. `gate_proj(input)`) into `gate_preact_out` before the in-place
     /// SiLU multiply overwrites it.

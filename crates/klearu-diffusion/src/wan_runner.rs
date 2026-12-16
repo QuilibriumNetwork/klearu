@@ -93,7 +93,6 @@ pub struct WanRunner {
     /// From `scheduler/scheduler_config.json`; 5.0 for TI2V-5B. Hardcoding 3.0
     /// here produces a visibly worse video, so it is read, not assumed.
     flow_shift: f32,
-    vae_cpu: WanVae,
 }
 
 /// Whether `root` looks like a Wan checkpoint directory.
@@ -115,10 +114,7 @@ impl WanRunner {
 
         let vae_dir = root.join("vae");
         let vae_cfg = WanVaeConfig::from_json(&read_config(&vae_dir)?)?;
-        let vae = WanVae::load(vae_cfg.clone(), &ComponentTensors::open_dir(&vae_dir)?)?;
-        // A second CPU copy for encoding conditioning images: the GPU pipeline
-        // owns a decoder only, and encoding one still frame is cheap.
-        let vae_cpu = WanVae::load(vae_cfg, &ComponentTensors::open_dir(&vae_dir)?)?;
+        let vae = WanVae::load(vae_cfg, &ComponentTensors::open_dir(&vae_dir)?)?;
 
         let te_dir = root.join("text_encoder");
         let text = WanTextEncoder::load(
@@ -132,7 +128,7 @@ impl WanRunner {
             GpuWanPipeline::load(dit_cfg, &ComponentTensors::open_dir(&dit_dir)?, vae)?;
 
         let flow_shift = flow_shift_from_checkpoint(root).unwrap_or(5.0);
-        Ok(Self { text, pipe, flow_shift, vae_cpu })
+        Ok(Self { text, pipe, flow_shift })
     }
 
     /// Latent dimensions for a pixel size, and the pixel frame count actually
@@ -143,8 +139,8 @@ impl WanRunner {
     /// only `4k + 1` frame counts round-trip exactly, and a request for 50
     /// frames yields 49.
     pub fn latent_dims(&self, opts: &WanGenOpts) -> ((usize, usize, usize), usize) {
-        let sc = self.vae_cpu.cfg.spatial_compression();
-        let tc = self.vae_cpu.cfg.temporal_compression();
+        let sc = self.pipe.vae.cfg.spatial_compression();
+        let tc = self.pipe.vae.cfg.temporal_compression();
         let lt = 1 + opts.num_frames.saturating_sub(1) / tc;
         let lt = lt.max(1);
         (
@@ -161,12 +157,18 @@ impl WanRunner {
     ) -> Result<WanVideo> {
         let (dims, frames_out) = self.latent_dims(opts);
         let (lt, lh, lw) = dims;
+        let sc = self.pipe.vae.cfg.spatial_compression();
+        let (_, ph, pw) = self.pipe.gpu_dit.cfg.patch();
         if lh == 0 || lw == 0 {
             return Err(DiffusionError::Unsupported(format!(
                 "{}x{} is smaller than one VAE cell ({}px)",
-                opts.width,
-                opts.height,
-                self.vae_cpu.cfg.spatial_compression()
+                opts.width, opts.height, sc
+            )));
+        }
+        if !opts.height.is_multiple_of(sc * ph) || !opts.width.is_multiple_of(sc * pw) {
+            return Err(DiffusionError::Unsupported(format!(
+                "{}x{} must be divisible by {}x{} (VAE cell {} x DiT patch {}x{})",
+                opts.width, opts.height, sc * pw, sc * ph, sc, pw, ph
             )));
         }
 
@@ -196,7 +198,7 @@ impl WanRunner {
         let end = opts.end_image.as_ref().map(load).transpose()?;
         let cond = if start.is_some() || end.is_some() {
             Some(WanConditioning::from_images(
-                &self.vae_cpu,
+                &self.pipe.vae,
                 dims,
                 start.as_ref(),
                 end.as_ref(),
@@ -222,7 +224,7 @@ impl WanRunner {
         };
         let t0 = std::time::Instant::now();
         let mut aborted = false;
-        let out = self.pipe.denoise(
+        let out = self.pipe.denoise_with_abort(
             latents,
             dims,
             &prompt,
@@ -231,6 +233,7 @@ impl WanRunner {
             &mask,
             cond.as_ref(),
             &cfg,
+            Some(abort),
             |step, total, _latents| {
                 if abort.load(Ordering::SeqCst) {
                     aborted = true;
@@ -242,7 +245,7 @@ impl WanRunner {
                 });
             },
         );
-        if aborted {
+        if aborted || abort.load(Ordering::SeqCst) {
             return Err(DiffusionError::Unsupported("generation aborted".into()));
         }
 

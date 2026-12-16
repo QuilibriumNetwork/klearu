@@ -238,23 +238,14 @@ fn linear_backward(
     );
 
     // ── grad_W += grad_y^T @ x  (shapes: [out_f, n] @ [n, in_f] = [out_f, in_f])
-    // Our sgemm wrapper doesn't expose the transA flag, so materialise
-    // grad_y^T into a scratch buffer. Cost: O(n · out_f) — small vs the
-    // sgemm itself (O(n · out_f · in_f)) and beats CPU loops by ~50×.
-    let mut grad_y_t = vec![0.0_f32; out_f * n];
-    for t in 0..n {
-        for o in 0..out_f {
-            grad_y_t[o * n + t] = grad_y[t * out_f + o];
-        }
-    }
-    // beta=1 to accumulate (for gradient batching).
-    sgemm_row_major(
+    // Uses BLAS transA=Trans directly — zero heap allocation, zero transpose pass.
+    klearu_diffusion::blas::sgemm_atrans_b(
         out_f, in_f, n,
         1.0,
-        &grad_y_t, n,          // lda = n
-        x, in_f,               // ldb = in_f
+        grad_y,                // A = grad_y [n, out_f], transA -> [out_f, n]
+        x,                     // B = x [n, in_f]
         1.0,
-        grad_w_acc, in_f,      // ldc = in_f
+        grad_w_acc,            // C = grad_W [out_f, in_f]
     );
 }
 
@@ -293,6 +284,228 @@ fn rms_norm_backward(
     }
 }
 
+/// Backward through a single transformer block. Consumes `grad_x_layer_out`
+/// and returns `grad_x_in`. Shared by standard `backward` and true
+/// O(1)-layer-memory `backward_checkpointed`.
+fn backward_layer(
+    blk: &ImageBlock,
+    lc: &LayerCache,
+    cfg: &ImageTransformerConfig,
+    n: usize,
+    bg: &mut crate::grad::BlockGrad,
+    grad_x_layer_out: Vec<f32>,
+) -> Vec<f32> {
+    let d = cfg.hidden_size;
+    let mp = cfg.mlp_intermediate;
+
+    // --- 4a. mlp_down backward.
+    let mut grad_mlp_silu_x_up = vec![0.0_f32; n * mp];
+    linear_backward(
+        &blk.mlp_down,
+        &grad_x_layer_out,
+        &lc.mlp_silu_x_up,
+        n,
+        &mut bg.mlp_down_w,
+        &mut grad_mlp_silu_x_up,
+    );
+
+    // --- 4b. SwiGLU backward: silu_x_up = silu(gate) * up
+    let mut grad_gate = vec![0.0_f32; n * mp];
+    let mut grad_up = vec![0.0_f32; n * mp];
+    for i in 0..(n * mp) {
+        let g = lc.mlp_gate[i];
+        let sigm = sigmoid(g);
+        let silu_g = g * sigm;
+        let silu_prime = sigm + g * sigm * (1.0 - sigm);
+        grad_gate[i] = grad_mlp_silu_x_up[i] * lc.mlp_up[i] * silu_prime;
+        grad_up[i] = grad_mlp_silu_x_up[i] * silu_g;
+    }
+
+    // --- 4c. mlp_gate / mlp_up backward (both consume xn2).
+    let mut grad_xn2 = vec![0.0_f32; n * d];
+    let mut grad_xn2_from_up = vec![0.0_f32; n * d];
+    linear_backward(&blk.mlp_gate, &grad_gate, &lc.xn2, n, &mut bg.mlp_gate_w, &mut grad_xn2);
+    linear_backward(&blk.mlp_up, &grad_up, &lc.xn2, n, &mut bg.mlp_up_w, &mut grad_xn2_from_up);
+    for i in 0..grad_xn2.len() {
+        grad_xn2[i] += grad_xn2_from_up[i];
+    }
+
+    // --- 4d. norm_mlp backward.
+    let mut grad_attn_residual_from_mlp_norm = vec![0.0_f32; n * d];
+    rms_norm_backward(
+        &blk.norm_mlp,
+        &lc.attn_residual,
+        &grad_xn2,
+        n,
+        &mut bg.norm_mlp_gamma,
+        &mut grad_attn_residual_from_mlp_norm,
+    );
+
+    // Combined grad on attn_residual: residual path + through norm_mlp.
+    let mut grad_attn_residual = grad_x_layer_out;
+    for i in 0..grad_attn_residual.len() {
+        grad_attn_residual[i] += grad_attn_residual_from_mlp_norm[i];
+    }
+
+    // --- 4f. o_proj backward (borrow grad_attn_residual so we avoid cloning it).
+    let mut grad_attn_out_pre_o = vec![0.0_f32; n * d];
+    linear_backward(
+        &blk.o_proj,
+        &grad_attn_residual,
+        &lc.attn_out_pre_o,
+        n,
+        &mut bg.o_proj_w,
+        &mut grad_attn_out_pre_o,
+    );
+
+    // --- 4g. Attention SDPA backward (per head).
+    let (grad_q, grad_k, grad_v) = crate::attention::backward(
+        cfg,
+        &lc.q,
+        &lc.k,
+        &lc.v,
+        &lc.attn_weights,
+        &grad_attn_out_pre_o,
+        n,
+    );
+
+    // --- 4h. Q/K/V projections backward (all consume xn1).
+    let mut grad_xn1 = vec![0.0_f32; n * d];
+    let mut grad_xn1_from_k = vec![0.0_f32; n * d];
+    let mut grad_xn1_from_v = vec![0.0_f32; n * d];
+    linear_backward(&blk.q_proj, &grad_q, &lc.xn1, n, &mut bg.q_proj_w, &mut grad_xn1);
+    linear_backward(&blk.k_proj, &grad_k, &lc.xn1, n, &mut bg.k_proj_w, &mut grad_xn1_from_k);
+    linear_backward(&blk.v_proj, &grad_v, &lc.xn1, n, &mut bg.v_proj_w, &mut grad_xn1_from_v);
+    for i in 0..grad_xn1.len() {
+        grad_xn1[i] += grad_xn1_from_k[i] + grad_xn1_from_v[i];
+    }
+
+    // --- 4i. norm_attn backward.
+    let mut grad_x_in_from_attn_norm = vec![0.0_f32; n * d];
+    rms_norm_backward(
+        &blk.norm_attn,
+        &lc.x_in,
+        &grad_xn1,
+        n,
+        &mut bg.norm_attn_gamma,
+        &mut grad_x_in_from_attn_norm,
+    );
+
+    // --- 4j. Combine grads on x_in (this layer's input).
+    let mut grad_x_in = grad_attn_residual;
+    for i in 0..grad_x_in.len() {
+        grad_x_in[i] += grad_x_in_from_attn_norm[i];
+    }
+    grad_x_in
+}
+
+/// Shared head (CE + sparse LM-head + final RMSNorm) backward.
+/// Only runs `lm_head` backward on the `predict_at` rows (skipping non-predicted
+/// text rows whose logit gradient is identically zero).
+fn backward_head(
+    model: &ImageTransformer,
+    logits: &[f32],
+    x_pre_final_norm: &[f32],
+    x_post_final_norm: &[f32],
+    n: usize,
+    predict_at: &[usize],
+    targets: &[u32],
+    grad: &mut Gradients,
+) -> Result<(f32, Vec<f32>)> {
+    if predict_at.len() != targets.len() {
+        return Err(ImageGenError::ShapeMismatch {
+            expected: "predict_at.len() == targets.len()".into(),
+            got: format!("{} vs {}", predict_at.len(), targets.len()),
+        });
+    }
+    let cfg = &model.config;
+    let d = cfg.hidden_size;
+    let v = cfg.vocab_image;
+    let m = predict_at.len();
+
+    let mut grad_logits_pred = vec![0.0_f32; m * v];
+    let mut x_post_pred = vec![0.0_f32; m * d];
+    let scale_n = 1.0 / m as f32;
+    let mut total_loss = 0.0_f64;
+    for (idx, (&pos, &target)) in predict_at.iter().zip(targets.iter()).enumerate() {
+        let row = &logits[pos * v..(pos + 1) * v];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0_f64;
+        let dst = &mut grad_logits_pred[idx * v..(idx + 1) * v];
+        for (j, &x) in row.iter().enumerate() {
+            let p = (x - max).exp();
+            dst[j] = p;
+            sum += p as f64;
+        }
+        let inv = scale_n / sum as f32;
+        for g in dst.iter_mut() {
+            *g *= inv;
+        }
+        let lse = (sum.ln() as f32) + max;
+        total_loss += (-(row[target as usize] - lse)) as f64;
+        dst[target as usize] -= scale_n;
+        x_post_pred[idx * d..(idx + 1) * d]
+            .copy_from_slice(&x_post_final_norm[pos * d..(pos + 1) * d]);
+    }
+    let mean_loss = (total_loss / m as f64) as f32;
+
+    // LM head backward on ONLY the `m` predicted rows.
+    let mut grad_x_pred = vec![0.0_f32; m * d];
+    if m > 0 {
+        linear_backward(
+            &model.lm_head,
+            &grad_logits_pred,
+            &x_post_pred,
+            m,
+            &mut grad.lm_head_w,
+            &mut grad_x_pred,
+        );
+    }
+    let mut grad_x = vec![0.0_f32; n * d];
+    for (idx, &pos) in predict_at.iter().enumerate() {
+        let dst = &mut grad_x[pos * d..(pos + 1) * d];
+        let src = &grad_x_pred[idx * d..(idx + 1) * d];
+        for k in 0..d {
+            dst[k] += src[k];
+        }
+    }
+
+    // Final RMSNorm backward.
+    let mut grad_pre_final = vec![0.0_f32; n * d];
+    rms_norm_backward(
+        &model.final_norm,
+        x_pre_final_norm,
+        &grad_x,
+        n,
+        &mut grad.final_norm_gamma,
+        &mut grad_pre_final,
+    );
+    Ok((mean_loss, grad_pre_final))
+}
+
+/// Shared tail (embedding + positional embedding) backward.
+fn backward_embed(
+    model: &ImageTransformer,
+    token_ids: &[u32],
+    grad_x_in: &[f32],
+    grad: &mut Gradients,
+) -> Result<()> {
+    let n = token_ids.len();
+    let d = model.config.hidden_size;
+    let (positions, _) = model.config.position_indices(token_ids, 0, None)?;
+    for i in 0..n {
+        let tid = token_ids[i] as usize;
+        let eoff = tid * d;
+        let poff = positions[i] * d;
+        let src = &grad_x_in[i * d..(i + 1) * d];
+        for k in 0..d {
+            grad.embed[eoff + k] += src[k];
+            grad.pos_embed[poff + k] += src[k];
+        }
+    }
+    Ok(())
+}
+
 /// Full backward pass. Updates `grad` and returns the (mean) loss.
 pub fn backward(
     model: &ImageTransformer,
@@ -301,161 +514,33 @@ pub fn backward(
     targets: &[u32],
     grad: &mut Gradients,
 ) -> Result<f32> {
-    if predict_at.len() != targets.len() {
-        return Err(ImageGenError::ShapeMismatch {
-            expected: "predict_at.len() == targets.len()".into(),
-            got: format!("{} vs {}", predict_at.len(), targets.len()),
-        });
-    }
     let cfg = &model.config;
     let n = cache.token_ids.len();
-    let d = cfg.hidden_size;
-    let v = cfg.vocab_image;
-    let mp = cfg.mlp_intermediate;
 
-    // --- 1. Softmax-CE backward (fused).
-    let mut grad_logits = vec![0.0_f32; n * v];
-    let scale_n = 1.0 / predict_at.len() as f32;
-    let mut total_loss = 0.0_f64;
-    for (&pos, &target) in predict_at.iter().zip(targets.iter()) {
-        let row = &cache.logits[pos * v..(pos + 1) * v];
-        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0_f64;
-        let mut probs = vec![0.0_f32; v];
-        for (j, &x) in row.iter().enumerate() {
-            let p = (x - max).exp();
-            probs[j] = p;
-            sum += p as f64;
-        }
-        let inv = 1.0 / sum as f32;
-        for p in probs.iter_mut() { *p *= inv; }
-        // CE loss = -log(probs[target]). Numerically stable via log(sum) - (x_t - max).
-        let lse = (sum.ln() as f32) + max;
-        total_loss += (-(row[target as usize] - lse)) as f64;
-        // grad_logits[pos] = (probs - one_hot(target)) / n_predict
-        let dst = &mut grad_logits[pos * v..(pos + 1) * v];
-        for j in 0..v { dst[j] = probs[j] * scale_n; }
-        dst[target as usize] -= scale_n;
-    }
-    let mean_loss = (total_loss / predict_at.len() as f64) as f32;
+    let (mean_loss, mut grad_x_layer_out) = backward_head(
+        model,
+        &cache.logits,
+        &cache.x_pre_final_norm,
+        &cache.x_post_final_norm,
+        n,
+        predict_at,
+        targets,
+        grad,
+    )?;
 
-    // --- 2. LM head backward: logits = x @ W^T.
-    let mut grad_x = vec![0.0_f32; n * d];
-    linear_backward(&model.lm_head, &grad_logits, &cache.x_post_final_norm,
-        n, &mut grad.lm_head_w, &mut grad_x);
-
-    // --- 3. Final RMSNorm backward.
-    let mut grad_pre_final = vec![0.0_f32; n * d];
-    rms_norm_backward(&model.final_norm, &cache.x_pre_final_norm, &grad_x, n,
-        &mut grad.final_norm_gamma, &mut grad_pre_final);
-    let mut grad_x_layer_out = grad_pre_final;
-
-    // --- 4. Layers backward.
     for li in (0..model.blocks.len()).rev() {
-        let blk = &model.blocks[li];
-        let lc = &cache.layers[li];
-        let bg = &mut grad.blocks[li];
-
-        // The layer output: x_out = attn_residual + mlp_down(silu(gate) * up)
-        // Residual: grad flows into both branches equally.
-        // grad_attn_residual = grad_x_layer_out (residual passes through unchanged)
-        // grad_mlp_down_out  = grad_x_layer_out
-        let grad_attn_residual_from_mlp_resid = grad_x_layer_out.clone();
-        let grad_mlp_down_out = grad_x_layer_out.clone();
-
-        // --- 4a. mlp_down backward.
-        let mut grad_mlp_silu_x_up = vec![0.0_f32; n * mp];
-        linear_backward(&blk.mlp_down, &grad_mlp_down_out, &lc.mlp_silu_x_up,
-            n, &mut bg.mlp_down_w, &mut grad_mlp_silu_x_up);
-
-        // --- 4b. SwiGLU backward: silu_x_up = silu(gate) * up
-        let mut grad_gate = vec![0.0_f32; n * mp];
-        let mut grad_up = vec![0.0_f32; n * mp];
-        for i in 0..(n * mp) {
-            let g = lc.mlp_gate[i];
-            let sigm = sigmoid(g);
-            let silu_g = g * sigm;
-            let silu_prime = sigm + g * sigm * (1.0 - sigm);
-            grad_gate[i] = grad_mlp_silu_x_up[i] * lc.mlp_up[i] * silu_prime;
-            grad_up[i] = grad_mlp_silu_x_up[i] * silu_g;
-        }
-
-        // --- 4c. mlp_gate / mlp_up backward (both consume xn2).
-        let mut grad_xn2_from_gate = vec![0.0_f32; n * d];
-        let mut grad_xn2_from_up = vec![0.0_f32; n * d];
-        linear_backward(&blk.mlp_gate, &grad_gate, &lc.xn2,
-            n, &mut bg.mlp_gate_w, &mut grad_xn2_from_gate);
-        linear_backward(&blk.mlp_up, &grad_up, &lc.xn2,
-            n, &mut bg.mlp_up_w, &mut grad_xn2_from_up);
-        let mut grad_xn2 = grad_xn2_from_gate;
-        for i in 0..grad_xn2.len() { grad_xn2[i] += grad_xn2_from_up[i]; }
-
-        // --- 4d. norm_mlp backward.
-        let mut grad_attn_residual_from_mlp_norm = vec![0.0_f32; n * d];
-        rms_norm_backward(&blk.norm_mlp, &lc.attn_residual, &grad_xn2, n,
-            &mut bg.norm_mlp_gamma, &mut grad_attn_residual_from_mlp_norm);
-
-        // Combined grad on attn_residual: residual path + through norm_mlp.
-        let mut grad_attn_residual = grad_attn_residual_from_mlp_resid;
-        for i in 0..grad_attn_residual.len() {
-            grad_attn_residual[i] += grad_attn_residual_from_mlp_norm[i];
-        }
-
-        // --- 4e. attn_residual = x_in + o_proj(attn_out_pre_o)
-        //     grad_x_in_from_attn_resid = grad_attn_residual
-        //     grad_o_out = grad_attn_residual
-        let grad_x_in_from_attn_resid = grad_attn_residual.clone();
-        let grad_o_out = grad_attn_residual;
-
-        // --- 4f. o_proj backward.
-        let mut grad_attn_out_pre_o = vec![0.0_f32; n * d];
-        linear_backward(&blk.o_proj, &grad_o_out, &lc.attn_out_pre_o,
-            n, &mut bg.o_proj_w, &mut grad_attn_out_pre_o);
-
-        // --- 4g. Attention SDPA backward (per head).
-        let (grad_q, grad_k, grad_v) = crate::attention::backward(
-            cfg, &lc.q, &lc.k, &lc.v, &lc.attn_weights, &grad_attn_out_pre_o, n);
-
-        // --- 4h. Q/K/V projections backward (all consume xn1).
-        let mut grad_xn1_from_q = vec![0.0_f32; n * d];
-        let mut grad_xn1_from_k = vec![0.0_f32; n * d];
-        let mut grad_xn1_from_v = vec![0.0_f32; n * d];
-        linear_backward(&blk.q_proj, &grad_q, &lc.xn1,
-            n, &mut bg.q_proj_w, &mut grad_xn1_from_q);
-        linear_backward(&blk.k_proj, &grad_k, &lc.xn1,
-            n, &mut bg.k_proj_w, &mut grad_xn1_from_k);
-        linear_backward(&blk.v_proj, &grad_v, &lc.xn1,
-            n, &mut bg.v_proj_w, &mut grad_xn1_from_v);
-        let mut grad_xn1 = grad_xn1_from_q;
-        for i in 0..grad_xn1.len() { grad_xn1[i] += grad_xn1_from_k[i] + grad_xn1_from_v[i]; }
-
-        // --- 4i. norm_attn backward.
-        let mut grad_x_in_from_attn_norm = vec![0.0_f32; n * d];
-        rms_norm_backward(&blk.norm_attn, &lc.x_in, &grad_xn1, n,
-            &mut bg.norm_attn_gamma, &mut grad_x_in_from_attn_norm);
-
-        // --- 4j. Combine grads on x_in (this layer's input).
-        let mut grad_x_in = grad_x_in_from_attn_resid;
-        for i in 0..grad_x_in.len() {
-            grad_x_in[i] += grad_x_in_from_attn_norm[i];
-        }
-        grad_x_layer_out = grad_x_in;
+        grad_x_layer_out = backward_layer(
+            &model.blocks[li],
+            &cache.layers[li],
+            cfg,
+            n,
+            &mut grad.blocks[li],
+            grad_x_layer_out,
+        );
     }
 
-    // --- 5. Embed + pos_embed backward.
-    let (positions, _) = model.config.position_indices(&cache.token_ids, 0, None)?;
-    let _ = cache.x_after_embed; // (not directly used; the grad on x_in flows here)
-    for i in 0..n {
-        let tid = cache.token_ids[i] as usize;
-        let eoff = tid * d;
-        let poff = positions[i] * d;
-        let src = &grad_x_layer_out[i * d..(i + 1) * d];
-        for k in 0..d {
-            grad.embed[eoff + k] += src[k];
-            grad.pos_embed[poff + k] += src[k];
-        }
-    }
-
+    let _ = &cache.x_after_embed;
+    backward_embed(model, &cache.token_ids, &grad_x_layer_out, grad)?;
     Ok(mean_loss)
 }
 
@@ -630,32 +715,40 @@ pub fn backward_checkpointed(
     targets: &[u32],
     grad: &mut Gradients,
 ) -> Result<f32> {
-    // Reconstruct a ForwardCache by re-running layer_forward per layer.
-    // We do this layer-by-layer during the backward pass to keep the
-    // peak memory low; the per-layer LayerCache is dropped after that
-    // layer's backward finishes.
-    //
-    // Simpler implementation: just re-materialise everything into a
-    // ForwardCache once and call the existing `backward`. The "2× forward
-    // compute" cost is the same; the memory saving is at the
-    // per-iteration boundary (forward returns a thin cache, backward
-    // briefly materialises a fat one then drops it).
+    // True O(1)-layer gradient checkpointing: recompute ONE layer's forward
+    // activations at a time during the reverse pass and drop its `LayerCache`
+    // immediately before proceeding to layer `li - 1`.
     let cfg = &model.config;
     let n = cache.token_ids.len();
-    let mut layers: Vec<LayerCache> = Vec::with_capacity(model.blocks.len());
-    for (li, blk) in model.blocks.iter().enumerate() {
+
+    let (mean_loss, mut grad_x_layer_out) = backward_head(
+        model,
+        &cache.logits,
+        &cache.x_pre_final_norm,
+        &cache.x_post_final_norm,
+        n,
+        predict_at,
+        targets,
+        grad,
+    )?;
+
+    for li in (0..model.blocks.len()).rev() {
+        let blk = &model.blocks[li];
         let lc = layer_forward(blk, &cache.layer_inputs[li], n, cfg);
-        layers.push(lc);
+        grad_x_layer_out = backward_layer(
+            blk,
+            &lc,
+            cfg,
+            n,
+            &mut grad.blocks[li],
+            grad_x_layer_out,
+        );
+        drop(lc);
     }
-    let full = ForwardCache {
-        token_ids: cache.token_ids.clone(),
-        x_after_embed: cache.x_after_embed.clone(),
-        layers,
-        x_pre_final_norm: cache.x_pre_final_norm.clone(),
-        x_post_final_norm: cache.x_post_final_norm.clone(),
-        logits: cache.logits.clone(),
-    };
-    backward(model, &full, predict_at, targets, grad)
+
+    let _ = &cache.x_after_embed;
+    backward_embed(model, &cache.token_ids, &grad_x_layer_out, grad)?;
+    Ok(mean_loss)
 }
 
 /// Checkpointed training step. Same observable behavior as `train_step`
@@ -835,5 +928,47 @@ mod tests {
         let log_v = (cfg.vocab_image as f32).ln();
         assert!(loss_final < log_v,
             "loss after training should beat uniform baseline {log_v}: got {loss_final}");
+    }
+
+    #[test]
+    fn backward_checkpointed_matches_standard_backward() {
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 3;
+        let mut model = ImageTransformer::from_config(cfg.clone());
+        random_init(&mut model, 123);
+
+        let ex = TrainExample {
+            text_tokens: vec![4, 8, 2],
+            image_tokens: vec![1, 9, 13, 6],
+        };
+        let batch = assemble_batch(&cfg, &ex).expect("batch");
+
+        let mut g_std = Gradients::zeros_for(&model);
+        let cache = forward_train(&model, &batch.token_ids).expect("fwd");
+        let loss_std = backward(&model, &cache, &batch.predict_at, &batch.targets, &mut g_std).expect("bwd");
+
+        let mut g_ckpt = Gradients::zeros_for(&model);
+        let ckpt = forward_train_checkpointed(&model, &batch.token_ids).expect("ckpt fwd");
+        let loss_ckpt = backward_checkpointed(&model, &ckpt, &batch.predict_at, &batch.targets, &mut g_ckpt).expect("ckpt bwd");
+
+        assert!((loss_std - loss_ckpt).abs() < 1e-6, "loss mismatch: {loss_std} vs {loss_ckpt}");
+        let check = |name: &str, a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len(), "{name} len mismatch");
+            let max_diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+            assert!(max_diff < 1e-5, "{name} max diff {max_diff} >= 1e-5");
+        };
+        check("embed", &g_std.embed, &g_ckpt.embed);
+        check("pos_embed", &g_std.pos_embed, &g_ckpt.pos_embed);
+        check("final_norm", &g_std.final_norm_gamma, &g_ckpt.final_norm_gamma);
+        check("lm_head", &g_std.lm_head_w, &g_ckpt.lm_head_w);
+        for (li, (ba, bb)) in g_std.blocks.iter().zip(&g_ckpt.blocks).enumerate() {
+            check(&format!("b{li}.q"), &ba.q_proj_w, &bb.q_proj_w);
+            check(&format!("b{li}.k"), &ba.k_proj_w, &bb.k_proj_w);
+            check(&format!("b{li}.v"), &ba.v_proj_w, &bb.v_proj_w);
+            check(&format!("b{li}.o"), &ba.o_proj_w, &bb.o_proj_w);
+            check(&format!("b{li}.gate"), &ba.mlp_gate_w, &bb.mlp_gate_w);
+            check(&format!("b{li}.up"), &ba.mlp_up_w, &bb.mlp_up_w);
+            check(&format!("b{li}.down"), &ba.mlp_down_w, &bb.mlp_down_w);
+        }
     }
 }

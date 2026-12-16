@@ -277,6 +277,8 @@ impl HiDreamRunner {
         let mut scheduler: Box<dyn DenoiseScheduler> = if use_cfg {
             let steps = if opts.steps == 0 { 50 } else { opts.steps };
             Box::new(UniPCScheduler::new(steps, 3.0))
+        } else if opts.steps > 0 && opts.steps != DEFAULT_TIMESTEPS.len() {
+            Box::new(Schedule::linspaced(SchedulerKind::Flash, opts.steps, 1.0))
         } else {
             Box::new(Schedule::from_timesteps(SchedulerKind::Flash, &DEFAULT_TIMESTEPS))
         };

@@ -21,42 +21,48 @@ impl GRN {
         self.gamma.len()
     }
 
-    /// In-place GRN on a single `[dim]` token.
+    /// In-place GRN on a single `[dim]` token (H=W=1 spatial degenerate case:
+    /// per-channel spatial norm is `|x[c]|`, normalized against the mean across channels).
     pub fn forward(&self, x: &mut [f32]) {
-        let dim = self.gamma.len();
-        debug_assert_eq!(x.len(), dim);
-
-        // L2 norm of the vector
-        let norm: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
-
-        // For single-token case, mean_norm = norm
-        let gx = if norm > 1e-8 { 1.0 } else { 0.0 };
-
-        for i in 0..dim {
-            x[i] = x[i] + x[i] * self.gamma[i] * gx + self.beta[i];
-        }
+        self.forward_batch(x, 1);
     }
 
-    /// In-place GRN over `[num_tokens, dim]` tokens.
+    /// In-place ConvNeXt V2 Global Response Normalization over `[num_tokens, dim]`.
+    ///
+    /// Computes per-channel L2 norm across all spatial positions `(H * W = num_tokens)`,
+    /// divides by the mean norm across channels, and applies residual affine scaling:
+    ///   `Gx[c] = sqrt(sum_t x[t, c]^2)`
+    ///   `Nx[c] = Gx[c] / (mean_c(Gx) + 1e-6)`
+    ///   `x[t, c] = x[t, c] + gamma[c] * x[t, c] * Nx[c] + beta[c]`
     pub fn forward_batch(&self, x: &mut [f32], num_tokens: usize) {
         let dim = self.gamma.len();
         debug_assert_eq!(x.len(), num_tokens * dim);
-
-        // Compute per-token L2 norms
-        let mut norms = vec![0.0f32; num_tokens];
-        for t in 0..num_tokens {
-            let token = &x[t * dim..(t + 1) * dim];
-            norms[t] = token.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if num_tokens == 0 || dim == 0 {
+            return;
         }
 
-        // Mean norm across tokens
-        let mean_norm = norms.iter().sum::<f32>() / num_tokens as f32 + 1e-8;
+        // Spatial L2 norm per channel across all tokens.
+        let mut gx = vec![0.0f32; dim];
+        for t in 0..num_tokens {
+            let token = &x[t * dim..(t + 1) * dim];
+            for c in 0..dim {
+                gx[c] += token[c] * token[c];
+            }
+        }
+        let mut sum_gx = 0.0f32;
+        for c in 0..dim {
+            gx[c] = gx[c].sqrt();
+            sum_gx += gx[c];
+        }
+        let denom = sum_gx / dim as f32 + 1e-6;
+        for c in 0..dim {
+            gx[c] /= denom;
+        }
 
         for t in 0..num_tokens {
-            let gx = norms[t] / mean_norm;
             let token = &mut x[t * dim..(t + 1) * dim];
-            for i in 0..dim {
-                token[i] = token[i] + token[i] * self.gamma[i] * gx + self.beta[i];
+            for c in 0..dim {
+                token[c] = token[c] + self.gamma[c] * token[c] * gx[c] + self.beta[c];
             }
         }
     }

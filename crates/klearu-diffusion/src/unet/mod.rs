@@ -465,7 +465,6 @@ impl UNet2DConditionModel {
         residual_scale: f32,
     ) -> Result<Vec<f32>> {
         use crate::metal_backend::*;
-        begin_batch();
         let h = self.config.sample_size;
         let w = self.config.sample_size;
         let n = (latent.len() / (self.config.in_channels * h * w)).max(1);
@@ -478,9 +477,10 @@ impl UNet2DConditionModel {
             for _ in 0..n { time_emb.extend_from_slice(&single); }
         }
 
-        // Upload latent: f32 → fp16 GPU buffer.
+        // Upload latent BEFORE begin_batch() so upload's flush() doesn't close the batch.
         let x_in = GpuTensor::upload_f32_as_f16(
             vec![n, self.config.in_channels, h, w], latent);
+        begin_batch();
 
         let trace = std::env::var_os("KLEARU_UNET_TRACE").is_some();
         let trace_stat = |name: &str, x: &GpuTensor| {
@@ -600,7 +600,6 @@ impl UNet2DConditionModel {
         residual_scale: f32,
     ) -> Result<Vec<f32>> {
         use crate::metal_backend::*;
-        begin_batch();
         if !self.config.is_sdxl() {
             return Err(DiffusionError::Unsupported(
                 "forward_sdxl_gpu called on a non-SDXL UNet config".into(),
@@ -641,10 +640,11 @@ impl UNet2DConditionModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
-        // Upload latent.
+        // Upload latent BEFORE begin_batch() so the whole UNet pass stays batched.
         let t = std::time::Instant::now();
         let x_in = GpuTensor::upload_f32_as_f16(
             vec![n, self.config.in_channels, h, w], latent);
+        begin_batch();
         let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&x_in, n, h, w);
         drop(x_in);
         tick("conv_in", t);
@@ -1089,8 +1089,6 @@ impl UNet2DConditionModel {
         let cfg_batch = n / num_frames;
         let text_seq = text_embedding.len() / (n * self.config.cross_attention_dim);
 
-        begin_batch();
-
         // Time embedding (CPU, small). Replicate for all n samples,
         // then add per-sample TextTimeEmbedding (same order as
         // forward_sdxl_gpu_with_controlnet).
@@ -1111,9 +1109,10 @@ impl UNet2DConditionModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
-        // Upload latent — all frames at once.
+        // Upload latent BEFORE begin_batch() so upload's flush() doesn't kill the batch.
         let x_in = GpuTensor::upload_f32_as_f16(
             vec![n, self.config.in_channels, h, w], latent);
+        begin_batch();
         let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&x_in, n, h, w);
         drop(x_in);
 

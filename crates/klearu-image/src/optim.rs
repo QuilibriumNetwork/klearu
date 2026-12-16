@@ -103,7 +103,8 @@ impl AdamW {
     }
 }
 
-/// One AdamW update for a single flat parameter buffer.
+/// One AdamW update for a single flat parameter buffer (parallelized via Rayon
+/// for large parameter tensors).
 fn update_buf(
     param: &mut [f32],
     grad: &[f32],
@@ -118,15 +119,38 @@ fn update_buf(
     debug_assert_eq!(param.len(), v.len());
     let beta1 = cfg.beta1;
     let beta2 = cfg.beta2;
+    let one_m_b1 = 1.0 - beta1;
+    let one_m_b2 = 1.0 - beta2;
     let eps = cfg.eps;
-    let wd = if decay { cfg.weight_decay } else { 0.0 };
-    for i in 0..param.len() {
-        let g = grad[i];
-        m[i] = beta1 * m[i] + (1.0 - beta1) * g;
-        v[i] = beta2 * v[i] + (1.0 - beta2) * g * g;
-        // Bias correction is folded into lr_t and eps; decay uses base lr.
-        param[i] *= 1.0 - cfg.lr * wd;
-        param[i] -= lr_t * m[i] / (v[i].sqrt() + eps);
+    let decay_mul = 1.0 - cfg.lr * if decay { cfg.weight_decay } else { 0.0 };
+
+    if param.len() >= 16_384 {
+        use rayon::prelude::*;
+        const CHUNK: usize = 8192;
+        param
+            .par_chunks_mut(CHUNK)
+            .zip(grad.par_chunks(CHUNK))
+            .zip(m.par_chunks_mut(CHUNK))
+            .zip(v.par_chunks_mut(CHUNK))
+            .for_each(|(((pc, gc), mc), vc)| {
+                for i in 0..pc.len() {
+                    let g = gc[i];
+                    let mi = beta1 * mc[i] + one_m_b1 * g;
+                    let vi = beta2 * vc[i] + one_m_b2 * g * g;
+                    mc[i] = mi;
+                    vc[i] = vi;
+                    pc[i] = pc[i] * decay_mul - lr_t * mi / (vi.sqrt() + eps);
+                }
+            });
+    } else {
+        for i in 0..param.len() {
+            let g = grad[i];
+            let mi = beta1 * m[i] + one_m_b1 * g;
+            let vi = beta2 * v[i] + one_m_b2 * g * g;
+            m[i] = mi;
+            v[i] = vi;
+            param[i] = param[i] * decay_mul - lr_t * mi / (vi.sqrt() + eps);
+        }
     }
 }
 

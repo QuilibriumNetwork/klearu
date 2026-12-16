@@ -75,13 +75,13 @@ impl Model {
             Some(linear::Linear::new(config.hidden_size, config.vocab_size))
         };
 
-        // Count full-attention layers for KV cache allocation
-        let num_full_attn_layers = (0..config.num_layers)
-            .filter(|&i| config.layer_type(i) == LayerType::FullAttention)
-            .count();
-
-        let kv_caches = KvCacheStore::new(
-            config.num_layers,
+        // Allocate KV caches only for FullAttention layers (0 bytes for
+        // LinearAttention layers — saves 4x KV RAM on hybrid Qwen3.5 models).
+        let needs_kv: Vec<bool> = (0..config.num_layers)
+            .map(|i| config.layer_type(i) == LayerType::FullAttention)
+            .collect();
+        let kv_caches = KvCacheStore::new_masked(
+            &needs_kv,
             config.num_kv_heads,
             if config.is_qwen35() {
                 config.max_seq_len.min(8192)
@@ -100,8 +100,6 @@ impl Model {
                 }
             }
         }
-
-        let _ = num_full_attn_layers; // used for documentation/clarity
 
         Self {
             config,
@@ -150,8 +148,11 @@ impl Model {
         // Always create a separate lm_head (even for tie_word_embeddings)
         let lm_head = Some(linear::Linear::new(config.hidden_size, config.vocab_size));
 
-        let kv_caches = KvCacheStore::new(
-            config.num_layers,
+        let needs_kv: Vec<bool> = (0..config.num_layers)
+            .map(|i| config.layer_type(i) == LayerType::FullAttention)
+            .collect();
+        let kv_caches = KvCacheStore::new_masked(
+            &needs_kv,
             config.num_kv_heads,
             if config.is_qwen35() {
                 config.max_seq_len.min(8192)
@@ -392,6 +393,18 @@ impl Model {
         let mut mlp_out = vec![0.0f32; hidden_size];
         let mut gate_buf = vec![0.0f32; intermediate_size];
         let mut up_buf = vec![0.0f32; intermediate_size];
+        let max_seq = if self.config.is_qwen35() {
+            self.config.max_seq_len.min(8192)
+        } else {
+            self.config.max_seq_len
+        };
+        let mut attn_scratch = attention::AttentionScratch::new(
+            self.config.num_heads,
+            self.config.num_kv_heads,
+            self.config.head_dim,
+            max_seq,
+            self.config.is_qwen35(),
+        );
 
         for layer_idx in 0..self.config.num_layers {
             // Pre-attention norm
@@ -401,12 +414,13 @@ impl Model {
             // Attention (dispatch based on layer type)
             match &self.layers[layer_idx].attention {
                 AttentionLayer::Standard(attn) => {
-                    attn.forward_into(
+                    attn.forward_into_buffered(
                         &norm_buf,
                         position,
                         &self.rope,
                         self.kv_caches.layer_mut(layer_idx),
                         &mut attn_out,
+                        &mut attn_scratch,
                     );
                 }
                 AttentionLayer::GatedDeltaNet(dn) => {
@@ -639,6 +653,18 @@ impl Model {
         let mut mlp_out = vec![0.0f32; hidden_size];
         let mut gate_buf = vec![0.0f32; intermediate_size];
         let mut up_buf = vec![0.0f32; intermediate_size];
+        let max_seq = if self.config.is_qwen35() {
+            self.config.max_seq_len.min(8192)
+        } else {
+            self.config.max_seq_len
+        };
+        let mut attn_scratch = attention::AttentionScratch::new(
+            self.config.num_heads,
+            self.config.num_kv_heads,
+            self.config.head_dim,
+            max_seq,
+            self.config.is_qwen35(),
+        );
 
         for layer_idx in 0..self.config.num_layers {
             // Pre-attention norm
@@ -648,12 +674,13 @@ impl Model {
             // Attention (dispatch based on layer type)
             match &self.layers[layer_idx].attention {
                 AttentionLayer::Standard(attn) => {
-                    attn.forward_into(
+                    attn.forward_into_buffered(
                         &norm_buf,
                         position,
                         &self.rope,
                         self.kv_caches.layer_mut(layer_idx),
                         &mut attn_out,
+                        &mut attn_scratch,
                     );
                 }
                 AttentionLayer::GatedDeltaNet(dn) => {
@@ -695,12 +722,12 @@ impl Model {
     }
 
     /// Prefill multiple tokens (initial prompt processing).
-    /// Returns logits for the last token only.
+    /// Runs `lm_head` ONLY on the final token (skipping N-1 wasted vocab projections).
     pub fn forward_prefill(&mut self, token_ids: &[u32]) -> Vec<f32> {
-        let mut logits = Vec::new();
-        for (pos, &token_id) in token_ids.iter().enumerate() {
-            logits = self.forward_decode(token_id, pos);
+        if token_ids.is_empty() {
+            return Vec::new();
         }
+        let (_, logits) = self.forward_prefill_hidden_and_logits(token_ids);
         logits
     }
 
@@ -730,6 +757,18 @@ impl Model {
         let mut mlp_out = vec![0.0f32; hidden_size];
         let mut gate_buf = vec![0.0f32; intermediate_size];
         let mut up_buf = vec![0.0f32; intermediate_size];
+        let max_seq = if self.config.is_qwen35() {
+            self.config.max_seq_len.min(8192)
+        } else {
+            self.config.max_seq_len
+        };
+        let mut attn_scratch = attention::AttentionScratch::new(
+            self.config.num_heads,
+            self.config.num_kv_heads,
+            self.config.head_dim,
+            max_seq,
+            self.config.is_qwen35(),
+        );
 
         for (pos, &token_id) in token_ids.iter().enumerate() {
             // Embed the token
@@ -741,12 +780,13 @@ impl Model {
 
                 match &self.layers[layer_idx].attention {
                     AttentionLayer::Standard(attn) => {
-                        attn.forward_into(
+                        attn.forward_into_buffered(
                             &norm_buf,
                             pos,
                             &self.rope,
                             self.kv_caches.layer_mut(layer_idx),
                             &mut attn_out,
+                            &mut attn_scratch,
                         );
                     }
                     AttentionLayer::GatedDeltaNet(dn) => {

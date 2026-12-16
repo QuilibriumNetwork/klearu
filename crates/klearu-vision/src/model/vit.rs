@@ -6,7 +6,7 @@
 /// Supports CLS token pooling (standard ViT) or global average pooling (DINOv2/SigLIP).
 
 use crate::config::ViTConfig;
-use crate::layers::{Conv2d, LayerNorm, LinearBias, gelu_inplace};
+use crate::layers::{Conv2d, LayerNorm, LayerScale, LinearBias, RoPE2d, gelu_inplace};
 
 /// Pool type for extracting the final representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,13 +58,16 @@ impl ViTPatchEmbed {
     }
 }
 
-/// ViT transformer block: LayerNorm → MHA → residual → LayerNorm → MLP → residual.
+/// ViT transformer block: LayerNorm → MHA → optional LayerScale → residual →
+/// LayerNorm → MLP → optional LayerScale → residual.
 pub struct ViTBlock {
     pub norm1: LayerNorm,
     pub attn: ViTSelfAttention,
+    pub ls1: Option<LayerScale>,
     pub norm2: LayerNorm,
     pub mlp_fc1: LinearBias,
     pub mlp_fc2: LinearBias,
+    pub ls2: Option<LayerScale>,
 }
 
 impl ViTBlock {
@@ -72,25 +75,32 @@ impl ViTBlock {
         Self {
             norm1: LayerNorm::new(embed_dim, eps),
             attn: ViTSelfAttention::new(embed_dim, num_heads),
+            ls1: None,
             norm2: LayerNorm::new(embed_dim, eps),
             mlp_fc1: LinearBias::new(embed_dim, mlp_hidden),
             mlp_fc2: LinearBias::new(mlp_hidden, embed_dim),
+            ls2: None,
         }
     }
 
     /// Forward pass on `[seq_len, embed_dim]` tokens (in-place on the token buffer).
     pub fn forward(&self, tokens: &mut [f32], seq_len: usize, embed_dim: usize) {
-        // x = x + attn(norm1(x))
+        // x = x + ls1(attn(norm1(x)))
         let mut normed = tokens.to_vec();
         for t in 0..seq_len {
             self.norm1.forward(&mut normed[t * embed_dim..(t + 1) * embed_dim]);
         }
-        let attn_out = self.attn.forward(&normed, seq_len);
+        let mut attn_out = self.attn.forward(&normed, seq_len);
+        if let Some(ref ls1) = self.ls1 {
+            for t in 0..seq_len {
+                ls1.forward(&mut attn_out[t * embed_dim..(t + 1) * embed_dim]);
+            }
+        }
         for (x, a) in tokens.iter_mut().zip(attn_out.iter()) {
             *x += a;
         }
 
-        // x = x + mlp(norm2(x))
+        // x = x + ls2(mlp(norm2(x)))
         let mut mlp_buf = vec![0.0f32; self.mlp_fc1.out_features()];
         let mut mlp_out = vec![0.0f32; embed_dim];
         for t in 0..seq_len {
@@ -101,6 +111,9 @@ impl ViTBlock {
             self.mlp_fc1.forward(&normed_token, &mut mlp_buf);
             gelu_inplace(&mut mlp_buf);
             self.mlp_fc2.forward(&mlp_buf, &mut mlp_out);
+            if let Some(ref ls2) = self.ls2 {
+                ls2.forward(&mut mlp_out);
+            }
 
             for d in 0..embed_dim {
                 token[d] += mlp_out[d];
@@ -130,6 +143,17 @@ impl ViTSelfAttention {
 
     /// Forward: `[seq_len, dim]` → `[seq_len, dim]`.
     pub fn forward(&self, input: &[f32], seq_len: usize) -> Vec<f32> {
+        self.forward_with_rope(input, seq_len, None)
+    }
+
+    /// Forward with optional 2D RoPE `(rope, grid_h, grid_w, has_cls)` applied to
+    /// patch Q and K tokens (leaving the leading CLS token unrotated when present).
+    pub fn forward_with_rope(
+        &self,
+        input: &[f32],
+        seq_len: usize,
+        rope_2d: Option<(&RoPE2d, usize, usize, bool)>,
+    ) -> Vec<f32> {
         let dim = self.num_heads * self.head_dim;
 
         // QKV projection
@@ -139,6 +163,30 @@ impl ViTSelfAttention {
                 &input[t * dim..(t + 1) * dim],
                 &mut qkv_buf[t * dim * 3..(t + 1) * dim * 3],
             );
+        }
+
+        // Apply 2D RoPE to patch Q & K per head when provided (e.g. EVA-02).
+        if let Some((rope, grid_h, grid_w, has_cls)) = rope_2d {
+            let patch_start = usize::from(has_cls);
+            for head in 0..self.num_heads {
+                let head_offset = head * self.head_dim;
+                for row in 0..grid_h {
+                    for col in 0..grid_w {
+                        let t = patch_start + row * grid_w + col;
+                        if t >= seq_len {
+                            continue;
+                        }
+                        let base = t * dim * 3;
+                        let (q_part, kv_part) = qkv_buf[base..base + 2 * dim].split_at_mut(dim);
+                        rope.apply(
+                            &mut q_part[head_offset..head_offset + self.head_dim],
+                            &mut kv_part[head_offset..head_offset + self.head_dim],
+                            row,
+                            col,
+                        );
+                    }
+                }
+            }
         }
 
         let scale = (self.head_dim as f32).powf(-0.5);

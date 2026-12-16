@@ -36,34 +36,50 @@ impl ConvNextBlock {
         let mut conv_out = vec![0.0f32; dim * spatial];
         self.dwconv.forward(input, h, w, &mut conv_out);
 
-        // Permute to [H*W, C], apply norm + MLP, permute back
-        let mut fc1_buf = vec![0.0f32; 4 * dim];
+        let hidden = 4 * dim;
         let mut fc2_buf = vec![0.0f32; dim];
 
-        for p in 0..spatial {
-            // Gather channel values for this spatial position
+        if let Some(ref grn) = self.grn {
+            // ConvNeXt V2 GRN aggregates spatial L2 norms across ALL H*W positions
+            // per channel, so evaluate fc1+GELU over the full spatial grid first.
+            let mut all_fc1 = vec![0.0f32; spatial * hidden];
             let mut token = vec![0.0f32; dim];
-            for c in 0..dim {
-                token[c] = conv_out[c * spatial + p];
+            for p in 0..spatial {
+                for c in 0..dim {
+                    token[c] = conv_out[c * spatial + p];
+                }
+                self.norm.forward(&mut token);
+                let fc1_slice = &mut all_fc1[p * hidden..(p + 1) * hidden];
+                self.fc1.forward(&token, fc1_slice);
+                gelu_inplace(fc1_slice);
             }
-
-            self.norm.forward(&mut token);
-            self.fc1.forward(&token, &mut fc1_buf);
-            gelu_inplace(&mut fc1_buf);
-
-            if let Some(ref grn) = self.grn {
-                grn.forward(&mut fc1_buf);
+            grn.forward_batch(&mut all_fc1, spatial);
+            for p in 0..spatial {
+                self.fc2.forward(&all_fc1[p * hidden..(p + 1) * hidden], &mut fc2_buf);
+                if let Some(ref ls) = self.layer_scale {
+                    ls.forward(&mut fc2_buf);
+                }
+                for c in 0..dim {
+                    input[c * spatial + p] += fc2_buf[c];
+                }
             }
-
-            self.fc2.forward(&fc1_buf, &mut fc2_buf);
-
-            if let Some(ref ls) = self.layer_scale {
-                ls.forward(&mut fc2_buf);
-            }
-
-            // Residual and scatter back
-            for c in 0..dim {
-                input[c * spatial + p] += fc2_buf[c];
+        } else {
+            let mut fc1_buf = vec![0.0f32; hidden];
+            let mut token = vec![0.0f32; dim];
+            for p in 0..spatial {
+                for c in 0..dim {
+                    token[c] = conv_out[c * spatial + p];
+                }
+                self.norm.forward(&mut token);
+                self.fc1.forward(&token, &mut fc1_buf);
+                gelu_inplace(&mut fc1_buf);
+                self.fc2.forward(&fc1_buf, &mut fc2_buf);
+                if let Some(ref ls) = self.layer_scale {
+                    ls.forward(&mut fc2_buf);
+                }
+                for c in 0..dim {
+                    input[c * spatial + p] += fc2_buf[c];
+                }
             }
         }
     }

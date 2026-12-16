@@ -69,6 +69,11 @@ impl Bf16Weights {
             self.len,
             other.len(),
         );
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe { bf16_dot_f32_neon(&self.data, other) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         self.data
             .iter()
             .zip(other.iter())
@@ -127,11 +132,135 @@ impl Bf16FullMode {
             a.len(),
             b.len(),
         );
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe { bf16_dot_bf16_neon(a, b) };
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         a.iter()
             .zip(b.iter())
             .map(|(x, y)| x.to_f32() * y.to_f32())
             .sum()
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn bf16_dot_f32_neon(a: &[bf16], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let a_ptr = a.as_ptr() as *const u16;
+    let b_ptr = b.as_ptr();
+
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let w01 = vld1q_u16(a_ptr.add(i));
+        let w23 = vld1q_u16(a_ptr.add(i + 8));
+
+        let f0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(w01)));
+        let f1 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(w01));
+        let f2 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(w23)));
+        let f3 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(w23));
+
+        acc0 = vfmaq_f32(acc0, f0, vld1q_f32(b_ptr.add(i)));
+        acc1 = vfmaq_f32(acc1, f1, vld1q_f32(b_ptr.add(i + 4)));
+        acc2 = vfmaq_f32(acc2, f2, vld1q_f32(b_ptr.add(i + 8)));
+        acc3 = vfmaq_f32(acc3, f3, vld1q_f32(b_ptr.add(i + 12)));
+        i += 16;
+    }
+    if i + 8 <= n {
+        let w01 = vld1q_u16(a_ptr.add(i));
+        let f0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(w01)));
+        let f1 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(w01));
+        acc0 = vfmaq_f32(acc0, f0, vld1q_f32(b_ptr.add(i)));
+        acc1 = vfmaq_f32(acc1, f1, vld1q_f32(b_ptr.add(i + 4)));
+        i += 8;
+    }
+    if i + 4 <= n {
+        let w0 = vld1_u16(a_ptr.add(i));
+        let f0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(w0));
+        acc0 = vfmaq_f32(acc0, f0, vld1q_f32(b_ptr.add(i)));
+        i += 4;
+    }
+
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+    while i < n {
+        sum += a[i].to_f32() * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn bf16_dot_bf16_neon(a: &[bf16], b: &[bf16]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let a_ptr = a.as_ptr() as *const u16;
+    let b_ptr = b.as_ptr() as *const u16;
+
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
+
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let wa01 = vld1q_u16(a_ptr.add(i));
+        let wb01 = vld1q_u16(b_ptr.add(i));
+        let wa23 = vld1q_u16(a_ptr.add(i + 8));
+        let wb23 = vld1q_u16(b_ptr.add(i + 8));
+
+        let fa0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(wa01)));
+        let fb0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(wb01)));
+        let fa1 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(wa01));
+        let fb1 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(wb01));
+        let fa2 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(wa23)));
+        let fb2 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(wb23)));
+        let fa3 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(wa23));
+        let fb3 = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(wb23));
+
+        acc0 = vfmaq_f32(acc0, fa0, fb0);
+        acc1 = vfmaq_f32(acc1, fa1, fb1);
+        acc2 = vfmaq_f32(acc2, fa2, fb2);
+        acc3 = vfmaq_f32(acc3, fa3, fb3);
+        i += 16;
+    }
+    if i + 8 <= n {
+        let wa01 = vld1q_u16(a_ptr.add(i));
+        let wb01 = vld1q_u16(b_ptr.add(i));
+        acc0 = vfmaq_f32(
+            acc0,
+            vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(wa01))),
+            vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(wb01))),
+        );
+        acc1 = vfmaq_f32(
+            acc1,
+            vreinterpretq_f32_u32(vshll_high_n_u16::<16>(wa01)),
+            vreinterpretq_f32_u32(vshll_high_n_u16::<16>(wb01)),
+        );
+        i += 8;
+    }
+    if i + 4 <= n {
+        let wa0 = vld1_u16(a_ptr.add(i));
+        let wb0 = vld1_u16(b_ptr.add(i));
+        acc0 = vfmaq_f32(
+            acc0,
+            vreinterpretq_f32_u32(vshll_n_u16::<16>(wa0)),
+            vreinterpretq_f32_u32(vshll_n_u16::<16>(wb0)),
+        );
+        i += 4;
+    }
+
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+    while i < n {
+        sum += a[i].to_f32() * b[i].to_f32();
+        i += 1;
+    }
+    sum
 }
 
 // ===========================================================================

@@ -72,18 +72,43 @@ impl Gradients {
     /// Average accumulated examples, then clip their global gradient norm.
     /// Returns the norm before clipping. Refuse non-finite gradients.
     pub fn average_and_clip(&mut self, examples: usize, max_norm: f32) -> crate::Result<f32> {
+        use rayon::prelude::*;
         if examples == 0 || !max_norm.is_finite() || max_norm <= 0.0 {
             return Err(crate::ImageGenError::Config("invalid gradient averaging/clipping configuration".into()));
         }
         let scale = 1.0 / examples as f32;
         let mut sum = 0.0_f64;
         self.for_each_buffer_mut(|buf| {
-            for x in buf { *x *= scale; sum += (*x as f64).powi(2); }
+            if buf.len() >= 16_384 {
+                sum += buf
+                    .par_chunks_mut(8192)
+                    .map(|chunk| {
+                        let mut local = 0.0_f64;
+                        for x in chunk {
+                            *x *= scale;
+                            local += (*x as f64) * (*x as f64);
+                        }
+                        local
+                    })
+                    .sum::<f64>();
+            } else {
+                for x in buf {
+                    *x *= scale;
+                    sum += (*x as f64) * (*x as f64);
+                }
+            }
         });
         let norm = sum.sqrt() as f32;
         if !norm.is_finite() { return Err(crate::ImageGenError::Config("non-finite gradient norm".into())); }
         if norm > max_norm {
-            self.for_each_buffer_mut(|buf| { for x in buf { *x *= max_norm / norm; } });
+            let clip = max_norm / norm;
+            self.for_each_buffer_mut(|buf| {
+                if buf.len() >= 16_384 {
+                    buf.par_iter_mut().for_each(|x| *x *= clip);
+                } else {
+                    for x in buf { *x *= clip; }
+                }
+            });
         }
         Ok(norm)
     }

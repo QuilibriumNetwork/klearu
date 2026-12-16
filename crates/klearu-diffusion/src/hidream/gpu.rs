@@ -22,10 +22,11 @@ use crate::hidream::layers::Linear;
 use crate::hidream::model::{Attention, DecoderLayer, Mlp};
 use crate::hidream::mrope;
 use crate::metal_backend::{
-    bias_add_f16_gpu, eadd_f16_gpu, emul_f16_gpu, gqa_repeat_f16_gpu, mpsgraph_sdpa_bf16_gpu,
+    begin_batch, bias_add_f16_gpu, blit_copy_f16, eadd_f16_gpu,
+    flash_attention_best_f16_gpu, flash_attention_gqa_f16_gpu, gqa_repeat_f16_gpu,
     permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_apply_f16_gpu,
-    sgemm_f16_a_btrans_buf, silu_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer,
-    GpuTensor,
+    scoped_f32_sgemm, sgemm_f16_a_btrans_buf, swiglu_f16_gpu, upload_bf16_bytes,
+    upload_f32_as_f16_buffer, AttentionMask, GpuTensor,
 };
 use crate::weight::loader::ComponentTensors;
 use crate::Result;
@@ -242,69 +243,72 @@ impl GpuAttention {
         rope_apply_f16_gpu(&mut k, cos, sin, n, nkv, dh);
         lap!("qkv+norm+rope");
 
-        // 3. Head-major permute + GQA repeat, then full (unmasked) SDPA.
+        // 3. Head-major permute + GPU hybrid-mask GQA FlashAttention.
+        //    For standard head dims (32, 64, 96, 128 — HiDream-O1 uses 128),
+        //    a single GPU kernel handles GQA and the hybrid causal/bidirectional
+        //    mask with zero gqa_repeat, zero O(L²) score matrix, and zero CPU syncs!
         let q_hl = permute_lh_to_hl_f16_gpu(&q, 1, n, nh, dh); // [nh, n, dh]
         let k_hl0 = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh); // [nkv, n, dh]
         let v_hl0 = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
-        let mut k_hl = GpuTensor::new_f16(vec![nh * n * dh]);
-        let mut v_hl = GpuTensor::new_f16(vec![nh * n * dh]);
-        gqa_repeat_f16_gpu(&k_hl0, &mut k_hl, n_rep, n * dh);
-        gqa_repeat_f16_gpu(&v_hl0, &mut v_hl, n_rep, n * dh);
         let mut o_hl = GpuTensor::new_f16(vec![nh * n * dh]);
-        mpsgraph_sdpa_bf16_gpu(&q_hl, &k_hl, &v_hl, &mut o_hl, 1, nh, n, n, dh, scale);
-        let out = permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh); // [n, nh*dh]
-        lap!("attn");
-
-        // 4. Text-causal fixup (rows 0..txt_len-1; the `<tms>` row txt_len-1 is
-        //    bidirectional, handled correctly by the full SDPA above).
         let n_text = txt_len.saturating_sub(1);
-        if n_text > 0 {
-            let qf = download_prefix(&q, n_text * nh * dh);
-            let kf = download_prefix(&k, n_text * nkv * dh);
-            let vf = download_prefix(&v, n_text * nkv * dh);
-            let mut o_text = vec![0.0_f32; n_text * nh * dh];
-            for qi in 0..n_text {
-                let last = qi + 1;
-                for h in 0..nh {
-                    let kv_h = h / n_rep;
-                    let q_off = (qi * nh + h) * dh;
-                    let mut scores = vec![0.0_f32; last];
-                    let mut max = f32::NEG_INFINITY;
-                    for (ki, sc) in scores.iter_mut().enumerate() {
-                        let k_off = (ki * nkv + kv_h) * dh;
-                        let mut s = 0.0_f32;
-                        for d in 0..dh {
-                            s += qf[q_off + d] * kf[k_off + d];
+        let mask = if n_text > 0 {
+            AttentionMask::HybridPrefixCausal(n_text)
+        } else {
+            AttentionMask::None
+        };
+        let out = if flash_attention_gqa_f16_gpu(
+            &q_hl, &k_hl0, &v_hl0, &mut o_hl, 1, nh, nkv, n, n, n, dh, scale, mask,
+        ) {
+            lap!("attn");
+            permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh)
+        } else {
+            // Fallback for tiny test head_dims (e.g. dh = 16).
+            let mut k_hl = GpuTensor::new_f16(vec![nh * n * dh]);
+            let mut v_hl = GpuTensor::new_f16(vec![nh * n * dh]);
+            gqa_repeat_f16_gpu(&k_hl0, &mut k_hl, n_rep, n * dh);
+            gqa_repeat_f16_gpu(&v_hl0, &mut v_hl, n_rep, n * dh);
+            flash_attention_best_f16_gpu(&q_hl, &k_hl, &v_hl, &mut o_hl, 1, nh, n, n, dh, scale);
+            let out = permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh);
+            lap!("attn");
+            if n_text > 0 {
+                let qf = download_prefix(&q, n_text * nh * dh);
+                let kf = download_prefix(&k, n_text * nkv * dh);
+                let vf = download_prefix(&v, n_text * nkv * dh);
+                let mut o_text = vec![0.0_f32; n_text * nh * dh];
+                let mut scores = vec![0.0_f32; n_text];
+                for qi in 0..n_text {
+                    let last = qi + 1;
+                    for h in 0..nh {
+                        let kv_h = h / n_rep;
+                        let q_off = (qi * nh + h) * dh;
+                        let mut max = f32::NEG_INFINITY;
+                        for (ki, sc) in scores[..last].iter_mut().enumerate() {
+                            let k_off = (ki * nkv + kv_h) * dh;
+                            let mut s = 0.0_f32;
+                            for d in 0..dh { s += qf[q_off + d] * kf[k_off + d]; }
+                            s *= scale;
+                            *sc = s;
+                            if s > max { max = s; }
                         }
-                        s *= scale;
-                        *sc = s;
-                        if s > max {
-                            max = s;
-                        }
-                    }
-                    let mut sum = 0.0_f32;
-                    for s in scores.iter_mut() {
-                        *s = (*s - max).exp();
-                        sum += *s;
-                    }
-                    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-                    let o_off = (qi * nh + h) * dh;
-                    for (ki, &w) in scores.iter().enumerate() {
-                        let w = w * inv;
-                        let v_off = (ki * nkv + kv_h) * dh;
-                        for d in 0..dh {
-                            o_text[o_off + d] += w * vf[v_off + d];
+                        let mut sum = 0.0_f32;
+                        for s in scores[..last].iter_mut() { *s = (*s - max).exp(); sum += *s; }
+                        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                        let o_off = (qi * nh + h) * dh;
+                        for (ki, &w) in scores[..last].iter().enumerate() {
+                            let w = w * inv;
+                            let v_off = (ki * nkv + kv_h) * dh;
+                            for d in 0..dh { o_text[o_off + d] += w * vf[v_off + d]; }
                         }
                     }
                 }
+                write_prefix(&out, &o_text);
+                begin_batch();
             }
-            write_prefix(&out, &o_text);
-        }
+            out
+        };
         lap!("text_attn");
 
-        // Re-open the batch (the text-fixup download/write flushed it) so o_proj
-        // + the MLP cluster coalesce until the next layer's SDPA flush.
-        crate::metal_backend::begin_batch();
         // 5. Output projection (GPU).
         let result = self.o_proj.forward(&out, n);
         lap!("o_proj");
@@ -343,12 +347,11 @@ impl GpuMlp {
         })
     }
 
-    /// SwiGLU, fully GPU-resident: `down(silu(gate(x)) * up(x))`.
+    /// SwiGLU, fully GPU-resident: `down(silu(gate(x)) * up(x))` with fused swiglu kernel.
     pub fn forward(&self, x: &GpuTensor, n: usize) -> GpuTensor {
         let mut gate = self.gate_proj.forward(x, n); // [n, inter]
         let up = self.up_proj.forward(x, n);
-        silu_f16_gpu(&mut gate);
-        emul_f16_gpu(&mut gate, &up);
+        swiglu_f16_gpu(&mut gate, &up);
         self.down_proj.forward(&gate, n) // [n, hidden]
     }
 }
@@ -429,11 +432,16 @@ impl GpuPatchEmbed {
         })
     }
 
-    /// `z`: [n, PATCH_DIM] → [n, hidden] (CPU in/out, matmuls on GPU).
-    pub fn forward(&self, z: &[f32], n: usize) -> Vec<f32> {
+    /// `z`: [n, PATCH_DIM] → GPU tensor `[n, hidden]` (no CPU roundtrip).
+    pub fn forward_gpu(&self, z: &[f32], n: usize) -> GpuTensor {
         let zg = GpuTensor::upload_f32_as_f16(vec![n, self.proj1.in_features], z);
         let mid = self.proj1.forward(&zg, n);
-        self.proj2.forward(&mid, n).download_to_f32()
+        self.proj2.forward(&mid, n)
+    }
+
+    /// `z`: [n, PATCH_DIM] → [n, hidden] (CPU in/out, matmuls on GPU).
+    pub fn forward(&self, z: &[f32], n: usize) -> Vec<f32> {
+        self.forward_gpu(z, n).download_to_f32()
     }
 }
 
@@ -521,50 +529,47 @@ impl GpuHiDreamModel {
         w_patches: usize,
     ) -> Vec<f32> {
         use super::config::{PATCH_DIM, TMS_TOKEN_ID};
-        // Qwen3-VL's massive activations exceed f16's ±65504 in multiple matmuls
-        // (verified: the f16 path NaNs at ≥1024²), so force the f32 sgemm scratch
-        // path. (Attention uses MPSGraph SDPA, whose chain is f32 internally, so
-        // its f16 input cast is safe since q/k/v stay well under 65504.)
-        crate::metal_backend::set_use_f32_sgemm(true);
+        let _f32_guard = scoped_f32_sgemm(true);
         let hidden = self.hidden();
         let txt_len = text_ids.len();
         let image_len = h_patches * w_patches;
         let seq = txt_len + image_len;
 
-        // Assemble the initial sequence on CPU (text embeds + timestep-tms +
-        // patch-embedded image), then upload once. After this the whole layer
-        // stack runs GPU-resident with no per-op downloads.
-        let mut states = vec![0.0_f32; seq * hidden];
+        // Assemble text prefix on CPU; embed image patches directly on GPU
+        // (eliminating a GPU→CPU→GPU roundtrip on x_embedder).
+        let mut txt_states = vec![0.0_f32; txt_len * hidden];
         for (i, &id) in text_ids.iter().enumerate() {
             let off = id as usize * hidden;
-            states[i * hidden..(i + 1) * hidden].copy_from_slice(&self.embed_tokens[off..off + hidden]);
+            txt_states[i * hidden..(i + 1) * hidden].copy_from_slice(&self.embed_tokens[off..off + hidden]);
         }
         let t_emb = self.t_embedder1.forward(timestep);
         for (i, &id) in text_ids.iter().enumerate() {
             if id == TMS_TOKEN_ID {
-                states[i * hidden..(i + 1) * hidden].copy_from_slice(&t_emb);
+                txt_states[i * hidden..(i + 1) * hidden].copy_from_slice(&t_emb);
             }
         }
-        let v_emb = self.x_embedder.forward(z, image_len);
-        states[txt_len * hidden..].copy_from_slice(&v_emb);
+        let txt_gpu = GpuTensor::upload_f32_as_f16(vec![txt_len, hidden], &txt_states);
+        let v_emb_gpu = self.x_embedder.forward_gpu(z, image_len);
 
-        // RoPE tables → GPU buffers (built once per forward).
+        // RoPE tables → GPU buffers.
         let position_ids = super::model::build_position_ids_t2i(txt_len, h_patches, w_patches);
         let tc = &self.cfg.text_config;
         let rope = mrope::build_tables(&position_ids, seq, tc.head_dim(), tc.rope_theta, &tc.mrope_section());
         let cos_buf = upload_f32_as_f16_buffer(&rope.cos);
         let sin_buf = upload_f32_as_f16_buffer(&rope.sin);
 
-        let mut hg = GpuTensor::upload_f32_as_f16(vec![seq, hidden], &states);
+        begin_batch();
+        let mut hg = GpuTensor::new_f16(vec![seq, hidden]);
+        blit_copy_f16(&txt_gpu.buffer, 0, &hg.buffer, 0, txt_len * hidden);
+        blit_copy_f16(&v_emb_gpu.buffer, 0, &hg.buffer, txt_len * hidden, image_len * hidden);
         for layer in &self.layers {
             layer.forward(&mut hg, seq, &cos_buf, &sin_buf, txt_len);
         }
         rms_norm_f16_gpu(&mut hg, &self.norm_buf, seq, hidden, self.rms_eps);
 
-        // Unembed at the image positions (contiguous suffix) → predicted x₀.
-        let full = hg.download_to_f32();
-        let img_states = &full[txt_len * hidden..];
-        let ig = GpuTensor::upload_f32_as_f16(vec![image_len, hidden], img_states);
+        // Slice image positions directly on GPU → final_layer2 → download once.
+        let ig = GpuTensor::new_f16(vec![image_len, hidden]);
+        blit_copy_f16(&hg.buffer, txt_len * hidden, &ig.buffer, 0, image_len * hidden);
         let out = self.final_layer2.forward(&ig, image_len).download_to_f32();
         debug_assert_eq!(out.len(), image_len * PATCH_DIM);
         out
@@ -593,20 +598,17 @@ impl GpuHiDreamModel {
         tms_token_id: u32,
     ) -> Vec<f32> {
         use super::config::PATCH_DIM;
-        crate::metal_backend::set_use_f32_sgemm(true);
+        let _f32_guard = scoped_f32_sgemm(true);
         let hidden = self.hidden();
         let txt_len = text_ids.len();
         let seq = txt_len + gen_len;
 
-        // Assemble the initial sequence on CPU: text embeds, vision embeds at the
-        // image-token placeholders, the timestep embedding at <tms>, and the
-        // patch-embedded (target ++ reference) vinputs.
-        let mut states = vec![0.0_f32; seq * hidden];
+        let mut txt_states = vec![0.0_f32; txt_len * hidden];
         let t_emb = self.t_embedder1.forward(timestep);
         let mut vlm_positions = Vec::new();
         let mut vlm_idx = 0usize;
         for (i, &id) in text_ids.iter().enumerate() {
-            let dst = &mut states[i * hidden..(i + 1) * hidden];
+            let dst = &mut txt_states[i * hidden..(i + 1) * hidden];
             if id == image_token_id {
                 dst.copy_from_slice(&vision_embeds[vlm_idx * hidden..(vlm_idx + 1) * hidden]);
                 vlm_positions.push(i);
@@ -618,38 +620,55 @@ impl GpuHiDreamModel {
                 dst.copy_from_slice(&self.embed_tokens[off..off + hidden]);
             }
         }
-        let v_emb = self.x_embedder.forward(vinputs, gen_len);
-        states[txt_len * hidden..].copy_from_slice(&v_emb);
+        let txt_gpu = GpuTensor::upload_f32_as_f16(vec![txt_len, hidden], &txt_states);
+        let v_emb_gpu = self.x_embedder.forward_gpu(vinputs, gen_len);
 
         let tc = &self.cfg.text_config;
         let rope = mrope::build_tables(positions, seq, tc.head_dim(), tc.rope_theta, &tc.mrope_section());
         let cos_buf = upload_f32_as_f16_buffer(&rope.cos);
         let sin_buf = upload_f32_as_f16_buffer(&rope.sin);
 
-        let mut hg = GpuTensor::upload_f32_as_f16(vec![seq, hidden], &states);
+        // Pre-upload DeepStack tensors before opening the batch so injection
+        // runs on GPU via `add_shifted_f16_gpu` (zero full-tensor CPU roundtrips).
+        let ds_bufs: Vec<Buffer> = deepstack
+            .iter()
+            .map(|ds| upload_f32_as_f16_buffer(ds))
+            .collect();
+
+        begin_batch();
+        let mut hg = GpuTensor::new_f16(vec![seq, hidden]);
+        blit_copy_f16(&txt_gpu.buffer, 0, &hg.buffer, 0, txt_len * hidden);
+        blit_copy_f16(&v_emb_gpu.buffer, 0, &hg.buffer, txt_len * hidden, gen_len * hidden);
         for (li, layer) in self.layers.iter().enumerate() {
             layer.forward(&mut hg, seq, &cos_buf, &sin_buf, txt_len);
-            // DeepStack: add the intermediate visual features at the VLM image
-            // positions after the first few decoder layers. Only 3 injections,
-            // so a download/add/re-upload is cheap enough (kernel TODO).
-            if li < deepstack.len() {
-                let mut h = hg.download_to_f32();
-                let ds = &deepstack[li];
-                for (j, &p) in vlm_positions.iter().enumerate() {
-                    let s = &mut h[p * hidden..(p + 1) * hidden];
-                    for (x, d) in s.iter_mut().zip(&ds[j * hidden..(j + 1) * hidden]) {
-                        *x += d;
+            if li < ds_bufs.len() && !vlm_positions.is_empty() {
+                // Coalesce contiguous runs of VLM image positions into a single GPU add_shifted.
+                let mut run_start = 0usize;
+                while run_start < vlm_positions.len() {
+                    let mut run_end = run_start + 1;
+                    while run_end < vlm_positions.len()
+                        && vlm_positions[run_end] == vlm_positions[run_end - 1] + 1
+                    {
+                        run_end += 1;
                     }
+                    let count = run_end - run_start;
+                    crate::metal_backend::add_shifted_f16_gpu(
+                        &hg.buffer,
+                        vlm_positions[run_start] * hidden,
+                        &ds_bufs[li],
+                        run_start * hidden,
+                        count * hidden,
+                        crate::metal_backend::GpuDtype::F16,
+                    );
+                    run_start = run_end;
                 }
-                hg = GpuTensor::upload_f32_as_f16(vec![seq, hidden], &h);
             }
         }
         rms_norm_f16_gpu(&mut hg, &self.norm_buf, seq, hidden, self.rms_eps);
 
-        // Unembed at the target positions (first tgt_len of the gen region).
-        let full = hg.download_to_f32();
-        let tgt = &full[txt_len * hidden..(txt_len + tgt_len) * hidden];
-        let ig = GpuTensor::upload_f32_as_f16(vec![tgt_len, hidden], tgt);
+        // Unembed at target positions on GPU → single download.
+        let ig = GpuTensor::new_f16(vec![tgt_len, hidden]);
+        blit_copy_f16(&hg.buffer, txt_len * hidden, &ig.buffer, 0, tgt_len * hidden);
         let out = self.final_layer2.forward(&ig, tgt_len).download_to_f32();
         debug_assert_eq!(out.len(), tgt_len * PATCH_DIM);
         out

@@ -246,9 +246,7 @@ use std::arch::aarch64::*;
 #[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn hsum_neon(v: float32x4_t) -> f32 {
-    let pair = vpaddq_f32(v, v); // [a0+a1, a2+a3, a0+a1, a2+a3]
-    let total = vpaddq_f32(pair, pair); // [a0+a1+a2+a3, ...]
-    vgetq_lane_f32(total, 0)
+    vaddvq_f32(v)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -285,34 +283,54 @@ unsafe fn sparse_dot_dense_neon(indices: &[u32], values: &[f32], dense: &[f32]) 
 #[cfg(target_arch = "aarch64")]
 unsafe fn dense_dot_dense_neon(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len();
-    let chunks = n / 8;
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+
+    // 4-accumulator (16 floats/iter) unroll saturates Apple Silicon Firestorm's
+    // 4× 128-bit NEON FMA pipelines and hides 3-cycle FMA latency.
     let mut acc0 = vdupq_n_f32(0.0);
     let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
 
-    for c in 0..chunks {
-        let offset = c * 8;
-        let va0 = vld1q_f32(a.as_ptr().add(offset));
-        let vb0 = vld1q_f32(b.as_ptr().add(offset));
+    let mut offset = 0usize;
+    while offset + 16 <= n {
+        let va0 = vld1q_f32(a_ptr.add(offset));
+        let vb0 = vld1q_f32(b_ptr.add(offset));
         acc0 = vfmaq_f32(acc0, va0, vb0);
-        let va1 = vld1q_f32(a.as_ptr().add(offset + 4));
-        let vb1 = vld1q_f32(b.as_ptr().add(offset + 4));
+
+        let va1 = vld1q_f32(a_ptr.add(offset + 4));
+        let vb1 = vld1q_f32(b_ptr.add(offset + 4));
         acc1 = vfmaq_f32(acc1, va1, vb1);
+
+        let va2 = vld1q_f32(a_ptr.add(offset + 8));
+        let vb2 = vld1q_f32(b_ptr.add(offset + 8));
+        acc2 = vfmaq_f32(acc2, va2, vb2);
+
+        let va3 = vld1q_f32(a_ptr.add(offset + 12));
+        let vb3 = vld1q_f32(b_ptr.add(offset + 12));
+        acc3 = vfmaq_f32(acc3, va3, vb3);
+
+        offset += 16;
     }
 
-    // Handle remaining 4-element chunk
-    let remainder_start = chunks * 8;
-    if remainder_start + 4 <= n {
-        let va = vld1q_f32(a.as_ptr().add(remainder_start));
-        let vb = vld1q_f32(b.as_ptr().add(remainder_start));
-        acc0 = vfmaq_f32(acc0, va, vb);
+    if offset + 8 <= n {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a_ptr.add(offset)), vld1q_f32(b_ptr.add(offset)));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a_ptr.add(offset + 4)), vld1q_f32(b_ptr.add(offset + 4)));
+        offset += 8;
+    }
+    if offset + 4 <= n {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a_ptr.add(offset)), vld1q_f32(b_ptr.add(offset)));
+        offset += 4;
     }
 
-    let mut sum = hsum_neon(vaddq_f32(acc0, acc1));
+    let sum01 = vaddq_f32(acc0, acc1);
+    let sum23 = vaddq_f32(acc2, acc3);
+    let mut sum = vaddvq_f32(vaddq_f32(sum01, sum23));
 
-    // Scalar remainder
-    let scalar_start = if remainder_start + 4 <= n { remainder_start + 4 } else { remainder_start };
-    for i in scalar_start..n {
-        sum += a[i] * b[i];
+    while offset < n {
+        sum += *a_ptr.add(offset) * *b_ptr.add(offset);
+        offset += 1;
     }
 
     sum
