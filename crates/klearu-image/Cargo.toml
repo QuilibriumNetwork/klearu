@@ -48,3 +48,11 @@ path = "src/bin/img_sample.rs"
 [[bin]]
 name = "plan_prompts"
 path = "src/bin/plan_prompts.rs"
+
+[[bin]]
+name = "flow_train"
+path = "src/bin/flow_train.rs"
+
+[[bin]]
+name = "flow_sample"
+path = "src/bin/flow_sample.rs"

@@ -78,6 +78,19 @@ pub fn cross_kv_cache_key(data: &[f32], n: usize, l_kv: usize) -> u64 {
 }
 
 #[cfg(feature = "metal")]
+#[inline]
+fn prefer_mpsgraph_sdpa() -> bool {
+    static DISABLE_MPSGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static USE_MPSGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let disable_mpsgraph = *DISABLE_MPSGRAPH
+        .get_or_init(|| std::env::var_os("KLEARU_DISABLE_MPSGRAPH_SDPA").is_some());
+    !disable_mpsgraph
+        && !crate::metal_backend::force_flash_attn()
+        && *USE_MPSGRAPH
+            .get_or_init(|| std::env::var_os("KLEARU_USE_MPSGRAPH_SDPA").is_some())
+}
+
+#[cfg(feature = "metal")]
 fn dispatch_sdpa_gpu(
     q_perm: &crate::metal_backend::GpuTensor,
     k_perm: &crate::metal_backend::GpuTensor,
@@ -87,13 +100,9 @@ fn dispatch_sdpa_gpu(
 ) {
     use crate::metal_backend::*;
     static DISABLE_MPSGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static USE_MPSGRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let disable_mpsgraph = *DISABLE_MPSGRAPH
         .get_or_init(|| std::env::var_os("KLEARU_DISABLE_MPSGRAPH_SDPA").is_some());
-    let prefer_mpsgraph = !disable_mpsgraph
-        && !force_flash_attn()
-        && *USE_MPSGRAPH
-            .get_or_init(|| std::env::var_os("KLEARU_USE_MPSGRAPH_SDPA").is_some());
+    let prefer_mpsgraph = prefer_mpsgraph_sdpa();
 
     // Prefer our batched Apple7 FlashAttention kernel (no command-buffer flush,
     // no O(L^2) score matrix) for supported head dims {32, 64, 96, 128}.
@@ -193,6 +202,62 @@ impl Attention {
         self.precompute_kv_gpu_from_f32_with_key(kv_in_f32, n, l_kv, key);
     }
 
+    /// Returns `true` if `cached_kv_gpu` does not already hold `(n, l_kv, Some(key))`.
+    #[cfg(feature = "metal")]
+    pub(crate) fn needs_kv_cache_refresh(&self, n: usize, l_kv: usize, key: u64) -> bool {
+        match self.cached_kv_gpu.borrow().as_ref() {
+            Some(cached) => !(cached.n == n && cached.l_kv == l_kv && cached.key == Some(key)),
+            None => true,
+        }
+    }
+
+    /// Pure-CPU fp32 projection + `[N, L_kv, H*D] -> [N, H, L_kv, D]` permute
+    /// directly into packed `bf16` slices. Takes `&Linear` references (which are
+    /// `Sync`) so callers like `UNet2DConditionModel::precompute_text_kv_gpu`
+    /// can compute all cross-attention layers in parallel across threads before
+    /// uploading without flushing.
+    #[cfg(feature = "metal")]
+    pub(crate) fn compute_kv_bf16_permuted(
+        to_k: &Linear,
+        to_v: &Linear,
+        h: usize,
+        d: usize,
+        kv_in_f32: &[f32],
+        n: usize,
+        l_kv: usize,
+    ) -> (Vec<half::bf16>, Vec<half::bf16>) {
+        let inner = h * d;
+        let mut k_f32 = vec![0.0f32; n * l_kv * inner];
+        let mut v_f32 = vec![0.0f32; n * l_kv * inner];
+        to_k.forward_batch(kv_in_f32, &mut k_f32);
+        to_v.forward_batch(kv_in_f32, &mut v_f32);
+        let k_bf16 = permute_lh_to_hl_bf16(&k_f32, n, l_kv, h, d);
+        let v_bf16 = permute_lh_to_hl_bf16(&v_f32, n, l_kv, h, d);
+        (k_bf16, v_bf16)
+    }
+
+    /// Upload pre-permuted `bf16` K/V slices into fresh non-pooled Metal buffers
+    /// (zero `flush()`) and store them in `self.cached_kv_gpu`.
+    #[cfg(feature = "metal")]
+    pub(crate) fn install_kv_bf16_gpu(
+        &self,
+        k_bf16: &[half::bf16],
+        v_bf16: &[half::bf16],
+        n: usize,
+        l_kv: usize,
+        key: u64,
+    ) {
+        let k_buf = crate::metal_backend::upload_bf16_slice_fresh(k_bf16);
+        let v_buf = crate::metal_backend::upload_bf16_slice_fresh(v_bf16);
+        *self.cached_kv_gpu.borrow_mut() = Some(CachedKvGpu {
+            k: k_buf,
+            v: v_buf,
+            n,
+            l_kv,
+            key: Some(key),
+        });
+    }
+
     /// Same as `precompute_kv_gpu_from_f32`, reusing a caller-computed
     /// `cross_kv_cache_key` (avoids re-hashing across all 70 UNet blocks) and
     /// skipping work if the cache already matches `(n, l_kv, key)`.
@@ -204,33 +269,19 @@ impl Attention {
         l_kv: usize,
         key: u64,
     ) {
-        use crate::metal_backend::*;
-        if let Some(cached) = self.cached_kv_gpu.borrow().as_ref() {
-            if cached.n == n && cached.l_kv == l_kv && cached.key == Some(key) {
-                return;
-            }
+        if !self.needs_kv_cache_refresh(n, l_kv, key) {
+            return;
         }
-        let h = self.num_heads;
-        let d = self.head_dim;
-        let inner = h * d;
-        let mut k_f32 = vec![0.0f32; n * l_kv * inner];
-        let mut v_f32 = vec![0.0f32; n * l_kv * inner];
-        // CPU fp32 forward — uses Accelerate (or matrixmultiply) sgemm.
-        self.to_k.forward_batch(kv_in_f32, &mut k_f32);
-        self.to_v.forward_batch(kv_in_f32, &mut v_f32);
-        // Pre-permute to [n, h, l_kv, d] once so per-step cross-attention skips
-        // two GPU permute dispatches per layer.
-        let k_perm = permute_lh_to_hl(&k_f32, n, l_kv, h, d);
-        let v_perm = permute_lh_to_hl(&v_f32, n, l_kv, h, d);
-        let k_gpu = GpuTensor::upload_f32_as_f16(vec![n, h, l_kv, d], &k_perm);
-        let v_gpu = GpuTensor::upload_f32_as_f16(vec![n, h, l_kv, d], &v_perm);
-        *self.cached_kv_gpu.borrow_mut() = Some(CachedKvGpu {
-            k: k_gpu.into_buffer(),
-            v: v_gpu.into_buffer(),
+        let (k_bf16, v_bf16) = Self::compute_kv_bf16_permuted(
+            &self.to_k,
+            &self.to_v,
+            self.num_heads,
+            self.head_dim,
+            kv_in_f32,
             n,
             l_kv,
-            key: Some(key),
-        });
+        );
+        self.install_kv_bf16_gpu(&k_bf16, &v_bf16, n, l_kv, key);
     }
 
     /// Legacy fp16-throughout path. Keep for benchmarking; the `_from_f32`
@@ -330,17 +381,16 @@ impl Attention {
         let scores_total = n * h * l_q * l_kv;
         let scores_per_pair = l_q * l_kv;
         let materialise = !causal && scores_total <= (1 << 25);
-        let per_pair_materialise = !causal && !materialise && scores_per_pair <= (1 << 25);
+        let per_pair_materialise = !materialise && scores_per_pair <= (1 << 25);
 
         if per_pair_materialise {
-            // Per-(n,h) materialise. Each thread allocates its own l_q*l_kv
-            // scratch buffer (so 16 × 64MB peak for SD 1.5 64×64 self-attn —
-            // fits comfortably). Three sgemm calls per pair: QK^T, then ·V.
-            let q_perm = permute_lh_to_hl(&q, n, l_q, h, d);
+            // Per-(n,h) materialise using BLAS sgemm (covers both large
+            // non-causal self-attn AND causal CLIP attention cleanly in L1/L2
+            // without per-row Vec allocations).
+            let mut q_scaled = permute_lh_to_hl(&q, n, l_q, h, d);
+            for vv in q_scaled.iter_mut() { *vv *= scale; }
             let k_perm = permute_lh_to_hl(k, n, l_kv, h, d);
             let v_perm = permute_lh_to_hl(v, n, l_kv, h, d);
-            let mut q_scaled = q_perm.clone();
-            for vv in q_scaled.iter_mut() { *vv *= scale; }
             let mut out_perm = vec![0.0f32; n * h * l_q * d];
 
             out_perm.par_chunks_mut(l_q * d).enumerate().for_each(|(nh, out_chunk)| {
@@ -354,14 +404,32 @@ impl Attention {
                     &k_perm[k_off..k_off + l_kv * d],
                     &mut scores,
                 );
-                for row in scores.chunks_mut(l_kv) {
-                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0f32;
-                    for s in row.iter_mut() {
-                        *s = if (*s - max).is_finite() { (*s - max).exp() } else { 0.0 };
-                        sum += *s;
+                if causal {
+                    for (lq, row) in scores.chunks_mut(l_kv).enumerate() {
+                        let valid_end = (lq + 1).min(l_kv);
+                        let active = &mut row[..valid_end];
+                        let max = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0f32;
+                        for s in active.iter_mut() {
+                            *s = if (*s - max).is_finite() { (*s - max).exp() } else { 0.0 };
+                            sum += *s;
+                        }
+                        if sum > 0.0 {
+                            let inv = 1.0 / sum;
+                            for s in active.iter_mut() { *s *= inv; }
+                        }
+                        row[valid_end..].fill(0.0);
                     }
-                    if sum > 0.0 { let inv = 1.0 / sum; for s in row.iter_mut() { *s *= inv; } }
+                } else {
+                    for row in scores.chunks_mut(l_kv) {
+                        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0f32;
+                        for s in row.iter_mut() {
+                            *s = if (*s - max).is_finite() { (*s - max).exp() } else { 0.0 };
+                            sum += *s;
+                        }
+                        if sum > 0.0 { let inv = 1.0 / sum; for s in row.iter_mut() { *s *= inv; } }
+                    }
                 }
                 crate::blas::sgemm_row_major(
                     l_q, d, l_kv,
@@ -523,8 +591,6 @@ impl Attention {
 
         // Q always recomputed from the (per-step changing) query input.
         let q = self.to_q.forward_gpu(q_in);   // [N*L_q, inner]
-        let q_perm = permute_lh_to_hl_f16_gpu(&q, n, l_q, h, d);
-        drop(q);
 
         // K, V come from the cache when available (already pre-permuted to
         // [n, h, l_kv, d]), else freshly projected and permuted.
@@ -556,17 +622,46 @@ impl Attention {
         };
         drop(cache_ref);
 
+        let o = self.sdpa_cross_q_lh_and_kv_hl(q, k_perm, v_perm, n, h, l_q, l_kv, d, inner);
+        self.to_out.forward_gpu(&o)
+    }
+
+    /// Run SDPA given `q` in `[N*L_q, H*D]` and `k_perm`/`v_perm` in `[N, H, L_kv, D]`,
+    /// returning `o` in `[N*L_q, H*D]`. Uses zero-permute strided FlashAttention when
+    /// `d == 64` (SDXL), eliminating both `Q` and `O` permute dispatches.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_cross_q_lh_and_kv_hl(
+        &self,
+        q: crate::metal_backend::GpuTensor,
+        k_perm: crate::metal_backend::GpuTensor,
+        v_perm: crate::metal_backend::GpuTensor,
+        n: usize, h: usize, l_q: usize, l_kv: usize, d: usize, inner: usize,
+    ) -> crate::metal_backend::GpuTensor {
+        use crate::metal_backend::*;
+        if d == 64 && !prefer_mpsgraph_sdpa() {
+            let mut o_direct = GpuTensor::new_f16(vec![n * l_q, inner]);
+            if flash_attention_cross_q_lh_f16_gpu(
+                &q, &k_perm, &v_perm, &mut o_direct, n, h, l_q, l_kv, d, self.scale,
+            ) {
+                drop(q);
+                drop(k_perm);
+                drop(v_perm);
+                return o_direct;
+            }
+            drop(o_direct);
+        }
+        let q_perm = permute_lh_to_hl_f16_gpu(&q, n, l_q, h, d);
+        drop(q);
         let mut o_perm = GpuTensor::new_f16(vec![n, h, l_q, d]);
         dispatch_sdpa_gpu(
             &q_perm, &k_perm, &v_perm, &mut o_perm,
             n, h, l_q, l_kv, d, self.scale,
         );
-        drop(q_perm); drop(k_perm); drop(v_perm);
-
-        // Permute back and output-project.
-        let o = permute_hl_to_lh_f16_gpu(&o_perm, n, l_q, h, d);
-        drop(o_perm);
-        self.to_out.forward_gpu(&o)
+        drop(q_perm);
+        drop(k_perm);
+        drop(v_perm);
+        permute_hl_to_lh_f16_gpu(&o_perm, n, l_q, h, d)
     }
 
     /// Self-invalidating GPU-resident cross-attention forward.
@@ -585,14 +680,42 @@ impl Attention {
         n: usize, l_q: usize, l_kv: usize,
         kv_key: u64,
     ) -> crate::metal_backend::GpuTensor {
+        self.forward_cross_cached_gpu_impl(q_in, kv_in, None, n, l_q, l_kv, kv_key)
+            .expect("returns Some when dst is None")
+    }
+
+    /// Same as `forward_cross_cached_gpu`, fusing the `to_out` projection +
+    /// bias + residual accumulation directly into `dst` (`dst += to_out(attn)`).
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cross_cached_gpu_add_into(
+        &self,
+        q_in: &crate::metal_backend::GpuTensor,
+        kv_in: &crate::metal_backend::GpuTensor,
+        dst: &mut crate::metal_backend::GpuTensor,
+        n: usize, l_q: usize, l_kv: usize,
+        kv_key: u64,
+    ) {
+        self.forward_cross_cached_gpu_impl(q_in, kv_in, Some(dst), n, l_q, l_kv, kv_key);
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_cross_cached_gpu_impl(
+        &self,
+        q_in: &crate::metal_backend::GpuTensor,
+        kv_in: &crate::metal_backend::GpuTensor,
+        dst: Option<&mut crate::metal_backend::GpuTensor>,
+        n: usize, l_q: usize, l_kv: usize,
+        kv_key: u64,
+    ) -> Option<crate::metal_backend::GpuTensor> {
         use crate::metal_backend::*;
 
         let h = self.num_heads;
         let d = self.head_dim;
+        let inner = h * d;
 
         let q = self.to_q.forward_gpu(q_in);
-        let q_perm = permute_lh_to_hl_f16_gpu(&q, n, l_q, h, d);
-        drop(q);
 
         let cached_hit = {
             let cache_ref = self.cached_kv_gpu.borrow();
@@ -634,35 +757,51 @@ impl Attention {
             }
         };
 
-        let mut o_perm = GpuTensor::new_f16(vec![n, h, l_q, d]);
-        dispatch_sdpa_gpu(
-            &q_perm, &k_perm, &v_perm, &mut o_perm,
-            n, h, l_q, l_kv, d, self.scale,
-        );
-        drop(q_perm);
-        drop(k_perm);
-        drop(v_perm);
-
-        let o = permute_hl_to_lh_f16_gpu(&o_perm, n, l_q, h, d);
-        drop(o_perm);
-        self.to_out.forward_gpu(&o)
+        let o = self.sdpa_cross_q_lh_and_kv_hl(q, k_perm, v_perm, n, h, l_q, l_kv, d, inner);
+        match dst {
+            Some(out_dst) => {
+                self.to_out.forward_gpu_add_into(&o, out_dst);
+                None
+            }
+            None => Some(self.to_out.forward_gpu(&o)),
+        }
     }
 
     /// QKV-fused self-attention forward. Replaces three separate Q/K/V
-    /// projections (4 dispatches each: bf16↔f32 casts + sgemm) with one
-    /// wider matmul into a [N·L, 3·inner] buffer, then strided permute
-    /// to break out Q/K/V slices without copying. Saves ~2/3 of the
-    /// projection dispatches per self-attn block (~70 blocks × 25 steps
-    /// in SDXL).
+    /// projections with one wider matmul into a `[N·L, 3·inner]` buffer, then
+    /// dispatches zero-permute strided FlashAttention (when `d == 64`, SDXL)
+    /// or strided permute + SDPA fallback.
     ///
-    /// Requires `query_dim == kv_dim` (self-attention). Caller passes
-    /// the input once. Bias is fused via concatenated bias vector.
+    /// Requires `query_dim == kv_dim` (self-attention).
     #[cfg(feature = "metal")]
     pub fn forward_gpu_self(
         &self,
         x_in: &crate::metal_backend::GpuTensor,
         n: usize, l: usize,
     ) -> crate::metal_backend::GpuTensor {
+        self.forward_gpu_self_impl(x_in, None, n, l)
+            .expect("returns Some when dst is None")
+    }
+
+    /// Same as `forward_gpu_self`, fusing `to_out` projection + bias + residual
+    /// accumulation directly into `dst` (`dst += to_out(attn)`).
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_self_add_into(
+        &self,
+        x_in: &crate::metal_backend::GpuTensor,
+        dst: &mut crate::metal_backend::GpuTensor,
+        n: usize, l: usize,
+    ) {
+        self.forward_gpu_self_impl(x_in, Some(dst), n, l);
+    }
+
+    #[cfg(feature = "metal")]
+    fn forward_gpu_self_impl(
+        &self,
+        x_in: &crate::metal_backend::GpuTensor,
+        dst: Option<&mut crate::metal_backend::GpuTensor>,
+        n: usize, l: usize,
+    ) -> Option<crate::metal_backend::GpuTensor> {
         use crate::metal_backend::*;
         debug_assert_eq!(self.to_q.in_features, self.to_k.in_features,
             "forward_gpu_self requires query_dim == kv_dim");
@@ -692,15 +831,10 @@ impl Attention {
         let cw = self.qkv_concat_weight.borrow();
         let concat_w = cw.as_ref().unwrap();
 
-        // Single matmul: x_in [n·l, qd] · W_qkv^T = [n·l, 3·inner].
-        let qkv = GpuTensor::new_f16(vec![n_rows, 3 * inner]);
+        // Single matmul: x_in [n·l, qd] · W_qkv^T (+ optional bias) = [n·l, 3·inner].
+        let mut qkv = GpuTensor::new_f16(vec![n_rows, 3 * inner]);
         let w_buf = weight_f16_buffer(concat_w);
-        sgemm_f16_a_btrans_buf(&qkv.buffer, &x_in.buffer, &w_buf,
-                               n_rows, 3 * inner, qd);
-        // Bias: if any of q/k/v has bias, build a concatenated bias and
-        // add. (Common case in SD UNet: all three have no bias, so we
-        // skip entirely.)
-        if self.to_q.bias.is_some() || self.to_k.bias.is_some() || self.to_v.bias.is_some() {
+        let bias_buf = if self.to_q.bias.is_some() || self.to_k.bias.is_some() || self.to_v.bias.is_some() {
             let z = vec![0.0f32; inner];
             let bq = self.to_q.bias.as_deref().unwrap_or(&z);
             let bk = self.to_k.bias.as_deref().unwrap_or(&z);
@@ -709,26 +843,49 @@ impl Attention {
             bcat.extend_from_slice(bq);
             bcat.extend_from_slice(bk);
             bcat.extend_from_slice(bv);
-            let bb = upload_f32_as_f16_buffer(&bcat);
-            let mut qkv_mut = qkv;
-            bias_add_f16_gpu(&mut qkv_mut, &bb, 1, 3 * inner);
-            return self.finish_self_attn(qkv_mut, n, l, h, d, inner);
+            Some(upload_f32_as_f16_buffer(&bcat))
+        } else {
+            None
+        };
+        sgemm_f16_a_btrans_epilogue_gpu(
+            &mut qkv, x_in, &w_buf, bias_buf.as_ref(), false,
+            n_rows, 3 * inner, qd,
+        );
+        drop(cw);
+
+        // Zero-permute strided FlashAttention when d == 64 (eliminates 4 permute
+        // dispatches + 4 temp buffers per self-attention block).
+        let o = if d == 64 && !prefer_mpsgraph_sdpa() {
+            let mut o_direct = GpuTensor::new_f16(vec![n_rows, inner]);
+            if flash_attention_qkv_self_f16_gpu(&qkv, &mut o_direct, n, h, l, d, self.scale) {
+                drop(qkv);
+                o_direct
+            } else {
+                drop(o_direct);
+                self.sdpa_from_qkv_permuted(qkv, n, l, h, d, inner)
+            }
+        } else {
+            self.sdpa_from_qkv_permuted(qkv, n, l, h, d, inner)
+        };
+
+        match dst {
+            Some(out_dst) => {
+                self.to_out.forward_gpu_add_into(&o, out_dst);
+                None
+            }
+            None => Some(self.to_out.forward_gpu(&o)),
         }
-        self.finish_self_attn(qkv, n, l, h, d, inner)
     }
 
-    /// Shared tail of `forward_gpu_self`: split QKV via strided permute,
-    /// SDPA, permute back, output project.
+    /// Fallback tail of `forward_gpu_self`: split QKV via strided permute,
+    /// SDPA, permute back.
     #[cfg(feature = "metal")]
-    fn finish_self_attn(
+    fn sdpa_from_qkv_permuted(
         &self,
         qkv: crate::metal_backend::GpuTensor,
         n: usize, l: usize, h: usize, d: usize, inner: usize,
     ) -> crate::metal_backend::GpuTensor {
         use crate::metal_backend::*;
-        // Strided permute: read the [n, l, 3·inner] qkv buffer at three
-        // f16-element offsets (0, inner, 2·inner) with stride 3·inner,
-        // writing each as [n, h, l, d].
         let inner_stride = 3 * inner;
         let elem_bytes = 2; // f16
         let q_perm = permute_lh_to_hl_f16_gpu_strided(
@@ -746,9 +903,7 @@ impl Attention {
         );
         drop(q_perm); drop(k_perm); drop(v_perm);
 
-        let o = permute_hl_to_lh_f16_gpu(&o_perm, n, l, h, d);
-        drop(o_perm);
-        self.to_out.forward_gpu(&o)
+        permute_hl_to_lh_f16_gpu(&o_perm, n, l, h, d)
     }
 }
 
@@ -772,6 +927,29 @@ fn permute_lh_to_hl(src: &[f32], n: usize, l: usize, h: usize, d: usize) -> Vec<
             dst[dst_off..dst_off + d].copy_from_slice(&src[src_off..src_off + d]);
         }
     });
+    out
+}
+
+/// Permute `[N, L, H*D] (f32)` directly to `[N, H, L, D] (bf16)` in one pass
+/// (avoids an intermediate `Vec<f32>` copy during cross-attention KV precompute).
+#[cfg(feature = "metal")]
+#[inline]
+fn permute_lh_to_hl_bf16(src: &[f32], n: usize, l: usize, h: usize, d: usize) -> Vec<half::bf16> {
+    use half::slice::HalfFloatSliceExt;
+    let inner = h * d;
+    let mut out = vec![half::bf16::ZERO; n * h * l * d];
+    for ni in 0..n {
+        let src_n_base = ni * l * inner;
+        for hi in 0..h {
+            let dst_base = (ni * h + hi) * l * d;
+            let h_base = hi * d;
+            for li in 0..l {
+                let src_off = src_n_base + li * inner + h_base;
+                let dst_off = dst_base + li * d;
+                out[dst_off..dst_off + d].convert_from_f32_slice(&src[src_off..src_off + d]);
+            }
+        }
+    }
     out
 }
 
@@ -1057,6 +1235,98 @@ mod tests {
         // Token 0 must equal v[0] exactly (only one unmasked position).
         assert!((out[0] - 3.0).abs() < 1e-5);
         assert!((out[1] - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn attention_causal_blas_matches_scalar_reference() {
+        let n = 2usize;
+        let h = 4usize;
+        let l = 19usize;
+        let d = 16usize;
+        let inner = h * d;
+        let mut a = Attention::new_with_qkv_bias(inner, inner, h, d, true, true);
+        for (i, w) in a.to_q.weight.iter_mut().enumerate() {
+            *w = (((i * 31 + 1) % 23) as f32 / 23.0 - 0.5) * 0.25;
+        }
+        for (i, w) in a.to_k.weight.iter_mut().enumerate() {
+            *w = (((i * 23 + 3) % 19) as f32 / 19.0 - 0.5) * 0.25;
+        }
+        for (i, w) in a.to_v.weight.iter_mut().enumerate() {
+            *w = (((i * 29 + 5) % 17) as f32 / 17.0 - 0.5) * 0.25;
+        }
+        for (i, w) in a.to_out.weight.iter_mut().enumerate() {
+            *w = (((i * 37 + 7) % 13) as f32 / 13.0 - 0.5) * 0.25;
+        }
+        for b in [
+            a.to_q.bias.as_mut().unwrap(),
+            a.to_k.bias.as_mut().unwrap(),
+            a.to_v.bias.as_mut().unwrap(),
+            a.to_out.bias.as_mut().unwrap(),
+        ] {
+            for (i, v) in b.iter_mut().enumerate() {
+                *v = (i as f32 * 0.01) - 0.1;
+            }
+        }
+
+        let x: Vec<f32> = (0..n * l * inner)
+            .map(|i| (((i * 11 + 3) % 29) as f32 / 29.0 - 0.5) * 1.2)
+            .collect();
+        let mut got = vec![0.0f32; n * l * inner];
+        a.forward(&x, &x, n, l, l, true, &mut got);
+
+        // Independent scalar reference causal attention.
+        let mut q = vec![0.0f32; n * l * inner];
+        let mut k = vec![0.0f32; n * l * inner];
+        let mut v = vec![0.0f32; n * l * inner];
+        a.to_q.forward_batch(&x, &mut q);
+        a.to_k.forward_batch(&x, &mut k);
+        a.to_v.forward_batch(&x, &mut v);
+        let mut head_ref = vec![0.0f32; n * l * inner];
+        let scale = 1.0 / (d as f32).sqrt();
+        for ni in 0..n {
+            for hi in 0..h {
+                for lq in 0..l {
+                    let q_off = ni * l * inner + lq * inner + hi * d;
+                    let mut scores = vec![f32::NEG_INFINITY; l];
+                    for lk in 0..=lq {
+                        let k_off = ni * l * inner + lk * inner + hi * d;
+                        let mut s = 0.0f32;
+                        for di in 0..d {
+                            s += q[q_off + di] * k[k_off + di];
+                        }
+                        scores[lk] = s * scale;
+                    }
+                    let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for s in scores.iter_mut() {
+                        *s = if (*s - m).is_finite() { (*s - m).exp() } else { 0.0 };
+                        sum += *s;
+                    }
+                    for s in scores.iter_mut() {
+                        *s /= sum;
+                    }
+                    let out_off = ni * l * inner + lq * inner + hi * d;
+                    for lk in 0..=lq {
+                        let v_off = ni * l * inner + lk * inner + hi * d;
+                        for di in 0..d {
+                            head_ref[out_off + di] += scores[lk] * v[v_off + di];
+                        }
+                    }
+                }
+            }
+        }
+        let mut expected = vec![0.0f32; n * l * inner];
+        a.to_out.forward_batch(&head_ref, &mut expected);
+
+        let max_diff = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(g, e)| (g - e).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "CPU causal BLAS attention diverges from scalar reference: max_diff={max_diff}"
+        );
     }
 
     #[cfg(feature = "metal")]

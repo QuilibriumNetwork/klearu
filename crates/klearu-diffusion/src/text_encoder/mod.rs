@@ -54,12 +54,18 @@ impl CLIPMLP {
     }
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         let n = x.len() / self.fc1.in_features;
-        let mut h = vec![0.0f32; n * self.fc1.out_features];
-        self.fc1.forward_batch(x, &mut h);
-        self.activation.apply(&mut h);
+        let mut hidden_buf = Vec::new();
         let mut out = vec![0.0f32; n * self.fc2.out_features];
-        self.fc2.forward_batch(&h, &mut out);
+        self.forward_into(x, &mut hidden_buf, &mut out);
         out
+    }
+
+    pub fn forward_into(&self, x: &[f32], hidden_buf: &mut Vec<f32>, out: &mut [f32]) {
+        let n = x.len() / self.fc1.in_features;
+        hidden_buf.resize(n * self.fc1.out_features, 0.0);
+        self.fc1.forward_batch(x, hidden_buf);
+        self.activation.apply(hidden_buf);
+        self.fc2.forward_batch(hidden_buf, out);
     }
 }
 
@@ -95,18 +101,41 @@ impl CLIPEncoderLayer {
 
     /// Forward over [n × seq × hidden].
     pub fn forward(&self, x: &mut Vec<f32>, n: usize, seq: usize) {
+        let mut x_norm = Vec::with_capacity(x.len());
+        let mut tmp = vec![0.0f32; x.len()];
+        let mut mlp_hidden = Vec::new();
+        self.forward_with_scratch(x, n, seq, &mut x_norm, &mut tmp, &mut mlp_hidden);
+    }
+
+    /// Forward over `[n × seq × hidden]` reusing caller-owned scratch buffers
+    /// across all encoder layers (eliminates ~96 heap allocations per encode).
+    pub fn forward_with_scratch(
+        &self,
+        x: &mut [f32],
+        n: usize,
+        seq: usize,
+        x_norm: &mut Vec<f32>,
+        tmp: &mut Vec<f32>,
+        mlp_hidden: &mut Vec<f32>,
+    ) {
         // pre-norm + self-attn (causal)
-        let mut x_norm = x.clone();
-        self.layer_norm1.forward_inplace(&mut x_norm);
-        let mut sa_out = vec![0.0f32; x.len()];
-        self.self_attn.forward(&x_norm, &x_norm, n, seq, seq, /*causal=*/ true, &mut sa_out);
-        for i in 0..x.len() { x[i] += sa_out[i]; }
+        x_norm.clear();
+        x_norm.extend_from_slice(x);
+        self.layer_norm1.forward_inplace(x_norm);
+        tmp.resize(x.len(), 0.0);
+        self.self_attn.forward(x_norm, x_norm, n, seq, seq, /*causal=*/ true, tmp);
+        for (dst, &src) in x.iter_mut().zip(tmp.iter()) {
+            *dst += src;
+        }
 
         // pre-norm + mlp
-        let mut x_norm = x.clone();
-        self.layer_norm2.forward_inplace(&mut x_norm);
-        let mlp_out = self.mlp.forward(&x_norm);
-        for i in 0..x.len() { x[i] += mlp_out[i]; }
+        x_norm.clear();
+        x_norm.extend_from_slice(x);
+        self.layer_norm2.forward_inplace(x_norm);
+        self.mlp.forward_into(x_norm, mlp_hidden, tmp);
+        for (dst, &src) in x.iter_mut().zip(tmp.iter()) {
+            *dst += src;
+        }
     }
 }
 
@@ -152,6 +181,81 @@ impl CLIPTextModel {
         self.forward_layers(input_ids, None)
     }
 
+    fn embed_batch(&self, batch_ids: &[&[u32]]) -> Result<(Vec<f32>, usize)> {
+        if batch_ids.is_empty() {
+            return Err(DiffusionError::ShapeMismatch {
+                expected: "≥1 sequence".into(),
+                got: "0".into(),
+            });
+        }
+        let seq = batch_ids[0].len();
+        if seq > self.config.max_position_embeddings {
+            return Err(DiffusionError::Unsupported(
+                format!("seq_len {seq} > max_position {}", self.config.max_position_embeddings),
+            ));
+        }
+        for ids in &batch_ids[1..] {
+            if ids.len() != seq {
+                return Err(DiffusionError::ShapeMismatch {
+                    expected: format!("uniform batch seq_len {seq}"),
+                    got: format!("{}", ids.len()),
+                });
+            }
+        }
+        let h = self.config.hidden_size;
+        let n = batch_ids.len();
+        let mut x = vec![0.0f32; n * seq * h];
+        for (bi, ids) in batch_ids.iter().enumerate() {
+            let b_off = bi * seq * h;
+            for (i, &tok) in ids.iter().enumerate() {
+                let tok = tok as usize;
+                if tok >= self.config.vocab_size {
+                    return Err(DiffusionError::Unsupported(
+                        format!("token id {tok} >= vocab_size {}", self.config.vocab_size),
+                    ));
+                }
+                let dst = &mut x[b_off + i * h..b_off + (i + 1) * h];
+                let tok_row = &self.token_embedding[tok * h..(tok + 1) * h];
+                let pos_row = &self.position_embedding[i * h..(i + 1) * h];
+                for ((d, &t), &p) in dst.iter_mut().zip(tok_row.iter()).zip(pos_row.iter()) {
+                    *d = t + p;
+                }
+            }
+        }
+        Ok((x, seq))
+    }
+
+    /// Batched encode over `N` equal-length sequences (`batch_ids`). Sweeps
+    /// encoder weights once across the entire batch (halving ~2.8 GB CLIP-G
+    /// weight reads when batching cond + uncond for CFG).
+    pub fn forward_layers_batch(
+        &self,
+        batch_ids: &[&[u32]],
+        return_layer_index: Option<usize>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let (mut x, seq) = self.embed_batch(batch_ids)?;
+        let n = batch_ids.len();
+        let h = self.config.hidden_size;
+
+        let stop_at = return_layer_index.unwrap_or(self.layers.len() - 1);
+        let stop_at = stop_at.min(self.layers.len() - 1);
+        let mut x_norm = Vec::with_capacity(x.len());
+        let mut tmp = vec![0.0f32; x.len()];
+        let mut mlp_hidden = Vec::new();
+        for layer in self.layers.iter().take(stop_at + 1) {
+            layer.forward_with_scratch(&mut x, n, seq, &mut x_norm, &mut tmp, &mut mlp_hidden);
+        }
+
+        if return_layer_index.is_none() {
+            self.final_layer_norm.forward_inplace(&mut x);
+        }
+
+        let stride = seq * h;
+        Ok((0..n)
+            .map(|bi| x[bi * stride..(bi + 1) * stride].to_vec())
+            .collect())
+    }
+
     /// Generalised encode: returns the hidden state at `return_layer_index`
     /// (0-indexed; `Some(n_layers - 2)` is the penultimate hidden used by
     /// SDXL for cross-attention; `None` means apply all layers AND
@@ -165,42 +269,85 @@ impl CLIPTextModel {
         input_ids: &[u32],
         return_layer_index: Option<usize>,
     ) -> Result<Vec<f32>> {
-        let seq = input_ids.len();
-        if seq > self.config.max_position_embeddings {
-            return Err(DiffusionError::Unsupported(
-                format!("seq_len {seq} > max_position {}", self.config.max_position_embeddings),
-            ));
-        }
+        let mut batch = self.forward_layers_batch(&[input_ids], return_layer_index)?;
+        Ok(batch.pop().unwrap())
+    }
+
+    /// Batched single-pass encode returning intermediate hidden states at
+    /// `return_layer_index` for EVERY item in `batch_ids`, plus final pooled
+    /// EOS projections only for the items listed in `pooled_indices`.
+    fn forward_layers_with_selected_pooled_batch(
+        &self,
+        batch_ids: &[&[u32]],
+        return_layer_index: usize,
+        pooled_indices: &[usize],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let (mut x, seq) = self.embed_batch(batch_ids)?;
+        let n = batch_ids.len();
         let h = self.config.hidden_size;
+        let stride = seq * h;
 
-        // Embed tokens + add positional embeddings.
-        let mut x = vec![0.0f32; seq * h];
-        for (i, &tok) in input_ids.iter().enumerate() {
-            let tok = tok as usize;
-            if tok >= self.config.vocab_size {
-                return Err(DiffusionError::Unsupported(
-                    format!("token id {tok} >= vocab_size {}", self.config.vocab_size),
-                ));
-            }
-            for j in 0..h {
-                x[i * h + j] = self.token_embedding[tok * h + j]
-                             + self.position_embedding[i * h + j];
-            }
+        let capture_at = return_layer_index.min(self.layers.len() - 1);
+        let mut x_norm = Vec::with_capacity(x.len());
+        let mut tmp = vec![0.0f32; x.len()];
+        let mut mlp_hidden = Vec::new();
+        for layer in self.layers.iter().take(capture_at + 1) {
+            layer.forward_with_scratch(&mut x, n, seq, &mut x_norm, &mut tmp, &mut mlp_hidden);
         }
 
-        // Encoder stack. Stop at return_layer_index (inclusive) if given.
-        let stop_at = return_layer_index.unwrap_or(self.layers.len() - 1);
-        let stop_at = stop_at.min(self.layers.len() - 1);
-        for layer in self.layers.iter().take(stop_at + 1) {
-            layer.forward(&mut x, /*n=*/ 1, seq);
+        let intermediates: Vec<Vec<f32>> = (0..n)
+            .map(|bi| x[bi * stride..(bi + 1) * stride].to_vec())
+            .collect();
+
+        if pooled_indices.is_empty() {
+            return Ok((intermediates, Vec::new()));
         }
 
-        // Apply final_layer_norm only when caller wants the FULL forward.
-        if return_layer_index.is_none() {
-            self.final_layer_norm.forward_inplace(&mut x);
+        let n_pool = pooled_indices.len();
+        let mut x_pool = Vec::with_capacity(n_pool * stride);
+        for &idx in pooled_indices {
+            x_pool.extend_from_slice(&x[idx * stride..(idx + 1) * stride]);
         }
+        for layer in &self.layers[capture_at + 1..] {
+            layer.forward_with_scratch(&mut x_pool, n_pool, seq, &mut x_norm, &mut tmp, &mut mlp_hidden);
+        }
+        self.final_layer_norm.forward_inplace(&mut x_pool);
 
-        Ok(x)
+        let mut pooled_out = Vec::with_capacity(n_pool);
+        for (pi, &batch_idx) in pooled_indices.iter().enumerate() {
+            let ids = batch_ids[batch_idx];
+            let eos_pos = ids
+                .iter()
+                .position(|&t| t == 49407 /* CLIP <|endoftext|> */)
+                .unwrap_or(ids.len() - 1);
+            let pooled = &x_pool[pi * stride + eos_pos * h..pi * stride + (eos_pos + 1) * h];
+            let proj = match &self.text_projection {
+                Some(p) => {
+                    let mut out = vec![0.0f32; p.out_features];
+                    p.forward(pooled, &mut out);
+                    out
+                }
+                None => pooled.to_vec(),
+            };
+            pooled_out.push(proj);
+        }
+        Ok((intermediates, pooled_out))
+    }
+
+    /// Batched single-pass encode returning `(intermediate, pooled)` for every
+    /// sequence in `batch_ids`.
+    pub fn forward_layers_with_pooled_batch(
+        &self,
+        batch_ids: &[&[u32]],
+        return_layer_index: usize,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        let indices: Vec<usize> = (0..batch_ids.len()).collect();
+        let (inter, pooled) = self.forward_layers_with_selected_pooled_batch(
+            batch_ids,
+            return_layer_index,
+            &indices,
+        )?;
+        Ok(inter.into_iter().zip(pooled).collect())
     }
 
     /// Single-pass encode returning both the hidden state after `return_layer_index`
@@ -211,51 +358,8 @@ impl CLIPTextModel {
         input_ids: &[u32],
         return_layer_index: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let seq = input_ids.len();
-        if seq > self.config.max_position_embeddings {
-            return Err(DiffusionError::Unsupported(
-                format!("seq_len {seq} > max_position {}", self.config.max_position_embeddings),
-            ));
-        }
-        let h = self.config.hidden_size;
-
-        let mut x = vec![0.0f32; seq * h];
-        for (i, &tok) in input_ids.iter().enumerate() {
-            let tok = tok as usize;
-            if tok >= self.config.vocab_size {
-                return Err(DiffusionError::Unsupported(
-                    format!("token id {tok} >= vocab_size {}", self.config.vocab_size),
-                ));
-            }
-            for j in 0..h {
-                x[i * h + j] = self.token_embedding[tok * h + j]
-                             + self.position_embedding[i * h + j];
-            }
-        }
-
-        let capture_at = return_layer_index.min(self.layers.len() - 1);
-        let mut intermediate = Vec::new();
-        for (idx, layer) in self.layers.iter().enumerate() {
-            layer.forward(&mut x, /*n=*/ 1, seq);
-            if idx == capture_at {
-                intermediate = x.clone();
-            }
-        }
-        self.final_layer_norm.forward_inplace(&mut x);
-
-        let eos_pos = input_ids.iter()
-            .position(|&t| t == 49407 /* CLIP <|endoftext|> */)
-            .unwrap_or(input_ids.len() - 1);
-        let pooled = &x[eos_pos * h..(eos_pos + 1) * h];
-        let proj = match &self.text_projection {
-            Some(p) => {
-                let mut out = vec![0.0f32; p.out_features];
-                p.forward(pooled, &mut out);
-                out
-            }
-            None => pooled.to_vec(),
-        };
-        Ok((intermediate, proj))
+        let mut batch = self.forward_layers_with_pooled_batch(&[input_ids], return_layer_index)?;
+        Ok(batch.pop().unwrap())
     }
 
     /// Load weights from an opened CLIP component (text_encoder/ or text_encoder_2/).
@@ -311,9 +415,9 @@ impl CLIPTextModel {
 }
 
 impl CLIPTextModel {
-    /// Long-prompt chunked forward. Runs each chunk independently through
-    /// the model and concatenates the resulting hidden states along the
-    /// sequence axis. Each chunk must be `max_position_embeddings` long
+    /// Long-prompt chunked forward. Batches all chunks through the encoder in a
+    /// single weight sweep and concatenates the resulting hidden states along
+    /// the sequence axis. Each chunk must be `max_position_embeddings` long
     /// (typically 77). Returns `[chunks.len() * max_position, hidden]`.
     pub fn forward_chunked(
         &self,
@@ -328,18 +432,61 @@ impl CLIPTextModel {
         }
         let h = self.config.hidden_size;
         let seq = self.config.max_position_embeddings;
-        let mut out = Vec::with_capacity(chunks.len() * seq * h);
         for chunk in chunks {
-            let part = self.forward_layers(chunk, return_layer_index)?;
-            if part.len() != seq * h {
+            if chunk.len() != seq {
                 return Err(DiffusionError::ShapeMismatch {
-                    expected: format!("{seq}*{h} = {} f32 per chunk", seq * h),
-                    got: format!("{}", part.len()),
+                    expected: format!("{seq} tokens per chunk"),
+                    got: format!("{}", chunk.len()),
                 });
             }
+        }
+        let refs: Vec<&[u32]> = chunks.iter().map(|c| c.as_slice()).collect();
+        let parts = self.forward_layers_batch(&refs, return_layer_index)?;
+        let mut out = Vec::with_capacity(chunks.len() * seq * h);
+        for part in parts {
             out.extend_from_slice(&part);
         }
         Ok(out)
+    }
+
+    /// Batched chunked forward for a `(cond, uncond)` CFG prompt pair. Sweeps
+    /// model weights once across all `cond` + `uncond` chunks.
+    pub fn forward_chunked_pair(
+        &self,
+        cond_chunks: &[Vec<u32>],
+        uncond_chunks: &[Vec<u32>],
+        return_layer_index: Option<usize>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if cond_chunks.is_empty() || uncond_chunks.is_empty() {
+            return Err(DiffusionError::ShapeMismatch {
+                expected: "≥1 chunk for both cond and uncond".into(),
+                got: format!("cond={}, uncond={}", cond_chunks.len(), uncond_chunks.len()),
+            });
+        }
+        let h = self.config.hidden_size;
+        let seq = self.config.max_position_embeddings;
+        for chunk in cond_chunks.iter().chain(uncond_chunks.iter()) {
+            if chunk.len() != seq {
+                return Err(DiffusionError::ShapeMismatch {
+                    expected: format!("{seq} tokens per chunk"),
+                    got: format!("{}", chunk.len()),
+                });
+            }
+        }
+        let mut refs: Vec<&[u32]> = Vec::with_capacity(cond_chunks.len() + uncond_chunks.len());
+        refs.extend(cond_chunks.iter().map(|c| c.as_slice()));
+        refs.extend(uncond_chunks.iter().map(|c| c.as_slice()));
+        let parts = self.forward_layers_batch(&refs, return_layer_index)?;
+        let n_cond = cond_chunks.len();
+        let mut cond_out = Vec::with_capacity(n_cond * seq * h);
+        for part in &parts[..n_cond] {
+            cond_out.extend_from_slice(part);
+        }
+        let mut uncond_out = Vec::with_capacity(uncond_chunks.len() * seq * h);
+        for part in &parts[n_cond..] {
+            uncond_out.extend_from_slice(part);
+        }
+        Ok((cond_out, uncond_out))
     }
 }
 
@@ -423,49 +570,132 @@ impl SDXLDualTextEncoder {
         let penult_l = self.clip_l.config.num_hidden_layers.saturating_sub(2);
         let penult_g = self.clip_g.config.num_hidden_layers.saturating_sub(2);
 
-        let h_l = self.clip_l.forward_chunked(chunks_l, Some(penult_l))?;
-        // Single-pass CLIP-G for chunk 0 (produces both penultimate hidden and
-        // pooled EOS projection), then standard penultimate pass for chunks 1..
+        let dl = self.clip_l.config.hidden_size;
         let dg = self.clip_g.config.hidden_size;
         let seq_g = self.clip_g.config.max_position_embeddings;
-        let (first_g, pooled_g) = self.clip_g.forward_layers_with_pooled(&chunks_g[0], penult_g)?;
-        if first_g.len() != seq_g * dg {
-            return Err(DiffusionError::ShapeMismatch {
-                expected: format!("{seq_g}*{dg} = {} f32 per chunk", seq_g * dg),
-                got: format!("{}", first_g.len()),
-            });
-        }
-        let mut h_g = Vec::with_capacity(chunks_g.len() * seq_g * dg);
-        h_g.extend_from_slice(&first_g);
-        for chunk in &chunks_g[1..] {
-            let part = self.clip_g.forward_layers(chunk, Some(penult_g))?;
-            if part.len() != seq_g * dg {
+        for chunk in chunks_g {
+            if chunk.len() != seq_g {
                 return Err(DiffusionError::ShapeMismatch {
-                    expected: format!("{seq_g}*{dg} = {} f32 per chunk", seq_g * dg),
-                    got: format!("{}", part.len()),
+                    expected: format!("{seq_g} tokens per CLIP-G chunk"),
+                    got: format!("{}", chunk.len()),
                 });
             }
+        }
+
+        let h_l = self.clip_l.forward_chunked(chunks_l, Some(penult_l))?;
+        let refs_g: Vec<&[u32]> = chunks_g.iter().map(|c| c.as_slice()).collect();
+        let (parts_g, mut pooled_vec) = self
+            .clip_g
+            .forward_layers_with_selected_pooled_batch(&refs_g, penult_g, &[0])?;
+        let pooled_g = pooled_vec.pop().unwrap();
+        let mut h_g = Vec::with_capacity(chunks_g.len() * seq_g * dg);
+        for part in parts_g {
             h_g.extend_from_slice(&part);
         }
 
-        let dl = self.clip_l.config.hidden_size;
-        let n = h_l.len() / dl;
-        let ng = h_g.len() / dg;
-        if n != ng {
-            return Err(DiffusionError::ShapeMismatch {
-                expected: "CLIP-L and CLIP-G sequence lengths".into(),
-                got: format!("L={n}, G={ng}"),
-            });
-        }
-        let total = dl + dg;
-        let mut out = vec![0.0f32; n * total];
-        for i in 0..n {
-            out[i * total..i * total + dl].copy_from_slice(&h_l[i * dl..(i + 1) * dl]);
-            out[i * total + dl..i * total + total]
-                .copy_from_slice(&h_g[i * dg..(i + 1) * dg]);
-        }
+        let out = concat_dual_hidden(&h_l, dl, &h_g, dg)?;
         Ok((out, pooled_g))
     }
+
+    /// Batched dual chunked forward for a CFG `(cond, uncond)` prompt pair.
+    /// Packs `[cond_chunks..., uncond_chunks...]` through CLIP-L and CLIP-G in
+    /// one batched weight sweep each (halving ~3.3 GB of CLIP weight reads per
+    /// generation) while producing results identical to two separate
+    /// `forward_chunked` calls.
+    #[allow(clippy::type_complexity)]
+    pub fn forward_chunked_pair(
+        &self,
+        cond_chunks_l: &[Vec<u32>],
+        cond_chunks_g: &[Vec<u32>],
+        uncond_chunks_l: &[Vec<u32>],
+        uncond_chunks_g: &[Vec<u32>],
+    ) -> Result<((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>))> {
+        if cond_chunks_l.len() != cond_chunks_g.len()
+            || uncond_chunks_l.len() != uncond_chunks_g.len()
+        {
+            return Err(DiffusionError::ShapeMismatch {
+                expected: "matching CLIP-L and CLIP-G chunk counts".into(),
+                got: format!(
+                    "cond L/G={}/{}, uncond L/G={}/{}",
+                    cond_chunks_l.len(),
+                    cond_chunks_g.len(),
+                    uncond_chunks_l.len(),
+                    uncond_chunks_g.len()
+                ),
+            });
+        }
+        if cond_chunks_l.is_empty() || uncond_chunks_l.is_empty() {
+            return Err(DiffusionError::ShapeMismatch {
+                expected: "≥1 chunk for cond and uncond".into(),
+                got: format!(
+                    "cond={}, uncond={}",
+                    cond_chunks_l.len(),
+                    uncond_chunks_l.len()
+                ),
+            });
+        }
+
+        let penult_l = self.clip_l.config.num_hidden_layers.saturating_sub(2);
+        let penult_g = self.clip_g.config.num_hidden_layers.saturating_sub(2);
+        let dl = self.clip_l.config.hidden_size;
+        let dg = self.clip_g.config.hidden_size;
+        let seq_g = self.clip_g.config.max_position_embeddings;
+
+        for chunk in cond_chunks_g.iter().chain(uncond_chunks_g.iter()) {
+            if chunk.len() != seq_g {
+                return Err(DiffusionError::ShapeMismatch {
+                    expected: format!("{seq_g} tokens per CLIP-G chunk"),
+                    got: format!("{}", chunk.len()),
+                });
+            }
+        }
+
+        let (cond_l, uncond_l) =
+            self.clip_l
+                .forward_chunked_pair(cond_chunks_l, uncond_chunks_l, Some(penult_l))?;
+
+        let n_cond = cond_chunks_g.len();
+        let mut refs_g: Vec<&[u32]> = Vec::with_capacity(n_cond + uncond_chunks_g.len());
+        refs_g.extend(cond_chunks_g.iter().map(|c| c.as_slice()));
+        refs_g.extend(uncond_chunks_g.iter().map(|c| c.as_slice()));
+
+        let (parts_g, mut pooled_pair) = self
+            .clip_g
+            .forward_layers_with_selected_pooled_batch(&refs_g, penult_g, &[0, n_cond])?;
+        let uncond_pooled = pooled_pair.pop().unwrap();
+        let cond_pooled = pooled_pair.pop().unwrap();
+
+        let mut cond_g = Vec::with_capacity(n_cond * seq_g * dg);
+        for part in &parts_g[..n_cond] {
+            cond_g.extend_from_slice(part);
+        }
+        let mut uncond_g = Vec::with_capacity(uncond_chunks_g.len() * seq_g * dg);
+        for part in &parts_g[n_cond..] {
+            uncond_g.extend_from_slice(part);
+        }
+
+        let cond_emb = concat_dual_hidden(&cond_l, dl, &cond_g, dg)?;
+        let uncond_emb = concat_dual_hidden(&uncond_l, dl, &uncond_g, dg)?;
+        Ok(((cond_emb, cond_pooled), (uncond_emb, uncond_pooled)))
+    }
+}
+
+fn concat_dual_hidden(h_l: &[f32], dl: usize, h_g: &[f32], dg: usize) -> Result<Vec<f32>> {
+    let n = h_l.len() / dl;
+    let ng = h_g.len() / dg;
+    if n != ng {
+        return Err(DiffusionError::ShapeMismatch {
+            expected: "CLIP-L and CLIP-G sequence lengths".into(),
+            got: format!("L={n}, G={ng}"),
+        });
+    }
+    let total = dl + dg;
+    let mut out = vec![0.0f32; n * total];
+    for i in 0..n {
+        out[i * total..i * total + dl].copy_from_slice(&h_l[i * dl..(i + 1) * dl]);
+        out[i * total + dl..i * total + total].copy_from_slice(&h_g[i * dg..(i + 1) * dg]);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -502,5 +732,93 @@ mod tests {
         let (concat, _) = dual.forward(&ids, &ids).unwrap();
         // 4 tokens × (8+16) = 96
         assert_eq!(concat.len(), 4 * 24);
+    }
+
+    #[test]
+    fn clip_dual_forward_chunked_pair_matches_separate_calls() {
+        fn init_clip(m: &mut CLIPTextModel, seed: usize) {
+            let fill = |v: &mut [f32], s: usize, scale: f32| {
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = (((i * 29 + s * 13) % 31) as f32 / 31.0 - 0.5) * scale;
+                }
+            };
+            let fill_lin = |l: &mut Linear, s: usize| {
+                fill(&mut l.weight, s, 0.2);
+                if let Some(b) = &mut l.bias {
+                    fill(b, s + 1, 0.05);
+                }
+            };
+            fill(&mut m.token_embedding, seed + 1, 0.5);
+            fill(&mut m.position_embedding, seed + 2, 0.2);
+            for (li, layer) in m.layers.iter_mut().enumerate() {
+                let s = seed + 10 + li * 20;
+                fill_lin(&mut layer.self_attn.to_q, s);
+                fill_lin(&mut layer.self_attn.to_k, s + 2);
+                fill_lin(&mut layer.self_attn.to_v, s + 4);
+                fill_lin(&mut layer.self_attn.to_out, s + 6);
+                fill_lin(&mut layer.mlp.fc1, s + 8);
+                fill_lin(&mut layer.mlp.fc2, s + 10);
+            }
+            let mut proj = Linear::new(m.config.hidden_size, m.config.hidden_size, false);
+            fill_lin(&mut proj, seed + 99);
+            m.text_projection = Some(proj);
+        }
+
+        let mut cfg_l = tiny_config();
+        cfg_l.hidden_size = 8;
+        cfg_l.intermediate_size = 16;
+        cfg_l.num_hidden_layers = 3;
+        let mut cfg_g = tiny_config();
+        cfg_g.hidden_size = 16;
+        cfg_g.intermediate_size = 32;
+        cfg_g.num_hidden_layers = 3;
+        cfg_g.hidden_act = "gelu".into();
+
+        let mut dual = SDXLDualTextEncoder::from_configs(cfg_l, cfg_g);
+        init_clip(&mut dual.clip_l, 1);
+        init_clip(&mut dual.clip_g, 50);
+
+        // Two chunks each (exercises multi-chunk + pooled-index selection).
+        let cond_l = vec![
+            vec![1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61],
+            vec![2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62],
+        ];
+        let cond_g = vec![
+            vec![1, 5, 9, 13, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![2, 6, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        let uncond_l = vec![
+            vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63],
+            vec![4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64],
+        ];
+        let uncond_g = vec![
+            vec![3, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+
+        let (ref_cond_emb, ref_cond_pool) = dual.forward_chunked(&cond_l, &cond_g).unwrap();
+        let (ref_uncond_emb, ref_uncond_pool) = dual.forward_chunked(&uncond_l, &uncond_g).unwrap();
+
+        let ((bat_cond_emb, bat_cond_pool), (bat_uncond_emb, bat_uncond_pool)) = dual
+            .forward_chunked_pair(&cond_l, &cond_g, &uncond_l, &uncond_g)
+            .unwrap();
+
+        for (label, got, want) in [
+            ("cond_emb", &bat_cond_emb, &ref_cond_emb),
+            ("cond_pool", &bat_cond_pool, &ref_cond_pool),
+            ("uncond_emb", &bat_uncond_emb, &ref_uncond_emb),
+            ("uncond_pool", &bat_uncond_pool, &ref_uncond_pool),
+        ] {
+            assert_eq!(got.len(), want.len(), "{label} length mismatch");
+            let max_diff = got
+                .iter()
+                .zip(want.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "{label} batched vs separate mismatch: max_diff={max_diff}"
+            );
+        }
     }
 }

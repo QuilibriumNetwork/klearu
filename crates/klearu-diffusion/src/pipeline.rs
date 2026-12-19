@@ -476,47 +476,8 @@ pub fn generate(
         chunks_l.clone()
     };
 
-    let (mut text_emb, pooled_g) = match residents.variant {
-        SDVariant::Sdxl => {
-            let d = residents
-                .dual
-                .as_ref()
-                .ok_or_else(|| DiffusionError::Unsupported("SDXL but no dual encoder".into()))?;
-            let (emb, p) = d
-                .forward_chunked(&chunks_l, &chunks_g)
-                .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
-            (emb, Some(p))
-        }
-        _ => {
-            let emb = residents
-                .text_l
-                .forward_chunked(&chunks_l, None)
-                .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
-            (emb, None)
-        }
-    };
-
-    // 2. CLIP-space cond-bias — broadcast over every position. Uncond
-    //    intentionally stays unbiased so CFG keeps the signal.
-    if let Some(bias) = &req.cond_bias {
-        if bias.len() != cad {
-            return Err(DiffusionError::Unsupported(format!(
-                "cond_bias length {} != cross_attention_dim {}",
-                bias.len(),
-                cad
-            )));
-        }
-        let positions = text_emb.len() / cad;
-        for i in 0..positions {
-            let row = &mut text_emb[i * cad..(i + 1) * cad];
-            for (h, b) in row.iter_mut().zip(bias.iter()) {
-                *h += *b;
-            }
-        }
-    }
-
     let do_cfg = req.cfg_scale > 1.0 + 1e-6;
-    let (text_emb_uncond, pooled_g_uncond) = if do_cfg {
+    let (mut text_emb, pooled_g, text_emb_uncond, pooled_g_uncond) = if do_cfg {
         let mut neg_chunks_l = residents
             .tok_l
             .encode_chunks(&req.negative_prompt)
@@ -550,23 +511,63 @@ pub fn generate(
         };
         match residents.variant {
             SDVariant::Sdxl => {
-                let d = residents.dual.as_ref().unwrap();
-                let (e, p) = d
-                    .forward_chunked(&neg_chunks_l, &neg_chunks_g)
-                    .map_err(|e| DiffusionError::Unsupported(format!("neg encode: {e}")))?;
-                (Some(e), Some(p))
+                let d = residents
+                    .dual
+                    .as_ref()
+                    .ok_or_else(|| DiffusionError::Unsupported("SDXL but no dual encoder".into()))?;
+                let ((emb, p), (u_emb, u_p)) = d
+                    .forward_chunked_pair(&chunks_l, &chunks_g, &neg_chunks_l, &neg_chunks_g)
+                    .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+                (emb, Some(p), Some(u_emb), Some(u_p))
             }
             _ => {
-                let e = residents
+                let (emb, u_emb) = residents
                     .text_l
-                    .forward_chunked(&neg_chunks_l, None)
-                    .map_err(|e| DiffusionError::Unsupported(format!("neg encode: {e}")))?;
-                (Some(e), None)
+                    .forward_chunked_pair(&chunks_l, &neg_chunks_l, None)
+                    .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+                (emb, None, Some(u_emb), None)
             }
         }
     } else {
-        (None, None)
+        match residents.variant {
+            SDVariant::Sdxl => {
+                let d = residents
+                    .dual
+                    .as_ref()
+                    .ok_or_else(|| DiffusionError::Unsupported("SDXL but no dual encoder".into()))?;
+                let (emb, p) = d
+                    .forward_chunked(&chunks_l, &chunks_g)
+                    .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+                (emb, Some(p), None, None)
+            }
+            _ => {
+                let emb = residents
+                    .text_l
+                    .forward_chunked(&chunks_l, None)
+                    .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+                (emb, None, None, None)
+            }
+        }
     };
+
+    // 2. CLIP-space cond-bias — broadcast over every position. Uncond
+    //    intentionally stays unbiased so CFG keeps the signal.
+    if let Some(bias) = &req.cond_bias {
+        if bias.len() != cad {
+            return Err(DiffusionError::Unsupported(format!(
+                "cond_bias length {} != cross_attention_dim {}",
+                bias.len(),
+                cad
+            )));
+        }
+        let positions = text_emb.len() / cad;
+        for i in 0..positions {
+            let row = &mut text_emb[i * cad..(i + 1) * cad];
+            for (h, b) in row.iter_mut().zip(bias.iter()) {
+                *h += *b;
+            }
+        }
+    }
 
     // 3. Scheduler init — build the requested sampler (default DDIM). A local
     //    Box<dyn Scheduler> so the choice is per-request; the resident's config
@@ -1079,32 +1080,10 @@ pub fn generate_video(
     };
     let d = residents.dual.as_ref()
         .ok_or_else(|| DiffusionError::Unsupported("AnimateDiff SDXL requires dual encoder".into()))?;
-    let (mut text_emb, pooled_g) = d.forward_chunked(&chunks_l, &chunks_g)
-        .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
-    let pooled = pooled_g;
-
-    // Cond bias.
-    if let Some(bias) = &req.cond_bias {
-        if bias.len() == cad {
-            let positions = text_emb.len() / cad;
-            for i in 0..positions {
-                let row = &mut text_emb[i * cad..(i + 1) * cad];
-                for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
-            }
-        }
-    }
-
-    // CFG: uncond embedding (negative prompt).
     let do_cfg = req.cfg_scale > 1.0 + 1e-6;
-
-    // For video CFG, we replicate embeddings across `batch * num_frames`.
-    // The UNet sees n = cfg_batch * num_frames total samples.
-    // batch=1 for both cond and uncond → cfg_batch=2, n = 2 * nf.
-    let (text_emb_run, pooled_run, neg_emb_opt, n_unet) = if do_cfg {
-        // Encode negative once (reused for both full and per-frame paths).
-        let neg_chunks_l = residents.tok_l.encode_chunks(&req.negative_prompt)
+    let (mut text_emb, pooled, neg_pair) = if do_cfg {
+        let mut neg_cl = residents.tok_l.encode_chunks(&req.negative_prompt)
             .unwrap_or_default();
-        let mut neg_cl = neg_chunks_l;
         let empty_l = residents.tok_l.encode_chunks("").unwrap_or_default();
         while neg_cl.len() < n_chunks { neg_cl.push(empty_l[0].clone()); }
         neg_cl.truncate(n_chunks);
@@ -1119,9 +1098,31 @@ pub fn generate_video(
             }
             None => neg_cl.clone(),
         };
-        let (neg_emb, neg_pooled) = d.forward_chunked(&neg_cl, &neg_cg)
-            .map_err(|e| DiffusionError::Unsupported(format!("neg encode: {e}")))?;
+        let ((emb, p), (neg_emb, neg_pooled)) = d
+            .forward_chunked_pair(&chunks_l, &chunks_g, &neg_cl, &neg_cg)
+            .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+        (emb, p, Some((neg_emb, neg_pooled)))
+    } else {
+        let (emb, p) = d.forward_chunked(&chunks_l, &chunks_g)
+            .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+        (emb, p, None)
+    };
 
+    // Cond bias (applied to cond only so CFG preserves the signal).
+    if let Some(bias) = &req.cond_bias {
+        if bias.len() == cad {
+            let positions = text_emb.len() / cad;
+            for i in 0..positions {
+                let row = &mut text_emb[i * cad..(i + 1) * cad];
+                for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
+            }
+        }
+    }
+
+    // For video CFG, we replicate embeddings across `batch * num_frames`.
+    // The UNet sees n = cfg_batch * num_frames total samples.
+    // batch=1 for both cond and uncond → cfg_batch=2, n = 2 * nf.
+    let (text_emb_run, pooled_run, neg_emb_opt, n_unet) = if let Some((neg_emb, neg_pooled)) = neg_pair {
         let single_emb_len = text_emb.len();
         let mut run = Vec::with_capacity(single_emb_len * 2 * nf);
         for _ in 0..nf { run.extend_from_slice(&neg_emb); }

@@ -858,64 +858,10 @@ fn main() -> ExitCode {
                   x.len());
     }
 
-    // Encode the conditional (positive) prompt via chunked forward.
-    // For ≤75-content-token prompts this is identical to the old single-
-    // chunk path. For longer prompts the result is a longer sequence
-    // axis ([n_chunks × 77, hidden]) that the UNet cross-attention
-    // consumes natively (no length cap on the attention side).
-    let (mut text_emb, pooled_g) = match variant {
-        SDVariant::Sdxl => {
-            match &dual {
-                Some(d) => match d.forward_chunked(&chunks_l, &chunks_g) {
-                    Ok((emb, p)) => (emb, Some(p)),
-                    Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-                },
-                None => { eprintln!("SDXL detected but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-            }
-        }
-        _ => {
-            // SD 1.5: CLIP-L final hidden (matches the original `forward()`
-            // which calls `forward_layers(ids, None)`).
-            match text_l.forward_chunked(&chunks_l, None) {
-                Ok(emb) => (emb, None),
-                Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-            }
-        }
-    };
-
-    // ===== Per-user CLIP-space steering bias =====
-    // Read once, broadcast-add to every position of the cond embedding.
-    // Uncond stays unbiased on purpose — biasing both makes CFG cancel
-    // the contribution and the user's feedback signal vanishes.
-    if let Some(p) = &cond_bias_path {
-        let cad = cfg.unet.cross_attention_dim;
-        match read_f32_bin(p) {
-            Ok(bias) if bias.len() == cad => {
-                let positions = text_emb.len() / cad;
-                for i in 0..positions {
-                    let row = &mut text_emb[i * cad .. (i + 1) * cad];
-                    for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
-                }
-                eprintln!("[cond-bias] applied {}-d bias to {} positions", cad, positions);
-            }
-            Ok(bias) => {
-                eprintln!("[cond-bias] WARNING: file has {} floats, expected {} (cross_attention_dim) — skipping",
-                          bias.len(), cad);
-            }
-            Err(e) => eprintln!("[cond-bias] WARNING: read {}: {e} — skipping", p.display()),
-        }
-    }
-
-    eprintln!("text encode complete:");
-    stats("  text_emb (cond)", &text_emb);
-    if let Some(p) = &pooled_g { stats("  pooled_g (cond)", p); }
-
-    // Encode the unconditional / negative prompt for classifier-free guidance.
-    // SD/SDXL checkpoints are trained with CFG dropout (10% empty prompt) and
-    // require CFG at inference for coherent samples — without it the output is
-    // essentially noise.
+    // Encode positive (and negative when CFG is active) in a single batched
+    // CLIP pass so model weights are swept once instead of twice.
     let do_cfg = cfg_scale > 1.0 + 1e-6;
-    let (text_emb_uncond, pooled_g_uncond) = if do_cfg {
+    let (mut text_emb, pooled_g, text_emb_uncond, pooled_g_uncond) = if do_cfg {
         // Chunk the negative prompt, then pad to the positive's chunk
         // count so cross-attention sees identical sequence lengths for
         // cond vs uncond (CFG requires matched shapes). Padding chunks
@@ -949,23 +895,60 @@ fn main() -> ExitCode {
         };
 
         match variant {
-            SDVariant::Sdxl => {
-                match &dual {
-                    Some(d) => match d.forward_chunked(&neg_chunks_l, &neg_chunks_g) {
-                        Ok((e, p)) => (Some(e), Some(p)),
-                        Err(e) => { eprintln!("uncond text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-                    },
-                    None => { eprintln!("SDXL but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-                }
-            }
-            _ => match text_l.forward_chunked(&neg_chunks_l, None) {
-                Ok(emb) => (Some(emb), None),
-                Err(e) => { eprintln!("uncond text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            SDVariant::Sdxl => match &dual {
+                Some(d) => match d.forward_chunked_pair(&chunks_l, &chunks_g, &neg_chunks_l, &neg_chunks_g) {
+                    Ok(((emb, p), (u_emb, u_p))) => (emb, Some(p), Some(u_emb), Some(u_p)),
+                    Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+                },
+                None => { eprintln!("SDXL detected but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            },
+            _ => match text_l.forward_chunked_pair(&chunks_l, &neg_chunks_l, None) {
+                Ok((emb, u_emb)) => (emb, None, Some(u_emb), None),
+                Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
             },
         }
     } else {
-        (None, None)
+        match variant {
+            SDVariant::Sdxl => match &dual {
+                Some(d) => match d.forward_chunked(&chunks_l, &chunks_g) {
+                    Ok((emb, p)) => (emb, Some(p), None, None),
+                    Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+                },
+                None => { eprintln!("SDXL detected but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            },
+            _ => match text_l.forward_chunked(&chunks_l, None) {
+                Ok(emb) => (emb, None, None, None),
+                Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            },
+        }
     };
+
+    // ===== Per-user CLIP-space steering bias =====
+    // Read once, broadcast-add to every position of the cond embedding.
+    // Uncond stays unbiased on purpose — biasing both makes CFG cancel
+    // the contribution and the user's feedback signal vanishes.
+    if let Some(p) = &cond_bias_path {
+        let cad = cfg.unet.cross_attention_dim;
+        match read_f32_bin(p) {
+            Ok(bias) if bias.len() == cad => {
+                let positions = text_emb.len() / cad;
+                for i in 0..positions {
+                    let row = &mut text_emb[i * cad .. (i + 1) * cad];
+                    for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
+                }
+                eprintln!("[cond-bias] applied {}-d bias to {} positions", cad, positions);
+            }
+            Ok(bias) => {
+                eprintln!("[cond-bias] WARNING: file has {} floats, expected {} (cross_attention_dim) — skipping",
+                          bias.len(), cad);
+            }
+            Err(e) => eprintln!("[cond-bias] WARNING: read {}: {e} — skipping", p.display()),
+        }
+    }
+
+    eprintln!("text encode complete:");
+    stats("  text_emb (cond)", &text_emb);
+    if let Some(p) = &pooled_g { stats("  pooled_g (cond)", p); }
 
     if let Some(uemb) = &text_emb_uncond {
         stats("  text_emb (uncond)", uemb);
@@ -1279,20 +1262,27 @@ fn main() -> ExitCode {
     };
 
     // Precompute cross-attention K, V from the (now possibly batched) text
-    // embedding. The cache holds K, V for [n_batch × text_seq × inner].
+    // embedding. On GPU residence (unless KLEARU_DISABLE_GPU_TRANSFORMER falls
+    // back to CPU), skip the redundant CPU precompute.
     eprintln!("precomputing cross-attention K, V from text embedding ({} cross-attn blocks, n_batch={n_batch})...",
         count_cross_attn_blocks(&unet));
-    unet.precompute_text_kv(&text_emb_run, text_seq_cond);
     #[cfg(feature = "metal")]
     if gpu_residence {
-        // Also populate the GPU-resident cache. forward_gpu reads from this
-        // (skipping K, V matmul on every step) — ~3500 matmuls saved per
-        // inference for SDXL. Done in addition to the CPU cache so both
-        // forward_gpu and forward_sdxl share the same precompute call.
         unet.precompute_text_kv_gpu(&text_emb_run, text_seq_cond);
         eprintln!("  ✓ GPU KV cache populated");
+        if std::env::var_os("KLEARU_DISABLE_GPU_TRANSFORMER").is_some() {
+            unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+            eprintln!("  ✓ CPU KV cache populated");
+        }
+    } else {
+        unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+        eprintln!("  ✓ KV cache populated");
     }
-    eprintln!("  ✓ KV cache populated");
+    #[cfg(not(feature = "metal"))]
+    {
+        unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+        eprintln!("  ✓ KV cache populated");
+    }
 
     let single_latent_floats = latent_c * latent_h * latent_w;
     let single_unet_input_floats = unet_in_c * latent_h * latent_w;

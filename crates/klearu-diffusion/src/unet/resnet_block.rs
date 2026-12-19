@@ -194,19 +194,23 @@ impl ResnetBlock2D {
                 self.norm1.num_groups, self.norm1.eps)
         };
 
-        // conv1: → [N, oc, h_out, w_out].
-        let (mut h1, h_out, w_out) = self.conv1.forward_gpu(&x, n, h, w);
+        // Compute time-embedding projection BEFORE conv1 so it fuses directly into
+        // conv1's Winograd output transform (eliminating a full NCHW read+write pass).
+        let t_proj = match (&self.time_emb_proj, time_emb_silu_gpu) {
+            (Some(proj), Some(temb_silu)) => Some(proj.forward_gpu(temb_silu)),
+            _ => None,
+        };
+
+        // conv1 (+ fused bias + fused time-emb broadcast): → [N, oc, h_out, w_out].
+        let (mut h1, h_out, w_out) = self.conv1.forward_gpu_fused(
+            &x, n, h, w,
+            t_proj.as_ref().map(|t| &t.buffer),
+            None,
+        );
+        drop(t_proj);
         drop(x);
 
-        // Time-embedding projection on GPU: Linear(SiLU(time_emb)) -> [N, oc],
-        // broadcast-added across HW into h1 [N, oc, h_out, w_out].
-        if let (Some(proj), Some(temb_silu)) = (&self.time_emb_proj, time_emb_silu_gpu) {
-            let t_proj = proj.forward_gpu(temb_silu);
-            bias_add_nc_to_nchw_f16_gpu(&mut h1, &t_proj.buffer, oc, h_out * w_out);
-            drop(t_proj);
-        }
-
-        // norm2 → silu → conv2.
+        // norm2 → silu → conv2 (+ fused bias + fused shortcut residual add).
         let n2_gamma = weight_f16_buffer(&self.norm2.gamma);
         let n2_beta  = weight_f16_buffer(&self.norm2.beta);
         if disable_fused {
@@ -219,16 +223,11 @@ impl ResnetBlock2D {
                               n, oc, h_out, w_out,
                               self.norm2.num_groups, self.norm2.eps);
         }
-        let (mut h2, _, _) = self.conv2.forward_gpu(&h1, n, h_out, w_out);
+        let sc_out = self.conv_shortcut.as_ref().map(|sc| sc.forward_gpu(input, n, h, w).0);
+        let shortcut_ref = sc_out.as_ref().unwrap_or(input);
+        let (h2, _, _) = self.conv2.forward_gpu_fused(&h1, n, h_out, w_out, None, Some(shortcut_ref));
+        drop(sc_out);
         drop(h1);
-
-        // Shortcut: 1×1 conv if channels mismatch, else add input directly in-place.
-        if let Some(sc) = &self.conv_shortcut {
-            let (sc_out, _, _) = sc.forward_gpu(input, n, h, w);
-            eadd_f16_gpu(&mut h2, &sc_out);
-        } else {
-            eadd_f16_gpu(&mut h2, input);
-        }
         h2
     }
 }

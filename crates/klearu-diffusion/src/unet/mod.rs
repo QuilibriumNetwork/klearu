@@ -495,6 +495,23 @@ impl UNet2DConditionModel {
         mid_residual: Option<&crate::metal_backend::GpuTensor>,
         residual_scale: f32,
     ) -> Result<Vec<f32>> {
+        objc2::rc::autoreleasepool(|_| {
+            self.forward_gpu_with_controlnet_inner(
+                latent, timestep, text_embedding, down_residuals, mid_residual, residual_scale,
+            )
+        })
+    }
+
+    #[cfg(feature = "metal")]
+    fn forward_gpu_with_controlnet_inner(
+        &self,
+        latent: &[f32],
+        timestep: f32,
+        text_embedding: &[f32],
+        down_residuals: Option<&[crate::metal_backend::GpuTensor]>,
+        mid_residual: Option<&crate::metal_backend::GpuTensor>,
+        residual_scale: f32,
+    ) -> Result<Vec<f32>> {
         use crate::metal_backend::*;
         let h = self.config.sample_size;
         let w = self.config.sample_size;
@@ -633,7 +650,35 @@ impl UNet2DConditionModel {
     /// Same as `forward_sdxl_gpu` but with optional ControlNet residuals.
     /// See `forward_gpu_with_controlnet` for `residual_scale` semantics.
     #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_sdxl_gpu_with_controlnet(
+        &self,
+        latent: &[f32],
+        timestep: f32,
+        text_embedding: &[f32],
+        pooled_text_embedding: &[f32],
+        additional_cond: SDXLAdditionalConditioning,
+        down_residuals: Option<&[crate::metal_backend::GpuTensor]>,
+        mid_residual: Option<&crate::metal_backend::GpuTensor>,
+        residual_scale: f32,
+    ) -> Result<Vec<f32>> {
+        objc2::rc::autoreleasepool(|_| {
+            self.forward_sdxl_gpu_with_controlnet_inner(
+                latent,
+                timestep,
+                text_embedding,
+                pooled_text_embedding,
+                additional_cond,
+                down_residuals,
+                mid_residual,
+                residual_scale,
+            )
+        })
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_sdxl_gpu_with_controlnet_inner(
         &self,
         latent: &[f32],
         timestep: f32,
@@ -864,23 +909,51 @@ impl UNet2DConditionModel {
     /// ~50-100ms total — negligible vs. the 25-step UNet body.
     #[cfg(feature = "metal")]
     pub fn precompute_text_kv_gpu(&self, text_embedding: &[f32], text_seq: usize) {
+        use rayon::prelude::*;
         let n = (text_embedding.len() / (text_seq * self.config.cross_attention_dim)).max(1);
         let key = crate::layers::attention::cross_kv_cache_key(text_embedding, n, text_seq);
-        let visit = |t2d: &Transformer2DModel| {
+
+        let mut pending: Vec<&crate::layers::Attention> = Vec::new();
+        let all_t2d = self
+            .down_blocks
+            .iter()
+            .filter_map(|db| db.attentions.as_deref())
+            .flatten()
+            .chain(std::iter::once(&self.mid_block.attn))
+            .chain(
+                self.up_blocks
+                    .iter()
+                    .filter_map(|ub| ub.attentions.as_deref())
+                    .flatten(),
+            );
+        for t2d in all_t2d {
             for tb in &t2d.blocks {
-                tb.cross_attn.precompute_kv_gpu_from_f32_with_key(text_embedding, n, text_seq, key);
-            }
-        };
-        for db in &self.down_blocks {
-            if let Some(attns) = &db.attentions {
-                for t2d in attns { visit(t2d); }
+                if tb.cross_attn.needs_kv_cache_refresh(n, text_seq, key) {
+                    pending.push(&tb.cross_attn);
+                }
             }
         }
-        visit(&self.mid_block.attn);
-        for ub in &self.up_blocks {
-            if let Some(attns) = &ub.attentions {
-                for t2d in attns { visit(t2d); }
-            }
+        if pending.is_empty() {
+            return;
+        }
+
+        // Extract Sync `&Linear` references so all 70 cross-attention K/V
+        // projections + permutes + bf16 conversions run in parallel across CPU
+        // cores, then upload into fresh non-pooled Metal buffers (zero flush).
+        let jobs: Vec<(&crate::layers::Linear, &crate::layers::Linear, usize, usize)> = pending
+            .iter()
+            .map(|a| (&a.to_k, &a.to_v, a.num_heads, a.head_dim))
+            .collect();
+        let computed: Vec<(Vec<half::bf16>, Vec<half::bf16>)> = jobs
+            .into_par_iter()
+            .map(|(to_k, to_v, h, d)| {
+                crate::layers::Attention::compute_kv_bf16_permuted(
+                    to_k, to_v, h, d, text_embedding, n, text_seq,
+                )
+            })
+            .collect();
+        for (attn, (k_bf16, v_bf16)) in pending.into_iter().zip(computed) {
+            attn.install_kv_bf16_gpu(&k_bf16, &v_bf16, n, text_seq, key);
         }
     }
 

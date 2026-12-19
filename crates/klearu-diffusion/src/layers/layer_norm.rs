@@ -22,20 +22,40 @@ impl LayerNorm {
     pub fn forward_inplace(&self, x: &mut [f32]) {
         let n = self.normalized_shape;
         debug_assert_eq!(x.len() % n, 0);
-        // Route big LayerNorms to Metal. Sub-threshold (CLIP final-LN at
-        // 77×768=59K) inline scalar loop only.
+        // Only pay for a synchronous CPU→GPU→CPU Metal round-trip on very large
+        // CPU-resident tensors (>= 1M elements); CLIP-L/G (60K–788K elements)
+        // runs much faster in parallel on CPU without stalling the GPU queue.
         #[cfg(feature = "metal")]
-        if x.len() >= 1 << 14 {
+        if x.len() >= 1 << 20 {
             crate::metal_backend::layer_norm_metal(x, &self.gamma, &self.beta, n, self.eps);
             return;
         }
         let inv_n = 1.0 / n as f32;
-        for chunk in x.chunks_mut(n) {
-            let mean: f32 = chunk.iter().sum::<f32>() * inv_n;
-            let var: f32 = chunk.iter().map(|v| (v - mean).powi(2)).sum::<f32>() * inv_n;
-            let inv_std = 1.0 / (var + self.eps).sqrt();
-            for (i, v) in chunk.iter_mut().enumerate() {
-                *v = (*v - mean) * inv_std * self.gamma[i] + self.beta[i];
+        let gamma = &self.gamma;
+        let beta = &self.beta;
+        let eps = self.eps;
+        let norm_row = |chunk: &mut [f32]| {
+            let mut sum = 0.0f32;
+            for &v in chunk.iter() {
+                sum += v;
+            }
+            let mean = sum * inv_n;
+            let mut var_sum = 0.0f32;
+            for &v in chunk.iter() {
+                let d = v - mean;
+                var_sum += d * d;
+            }
+            let inv_std = 1.0 / (var_sum * inv_n + eps).sqrt();
+            for ((v, &g), &b) in chunk.iter_mut().zip(gamma.iter()).zip(beta.iter()) {
+                *v = (*v - mean) * inv_std * g + b;
+            }
+        };
+        if x.len() >= 1 << 15 {
+            use rayon::prelude::*;
+            x.par_chunks_mut(n).for_each(norm_row);
+        } else {
+            for chunk in x.chunks_mut(n) {
+                norm_row(chunk);
             }
         }
     }

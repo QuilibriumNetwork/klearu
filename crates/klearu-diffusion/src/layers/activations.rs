@@ -1,11 +1,15 @@
 //! Element-wise activations: SiLU, quick_gelu, GELU.
 //!
-//! For tensors above the dispatch threshold we route to Metal kernels.
-//! Below the threshold we run a small inline scalar loop (no rayon) — the
-//! sub-threshold path is only hit for time-embeddings (~1280 elements).
+//! For very large CPU-resident tensors (>= 1M elements) we route to Metal
+//! kernels; medium tensors (>= 32K elements, e.g. CLIP-L/G MLPs) run in
+//! parallel across CPU cores via rayon without incurring synchronous GPU
+//! round-trips; small tensors run an inline loop.
 
 #[cfg(feature = "metal")]
-const METAL_ACT_THRESHOLD: usize = 1 << 14;
+const METAL_ACT_THRESHOLD: usize = 1 << 20;
+
+const PAR_ACT_THRESHOLD: usize = 1 << 15;
+const PAR_ACT_CHUNK: usize = 16_384;
 
 /// SiLU(x) = x · σ(x). Used everywhere in SD.
 #[inline]
@@ -15,8 +19,17 @@ pub fn silu_inplace(x: &mut [f32]) {
         crate::metal_backend::silu_metal(x);
         return;
     }
-    for v in x.iter_mut() {
-        *v = *v / (1.0 + (-*v).exp());
+    if x.len() >= PAR_ACT_THRESHOLD {
+        use rayon::prelude::*;
+        x.par_chunks_mut(PAR_ACT_CHUNK).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                *v = *v / (1.0 + (-*v).exp());
+            }
+        });
+    } else {
+        for v in x.iter_mut() {
+            *v = *v / (1.0 + (-*v).exp());
+        }
     }
 }
 
@@ -29,8 +42,17 @@ pub fn quick_gelu_inplace(x: &mut [f32]) {
         crate::metal_backend::quick_gelu_metal(x);
         return;
     }
-    for v in x.iter_mut() {
-        *v = *v / (1.0 + (-1.702 * *v).exp());
+    if x.len() >= PAR_ACT_THRESHOLD {
+        use rayon::prelude::*;
+        x.par_chunks_mut(PAR_ACT_CHUNK).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                *v = *v / (1.0 + (-1.702 * *v).exp());
+            }
+        });
+    } else {
+        for v in x.iter_mut() {
+            *v = *v / (1.0 + (-1.702 * *v).exp());
+        }
     }
 }
 
@@ -44,9 +66,19 @@ pub fn gelu_inplace(x: &mut [f32]) {
         return;
     }
     let c = (2.0f32 / std::f32::consts::PI).sqrt();
-    for v in x.iter_mut() {
-        let x = *v;
-        *v = 0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh());
+    if x.len() >= PAR_ACT_THRESHOLD {
+        use rayon::prelude::*;
+        x.par_chunks_mut(PAR_ACT_CHUNK).for_each(|chunk| {
+            for v in chunk.iter_mut() {
+                let val = *v;
+                *v = 0.5 * val * (1.0 + (c * (val + 0.044715 * val * val * val)).tanh());
+            }
+        });
+    } else {
+        for v in x.iter_mut() {
+            let val = *v;
+            *v = 0.5 * val * (1.0 + (c * (val + 0.044715 * val * val * val)).tanh());
+        }
     }
 }
 

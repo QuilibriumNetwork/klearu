@@ -61,9 +61,8 @@ impl Linear {
     }
 
     /// GPU-resident batched forward. Input is an fp16 GpuTensor `[n × in]`;
-    /// output is a freshly-allocated fp16 GpuTensor `[n × out]`. Uses MPS
-    /// fp16 sgemm with the cached f16 weight buffer; bias is added via a
-    /// strided fp16 kernel. Keeps everything on GPU — no CPU round trip.
+    /// output is a freshly-allocated fp16 GpuTensor `[n × out]`. Uses native
+    /// Apple7 MMA GEMM with fused bias epilogue (single dispatch).
     #[cfg(feature = "metal")]
     pub fn forward_gpu(&self, x: &crate::metal_backend::GpuTensor)
         -> crate::metal_backend::GpuTensor
@@ -73,17 +72,35 @@ impl Linear {
         let n = x.elements() / self.in_features;
         let mut out = GpuTensor::new_f16(vec![n, self.out_features]);
 
-        // Weight goes through the f16 weight cache — converted once, reused
-        // across all timesteps.
         let w_buf = weight_f16_buffer(&self.weight);
-        sgemm_f16_a_btrans_buf(&out.buffer, &x.buffer, &w_buf,
-                               n, self.out_features, self.in_features);
-        if let Some(bias) = &self.bias {
-            let b_buf = weight_f16_buffer(bias);
-            // Linear bias: each row gets bias added per column → period=1.
-            bias_add_f16_gpu(&mut out, &b_buf, 1, self.out_features);
-        }
+        let b_buf = self.bias.as_deref().map(weight_f16_buffer);
+        sgemm_f16_a_btrans_epilogue_gpu(
+            &mut out, x, &w_buf, b_buf.as_ref(), false,
+            n, self.out_features, self.in_features,
+        );
         out
+    }
+
+    /// GPU-resident batched forward with fused bias AND residual accumulate:
+    /// `dst += x · Wᵀ + b` in a single GEMM dispatch (zero temp buffer, zero `eadd`).
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_add_into(
+        &self,
+        x: &crate::metal_backend::GpuTensor,
+        dst: &mut crate::metal_backend::GpuTensor,
+    ) {
+        use crate::metal_backend::*;
+        debug_assert_eq!(x.dtype, GpuDtype::F16);
+        debug_assert_eq!(dst.dtype, GpuDtype::F16);
+        let n = x.elements() / self.in_features;
+        debug_assert_eq!(dst.elements(), n * self.out_features);
+
+        let w_buf = weight_f16_buffer(&self.weight);
+        let b_buf = self.bias.as_deref().map(weight_f16_buffer);
+        sgemm_f16_a_btrans_epilogue_gpu(
+            dst, x, &w_buf, b_buf.as_ref(), true,
+            n, self.out_features, self.in_features,
+        );
     }
 }
 

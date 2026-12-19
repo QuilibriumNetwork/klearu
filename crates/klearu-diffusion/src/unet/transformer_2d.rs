@@ -222,9 +222,8 @@ impl BasicTransformerBlock {
         } else {
             layer_norm_f16_gpu_out(x, &n1_g, &n1_b, dim, self.norm1.eps)
         };
-        let sa_out = self.self_attn.forward_gpu_self(&x_norm, n, seq);
-        eadd_f16_gpu(x, &sa_out);
-        drop(sa_out); drop(x_norm);
+        self.self_attn.forward_gpu_self_add_into(&x_norm, x, n, seq);
+        drop(x_norm);
 
         // norm2 + cross-attn + residual.
         let n2_g = weight_f16_buffer(&self.norm2.gamma);
@@ -236,14 +235,16 @@ impl BasicTransformerBlock {
         } else {
             layer_norm_f16_gpu_out(x, &n2_g, &n2_b, dim, self.norm2.eps)
         };
-        let ca_out = match text_emb_key {
-            Some(key) => self.cross_attn.forward_cross_cached_gpu(
-                &x_norm, text_emb_gpu, n, seq, text_seq, key,
+        match text_emb_key {
+            Some(key) => self.cross_attn.forward_cross_cached_gpu_add_into(
+                &x_norm, text_emb_gpu, x, n, seq, text_seq, key,
             ),
-            None => self.cross_attn.forward_gpu(&x_norm, text_emb_gpu, n, seq, text_seq, false),
-        };
-        eadd_f16_gpu(x, &ca_out);
-        drop(ca_out); drop(x_norm);
+            None => {
+                let ca_out = self.cross_attn.forward_gpu(&x_norm, text_emb_gpu, n, seq, text_seq, false);
+                eadd_f16_gpu(x, &ca_out);
+            }
+        }
+        drop(x_norm);
 
         // norm3 + GeGLU FF + residual.
         let n3_g = weight_f16_buffer(&self.norm3.gamma);
@@ -260,20 +261,22 @@ impl BasicTransformerBlock {
         // an MPSGraph-fused FFN. The default split-kernel path is faster
         // at this scale (per-call MPSGraph dispatch overhead exceeds the
         // fusion benefit) and more numerically stable.
-        let ff_out = if enable_mpsgraph_geglu() {
-            mpsgraph_geglu_ffn_f16_gpu(
+        if enable_mpsgraph_geglu() {
+            let ff_out = mpsgraph_geglu_ffn_f16_gpu(
                 &x_norm,
                 &self.ff.proj_in.weight, self.ff.proj_in.bias.as_deref(),
                 &self.ff.proj_out.weight, self.ff.proj_out.bias.as_deref(),
                 n_rows, dim, self.ff.hidden, dim,
-            )
+            );
+            drop(x_norm);
+            eadd_f16_gpu(x, &ff_out);
         } else {
             let h = self.ff.proj_in.forward_gpu(&x_norm);
+            drop(x_norm);
             let gated = geglu_split_f16_gpu(&h, n_rows, self.ff.hidden);
-            self.ff.proj_out.forward_gpu(&gated)
-        };
-        drop(x_norm);
-        eadd_f16_gpu(x, &ff_out);
+            drop(h);
+            self.ff.proj_out.forward_gpu_add_into(&gated, x);
+        }
     }
 }
 
@@ -589,26 +592,35 @@ impl Transformer2DModel {
         let c = self.channels;
         let hw = h * w;
 
-        // norm (in-place on a clone so the residual `input` is preserved).
-        let mut x = input.clone_data();
+        let disable_fused = disable_fused_norms();
         let no_g = weight_f16_buffer(&self.norm.gamma);
         let no_b = weight_f16_buffer(&self.norm.beta);
-        groupnorm_f16_gpu(&mut x, &no_g, &no_b,
-                          n, c, h, w,
-                          self.norm.num_groups, self.norm.eps);
 
-        // proj_in: Conv 1×1 (SD 1.5) → NCHW→NHWC, OR Linear (SDXL) → stay in NHWC directly!
+        // norm + proj_in: Conv 1×1 (SD 1.5) → NCHW→NHWC, OR Linear (SDXL) →
+        // fused out-of-place GroupNorm + NCHW→NHWC directly into sequence layout.
         let mut seq = match &self.proj_in {
             ProjIn::Conv(conv) => {
+                let mut x = input.clone_data();
+                groupnorm_f16_gpu(&mut x, &no_g, &no_b,
+                                  n, c, h, w,
+                                  self.norm.num_groups, self.norm.eps);
                 let (x_proj, _, _) = conv.forward_gpu(&x, n, h, w);
                 drop(x);
                 nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw)
             }
             ProjIn::Linear(lin) => {
-                // Single NCHW→NHWC + Linear straight into sequence layout (eliminates
-                // the redundant NHWC→NCHW→NHWC roundtrip).
-                let nhwc = nchw_to_nhwc_f16_gpu(&x, n, c, hw);
-                drop(x);
+                let nhwc = if disable_fused {
+                    let mut x = input.clone_data();
+                    groupnorm_f16_gpu(&mut x, &no_g, &no_b,
+                                      n, c, h, w,
+                                      self.norm.num_groups, self.norm.eps);
+                    nchw_to_nhwc_f16_gpu(&x, n, c, hw)
+                } else {
+                    groupnorm_nchw_to_nhwc_f16_gpu_out(
+                        input, &no_g, &no_b, n, c, h, w,
+                        self.norm.num_groups, self.norm.eps,
+                    )
+                };
                 lin.forward_gpu(&nhwc).reshape(vec![n, hw, c])
             }
         };
@@ -617,24 +629,26 @@ impl Transformer2DModel {
             block.forward_gpu_inplace(&mut seq, n, hw, text_emb_gpu, text_seq, Some(text_emb_key));
         }
 
-        // proj_out: Linear runs directly in NHWC followed by ONE NHWC→NCHW
-        // (eliminating the redundant NHWC→NCHW→NHWC roundtrip).
-        let mut out = match &self.proj_out {
+        // proj_out + residual: Linear fuses NHWC→NCHW + residual add in one kernel.
+        match &self.proj_out {
             ProjOut::Conv(conv) => {
                 let x_proj = nhwc_to_nchw_f16_gpu(&seq, n, c, hw).reshape(vec![n, c, h, w]);
                 drop(seq);
-                let (out, _, _) = conv.forward_gpu(&x_proj, n, h, w);
+                let (mut out, _, _) = conv.forward_gpu(&x_proj, n, h, w);
+                eadd_f16_gpu(&mut out, input);
                 out
             }
             ProjOut::Linear(lin) => {
                 let proj = lin.forward_gpu(&seq).reshape(vec![n, hw, c]);
                 drop(seq);
-                nhwc_to_nchw_f16_gpu(&proj, n, c, hw).reshape(vec![n, c, h, w])
+                if disable_fused {
+                    let mut out = nhwc_to_nchw_f16_gpu(&proj, n, c, hw).reshape(vec![n, c, h, w]);
+                    eadd_f16_gpu(&mut out, input);
+                    out
+                } else {
+                    nhwc_to_nchw_add_f16_gpu(&proj, input, n, c, h, w)
+                }
             }
-        };
-
-        // Residual: out += input.
-        eadd_f16_gpu(&mut out, input);
-        out
+        }
     }
 }
