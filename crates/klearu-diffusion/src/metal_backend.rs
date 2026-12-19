@@ -5987,7 +5987,7 @@ kernel void winograd_in_f16(
     device bfloat*             V_buf [[buffer(1)]],
     constant WinogradInParams& p     [[buffer(2)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_position_in_threadgroup]]
+    uint  tid  [[thread_index_in_threadgroup]]
 ) {
     // 32 channels x (4 rows x 18 cols + 1 pad = 73 floats/ch) = 2336 floats = 9,344 bytes.
     constexpr uint CH_STRIDE = 73u;
@@ -6097,7 +6097,7 @@ kernel void winograd_out_f16(
     const device bfloat*        residual [[buffer(4)]],
     constant WinogradOutParams& p        [[buffer(5)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_position_in_threadgroup]]
+    uint  tid  [[thread_index_in_threadgroup]]
 ) {
     // 32 channels x (2 rows x 16 cols + 1 pad = 33 floats/ch) = 1056 floats = 4,224 bytes.
     constexpr uint Y_STRIDE = 33u;
@@ -6202,7 +6202,7 @@ kernel void conv2d_3x3_direct_f16(
     device bfloat*                out    [[buffer(3)]],
     constant DirectConv3x3Params& p      [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint2 lid  [[thread_position_in_threadgroup]]
+    uint3 lid  [[thread_position_in_threadgroup]]
 ) {
     threadgroup float patch[18u * 18u];
     const uint lx  = lid.x;
