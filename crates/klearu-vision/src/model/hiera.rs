@@ -42,19 +42,16 @@ impl HieraBlock {
             *x += a;
         }
 
-        // x = x + mlp(norm2(x))
-        let mut mlp_buf = vec![0.0f32; self.mlp_fc1.out_features()];
-        let mut mlp_out = vec![0.0f32; dim];
+        // x = x + mlp(norm2(x)) using batched BLAS SGEMM
+        let mut normed2 = tokens.to_vec();
         for t in 0..seq_len {
-            let token = &mut tokens[t * dim..(t + 1) * dim];
-            let mut normed_token = token.to_vec();
-            self.norm2.forward(&mut normed_token);
-            self.mlp_fc1.forward(&normed_token, &mut mlp_buf);
-            gelu_inplace(&mut mlp_buf);
-            self.mlp_fc2.forward(&mlp_buf, &mut mlp_out);
-            for d in 0..dim {
-                token[d] += mlp_out[d];
-            }
+            self.norm2.forward(&mut normed2[t * dim..(t + 1) * dim]);
+        }
+        let mut hidden = self.mlp_fc1.forward_batch_alloc(&normed2, seq_len);
+        gelu_inplace(&mut hidden);
+        let mlp_out = self.mlp_fc2.forward_batch_alloc(&hidden, seq_len);
+        for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+            *x += m;
         }
     }
 }
@@ -79,12 +76,12 @@ impl HieraTokenMerge {
         let merged_dim = 4 * in_dim;
         let out_dim = self.proj.out_features();
 
-        let mut output = vec![0.0f32; num_out * out_dim];
+        let mut merged_all = vec![0.0f32; num_out * merged_dim];
 
         for y in 0..new_h {
             for x in 0..new_w {
                 let out_idx = y * new_w + x;
-                let mut merged = vec![0.0f32; merged_dim];
+                let dst = &mut merged_all[out_idx * merged_dim..(out_idx + 1) * merged_dim];
 
                 // Gather 2×2 tokens
                 let offsets = [
@@ -94,13 +91,14 @@ impl HieraTokenMerge {
                     (2 * y + 1) * w + (2 * x + 1),
                 ];
                 for (i, &off) in offsets.iter().enumerate() {
-                    merged[i * in_dim..(i + 1) * in_dim]
+                    dst[i * in_dim..(i + 1) * in_dim]
                         .copy_from_slice(&tokens[off * in_dim..(off + 1) * in_dim]);
                 }
-
-                self.proj.forward(&merged, &mut output[out_idx * out_dim..(out_idx + 1) * out_dim]);
             }
         }
+
+        let mut output = vec![0.0f32; num_out * out_dim];
+        self.proj.forward_batch(&merged_all, num_out, &mut output);
 
         output
     }

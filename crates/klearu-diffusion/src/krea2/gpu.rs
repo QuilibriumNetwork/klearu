@@ -24,17 +24,18 @@ use metal::Buffer;
 use super::config::Krea2Config;
 use super::model::{check_inventory, get_checked, image_positions, Rope, TimeEmbed};
 use crate::metal_backend::{
-    begin_batch, bias_add_f16_gpu, blit_copy_f16, eadd_f16_gpu, eadd_scaled_f16_gpu,
-    final_modulate_f16_gpu, flash_attention_best_f16_gpu, flash_attention_gqa_f16_gpu, flush,
-    gate_rows_add_f16_gpu, gelu_f16_gpu, gqa_repeat_f16_gpu, permute_hl_to_lh_f16_gpu,
-    permute_lh_to_hl_f16_gpu, rms_norm_wf32_f16_gpu, rms_norm_wf32_modulate_f16_gpu_out,
-    rope_pairs_f16_gpu, scoped_f32_sgemm, sgemm_f16_buf, sgemm_f16_buf_with_offsets,
-    sigmoid_gate_f16_gpu, split_4_f16_gpu, swiglu_split_f16_gpu, transpose_outer_f16_gpu,
-    upload_bf16_bytes, upload_f32_as_f16_buffer, upload_f32_buffer, zero_range_gpu,
-    AttentionMask, GpuDtype, GpuTensor, ModLayout,
+    begin_batch, blit_copy_f16, eadd_f16_gpu, eadd_scaled_f16_gpu, final_modulate_f16_gpu,
+    flash_attention_best_f16_gpu, flash_attention_gqa_f16_gpu,
+    flash_attention_gqa_strided_d128_gpu, gate_rows_add_f16_gpu, gelu_f16_gpu, gqa_repeat_f16_gpu,
+    permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu, rms_norm_wf32_f16_gpu,
+    rms_norm_wf32_modulate_f16_gpu_out, rope_pairs_f16_gpu, scoped_f32_sgemm,
+    sgemm_quant_epilogue_gpu, sigmoid_gate_f16_gpu, split_4_f16_gpu, swiglu_split_f16_gpu,
+    upload_bf16_bytes, upload_f32_as_f16_buffer, upload_f32_buffer, zero_range_gpu, AttentionMask,
+    GpuQuantWeight, GpuTensor, ModLayout,
 };
 use crate::wan::gpu::prof;
 use crate::weight::loader::ComponentTensors;
+use crate::weight::quant::WeightQuant;
 use crate::{DiffusionError, Result};
 
 /// Diagnostic magnitude probes: `KLEARU_KREA2_MAG=1` records the largest
@@ -113,31 +114,32 @@ pub mod mag {
     }
 }
 
-/// Linear layer with its weight resident as bf16, **pre-transposed** to
-/// `[in, out]`. MPS's B-transposed matmul runs tall-K shapes several times
-/// slower than the untransposed one (measured 4.6x on Wan's FFN), and the
-/// weights never change, so the transpose is paid once at load.
+/// Linear layer stored directly in row-major `[out, in]` layout as either
+/// lossless `bf16` or block-32 quantized `Q8_0` / `Q4_0` (`KLEARU_WEIGHT_QUANT=q8|q4`),
+/// executed via native Apple7 NT hardware-MMA kernels with fused bias epilogues
+/// and zero load-time transpose overhead.
 pub struct GpuLinear {
-    pub weight: Buffer,
+    pub weight: GpuQuantWeight,
     pub bias: Option<Buffer>,
     pub in_f: usize,
     pub out_f: usize,
 }
 
 impl GpuLinear {
-    /// Load `{p}.weight` (+ `{p}.bias`) straight from the checkpoint. A bf16
-    /// tensor goes mmap -> MTLBuffer with no f32 intermediate.
-    pub fn load(comp: &ComponentTensors, p: &str, in_f: usize, out_f: usize, bias: bool) -> Result<Self> {
+    /// Load `{p}.weight` (+ `{p}.bias`) directly into GPU memory using `quant`.
+    pub fn load_with_quant(
+        comp: &ComponentTensors,
+        p: &str,
+        in_f: usize,
+        out_f: usize,
+        bias: bool,
+        quant: WeightQuant,
+    ) -> Result<Self> {
         let name = format!("{p}.weight");
         expect_numel(comp, &name, in_f * out_f)?;
         let raw = comp.get_bf16(&name)?;
-        let src = GpuTensor::from_buffer(
-            upload_bf16_bytes(&raw),
-            vec![out_f, in_f],
-            GpuDtype::F16,
-        );
+        let weight = GpuQuantWeight::from_bf16_bytes(&raw, out_f, in_f, quant);
         drop(raw);
-        let weight = transpose_outer_f16_gpu(&src, out_f, in_f, 1).into_buffer();
         let bias = if bias {
             let name = format!("{p}.bias");
             expect_numel(comp, &name, out_f)?;
@@ -148,66 +150,52 @@ impl GpuLinear {
         Ok(Self { weight, bias, in_f, out_f })
     }
 
+    pub fn load(comp: &ComponentTensors, p: &str, in_f: usize, out_f: usize, bias: bool) -> Result<Self> {
+        Self::load_with_quant(comp, p, in_f, out_f, bias, WeightQuant::Bf16)
+    }
+
     /// Load and vertically fuse multiple bias-free linears sharing `in_f` into
-    /// a single pre-transposed `[in_f, sum(out_i)]` GPU weight buffer.
-    ///
-    /// Each `(prefix, out_f)` contributes `{prefix}.weight` (`[out_f, in_f]`).
-    /// Concatenating their rows forms `[out_total, in_f]`, whose transpose
-    /// `[in_f, out_total]` produces `[y_0 | y_1 | ...]` in one GEMM with zero
-    /// duplicate persistent weights.
-    pub fn load_fused(comp: &ComponentTensors, parts: &[(&str, usize)], in_f: usize) -> Result<Self> {
+    /// a single row-major `[sum(out_i), in_f]` GPU weight (`bf16`, `Q8_0`, or `Q4_0`)
+    /// with zero load-time transpose.
+    pub fn load_fused_with_quant(
+        comp: &ComponentTensors,
+        parts: &[(&str, usize)],
+        in_f: usize,
+        quant: WeightQuant,
+    ) -> Result<Self> {
         let out_total: usize = parts.iter().map(|&(_, o)| o).sum();
         for &(p, out_f) in parts {
             expect_numel(comp, &format!("{p}.weight"), in_f * out_f)?;
         }
-        // Detach a staging buffer from the pool so it is freed immediately
-        // after the transpose instead of lingering in BUF_POOL.
-        let src_buf = GpuTensor::new_f16(vec![out_total, in_f]).into_buffer();
-        flush();
-        let dst_ptr = src_buf.contents() as *mut u8;
-        let mut byte_off = 0usize;
+        let mut raw_all = Vec::with_capacity(out_total * in_f * 2);
         for &(p, out_f) in parts {
             let raw = comp.get_bf16(&format!("{p}.weight"))?;
-            let nbytes = in_f * out_f * 2;
-            debug_assert_eq!(raw.len(), nbytes);
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), dst_ptr.add(byte_off), nbytes);
-            }
-            byte_off += nbytes;
+            debug_assert_eq!(raw.len(), in_f * out_f * 2);
+            raw_all.extend_from_slice(&raw);
         }
-        let src = GpuTensor::from_buffer(src_buf, vec![out_total, in_f], GpuDtype::F16);
-        let weight = transpose_outer_f16_gpu(&src, out_total, in_f, 1).into_buffer();
+        let weight = GpuQuantWeight::from_bf16_bytes(&raw_all, out_total, in_f, quant);
         Ok(Self { weight, bias: None, in_f, out_f: out_total })
     }
 
-    /// `y[m, out] = x[:m] · W (+ b)`. Reads only the first `m` rows of `x`,
-    /// so a prefix of a longer tensor can be passed as-is.
-    ///
-    /// Tall inputs are split into **equal** chunks of at most
-    /// [`matmul_max_rows()`] (8192 for native Apple7 MMA; 4096 under legacy
-    /// `KLEARU_USE_MPS_GEMM`). Equal chunks keep GPU occupancy balanced and
-    /// avoid MPS's bottom-aligned overlap recomputation.
+    pub fn load_fused(comp: &ComponentTensors, parts: &[(&str, usize)], in_f: usize) -> Result<Self> {
+        Self::load_fused_with_quant(comp, parts, in_f, WeightQuant::Bf16)
+    }
+
+    /// `y[m, out] = x[:m] · W^T (+ b)` with single-dispatch fused bias epilogue
+    /// and automatic chunking inside `sgemm_quant_epilogue_gpu`.
     pub fn forward(&self, x: &GpuTensor, m: usize) -> GpuTensor {
         debug_assert!(x.elements() >= m * self.in_f);
         let mut out = GpuTensor::new_f16(vec![m, self.out_f]);
-        let max_rows = matmul_max_rows();
-        if m <= max_rows {
-            sgemm_f16_buf(&out.buffer, &x.buffer, &self.weight, m, self.out_f, self.in_f);
-        } else {
-            let chunks = m.div_ceil(max_rows);
-            let rows = m.div_ceil(chunks);
-            for c in 0..chunks {
-                let s0 = c * rows;
-                let r = rows.min(m - s0);
-                sgemm_f16_buf_with_offsets(
-                    &out.buffer, s0 * self.out_f, &x.buffer, s0 * self.in_f, &self.weight, 0,
-                    r, self.out_f, self.in_f,
-                );
-            }
-        }
-        if let Some(b) = &self.bias {
-            bias_add_f16_gpu(&mut out, b, 1, self.out_f);
-        }
+        sgemm_quant_epilogue_gpu(
+            &mut out,
+            x,
+            &self.weight,
+            self.bias.as_ref(),
+            false,
+            m,
+            self.out_f,
+            self.in_f,
+        );
         out
     }
 }
@@ -222,21 +210,6 @@ fn attn_flops_per_call() -> f64 {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1.5e12);
-    }
-    V.with(|v| *v)
-}
-
-/// Tallest matmul handed to a single GEMM dispatch: matches
-/// `metal_backend::NATIVE_GEMM_MAX_ROWS` (8192) on the default native MMA path
-/// so batched CFG (`groups = 2`) reads weights once up to 768²+, and drops back
-/// to `MPS_MAX_ROWS` (4096) when legacy `KLEARU_USE_MPS_GEMM` is requested.
-fn matmul_max_rows() -> usize {
-    thread_local! {
-        static V: usize = if std::env::var_os("KLEARU_USE_MPS_GEMM").is_some() {
-            4096
-        } else {
-            8192
-        };
     }
     V.with(|v| *v)
 }
@@ -299,13 +272,20 @@ impl GpuAttention {
     pub fn load(
         comp: &ComponentTensors, p: &str, dim: usize, heads: usize, kv_heads: usize, eps: f32,
     ) -> Result<Self> {
+        Self::load_with_quant(comp, p, dim, heads, kv_heads, eps, WeightQuant::Bf16)
+    }
+
+    pub fn load_with_quant(
+        comp: &ComponentTensors, p: &str, dim: usize, heads: usize, kv_heads: usize, eps: f32,
+        quant: WeightQuant,
+    ) -> Result<Self> {
         let dh = dim / heads;
         let q_p = format!("{p}.to_q");
         let k_p = format!("{p}.to_k");
         let v_p = format!("{p}.to_v");
         let g_p = format!("{p}.to_gate");
         Ok(Self {
-            qkvg: GpuLinear::load_fused(
+            qkvg: GpuLinear::load_fused_with_quant(
                 comp,
                 &[
                     (&q_p, heads * dh),
@@ -314,8 +294,9 @@ impl GpuAttention {
                     (&g_p, dim),
                 ],
                 dim,
+                quant,
             )?,
-            to_out: GpuLinear::load(comp, &format!("{p}.to_out.0"), dim, dim, false)?,
+            to_out: GpuLinear::load_with_quant(comp, &format!("{p}.to_out.0"), dim, dim, false, quant)?,
             norm_q: GpuRmsNorm::load(comp, &format!("{p}.norm_q.weight"), dh, eps)?,
             norm_k: GpuRmsNorm::load(comp, &format!("{p}.norm_k.weight"), dh, eps)?,
             heads,
@@ -339,6 +320,21 @@ impl GpuAttention {
     /// conditional and unconditional prompts have different lengths.
     pub fn forward_grouped(
         &self, x: &GpuTensor, groups: usize, seq: usize, seq_kvs: &[usize], rope: Option<&GpuRope>,
+    ) -> GpuTensor {
+        self.forward_grouped_with_grid(x, groups, seq, seq_kvs, rope, None)
+    }
+
+    /// Like [`Self::forward_grouped`], accepting optional `(grid_h, grid_w)`
+    /// image grid dimensions for opt-in `KLEARU_EXOTIC_ATTN=fmm...` on the
+    /// `[image | text]` Krea 2 GPU layout (`text_at_end = true`).
+    pub fn forward_grouped_with_grid(
+        &self,
+        x: &GpuTensor,
+        groups: usize,
+        seq: usize,
+        seq_kvs: &[usize],
+        rope: Option<&GpuRope>,
+        grid: Option<(usize, usize)>,
     ) -> GpuTensor {
         assert!(seq_kvs.len() == 1 || seq_kvs.len() == groups);
         let kv_for = |g: usize| if seq_kvs.len() == 1 { seq_kvs[0] } else { seq_kvs[g] };
@@ -381,123 +377,226 @@ impl GpuAttention {
             }
         }
 
-        prof::phase("attn.permute_gqa");
-        let qh = permute_lh_to_hl_f16_gpu(&q, groups, seq, h, dh);
-        let kh0 = permute_lh_to_hl_f16_gpu(&k, groups, seq, kvh, dh);
-        let vh0 = permute_lh_to_hl_f16_gpu(&v, groups, seq, kvh, dh);
-        let mut oh = GpuTensor::new_f16(vec![groups * h * seq * dh]);
-        let scale = 1.0 / (dh as f32).sqrt();
         prof::phase("attn.flash");
-
-        // Native GQA FlashAttention (~4.3 TF/s, zero gqa_repeat, handles ragged seq_kv).
-        let n_rep = h / kvh;
+        let scale = 1.0 / (dh as f32).sqrt();
         let max_flops = attn_flops_per_call();
-        let batched_flops =
-            groups as f64 * h as f64 * (4.0 * seq as f64 * seq_kvs[0] as f64 * dh as f64);
-        let gqa_ok = if all_same_kv && (groups > 2 || batched_flops <= max_flops) {
-            flash_attention_gqa_f16_gpu(
-                &qh, &kh0, &vh0, &mut oh, groups, h, kvh, seq, seq, seq_kvs[0], dh, scale,
-                AttentionMask::None,
-            )
-        } else {
-            // Per-group dispatch (with KV-group-aligned head chunking if a single
-            // group exceeds `max_flops`) so distinct `seq_kvs[g]` stay exact and
-            // large grids stay inside the GPU watchdog budget.
-            let slice_h = |t: &GpuTensor, start_h: usize, cnt_h: usize| {
-                let out = GpuTensor::new_f16(vec![cnt_h * seq * dh]);
-                blit_copy_f16(&t.buffer, start_h * seq * dh, &out.buffer, 0, cnt_h * seq * dh);
-                out
-            };
-            let mut all = true;
-            'groups: for g in 0..groups {
-                let seq_kv = kv_for(g);
-                let per_head = 4.0 * seq as f64 * seq_kv as f64 * dh as f64;
-                let hpc = ((max_flops / per_head) as usize).clamp(1, h);
-                if groups == 1 && hpc == h {
-                    if !flash_attention_gqa_f16_gpu(
-                        &qh, &kh0, &vh0, &mut oh, 1, h, kvh, seq, seq, seq_kv, dh, scale,
-                        AttentionMask::None,
-                    ) {
-                        all = false;
-                        break;
-                    }
-                    continue;
-                }
-                let step = if hpc >= n_rep { (hpc / n_rep) * n_rep } else { hpc };
-                let mut h0 = 0;
-                while h0 < h {
-                    let hn = if hpc >= n_rep {
-                        step.min(h - h0)
-                    } else {
-                        // Stay within a single KV head when step < n_rep.
-                        let kv_end = (h0 / n_rep + 1) * n_rep;
-                        step.min(kv_end - h0).min(h - h0)
-                    };
-                    let kv0 = h0 / n_rep;
-                    let kvn = (hn / n_rep).max(1);
-                    let qs = slice_h(&qh, g * h + h0, hn);
-                    let ks = slice_h(&kh0, g * kvh + kv0, kvn);
-                    let vs = slice_h(&vh0, g * kvh + kv0, kvn);
-                    let mut os = GpuTensor::new_f16(vec![hn * seq * dh]);
-                    if !flash_attention_gqa_f16_gpu(
-                        &qs, &ks, &vs, &mut os, 1, hn, kvn, seq, seq, seq_kv, dh, scale,
-                        AttentionMask::None,
-                    ) {
-                        all = false;
-                        break 'groups;
-                    }
-                    blit_copy_f16(&os.buffer, 0, &oh.buffer, (g * h + h0) * seq * dh, hn * seq * dh);
-                    h0 += hn;
-                }
-            }
-            all
-        };
-        if !gqa_ok {
-            // Fallback for tiny test head_dims (e.g. dh = 8, 16) not in {32, 64, 96, 128}.
-            if all_same_kv && (groups == 1 || seq_kvs[0] == seq) {
-                let seq_kv = seq_kvs[0];
-                let kh_small = permute_lh_to_hl_f16_gpu(&k, groups, seq_kv, kvh, dh);
-                let vh_small = permute_lh_to_hl_f16_gpu(&v, groups, seq_kv, kvh, dh);
-                let (kh, vh) = if h == kvh {
-                    (kh_small, vh_small)
-                } else {
-                    let mut kh = GpuTensor::new_f16(vec![groups * h * seq_kv * dh]);
-                    let mut vh = GpuTensor::new_f16(vec![groups * h * seq_kv * dh]);
-                    gqa_repeat_f16_gpu(&kh_small, &mut kh, n_rep, seq_kv * dh);
-                    gqa_repeat_f16_gpu(&vh_small, &mut vh, n_rep, seq_kv * dh);
-                    (kh, vh)
-                };
-                flash_attention_best_f16_gpu(&qh, &kh, &vh, &mut oh, groups, h, seq, seq_kv, dh, scale);
-            } else {
-                for g in 0..groups {
-                    let seq_kv = kv_for(g);
-                    let qg = GpuTensor::new_f16(vec![h * seq * dh]);
-                    blit_copy_f16(&qh.buffer, g * h * seq * dh, &qg.buffer, 0, h * seq * dh);
-                    let kg_lh = GpuTensor::new_f16(vec![seq_kv, kvh * dh]);
-                    let vg_lh = GpuTensor::new_f16(vec![seq_kv, kvh * dh]);
-                    blit_copy_f16(&k.buffer, g * seq * kvh * dh, &kg_lh.buffer, 0, seq_kv * kvh * dh);
-                    blit_copy_f16(&v.buffer, g * seq * kvh * dh, &vg_lh.buffer, 0, seq_kv * kvh * dh);
-                    let kh_small = permute_lh_to_hl_f16_gpu(&kg_lh, 1, seq_kv, kvh, dh);
-                    let vh_small = permute_lh_to_hl_f16_gpu(&vg_lh, 1, seq_kv, kvh, dh);
-                    let (kh, vh) = if h == kvh {
-                        (kh_small, vh_small)
-                    } else {
-                        let mut kh = GpuTensor::new_f16(vec![h * seq_kv * dh]);
-                        let mut vh = GpuTensor::new_f16(vec![h * seq_kv * dh]);
-                        gqa_repeat_f16_gpu(&kh_small, &mut kh, n_rep, seq_kv * dh);
-                        gqa_repeat_f16_gpu(&vh_small, &mut vh, n_rep, seq_kv * dh);
-                        (kh, vh)
-                    };
-                    let mut og = GpuTensor::new_f16(vec![h * seq * dh]);
-                    flash_attention_best_f16_gpu(&qg, &kh, &vh, &mut og, 1, h, seq, seq_kv, dh, scale);
-                    blit_copy_f16(&og.buffer, 0, &oh.buffer, g * h * seq * dh, h * seq * dh);
-                }
-            }
-        }
 
-        prof::phase("attn.permute_gate");
-        let mut ctx = permute_hl_to_lh_f16_gpu(&oh, groups, seq, h, dh);
-        ctx.shape = vec![rows, h * dh];
+        // Opt-in sub-quadratic GPU GQA attention (`KLEARU_EXOTIC_ATTN=maxvol|fmm`).
+        let min_kv = (0..groups).map(kv_for).min().unwrap_or(0);
+        let exotic_mode = if seq >= 64 && min_kv >= 64 {
+            crate::exotic_attn::ExoticAttnMode::from_env()
+        } else {
+            crate::exotic_attn::ExoticAttnMode::None
+        };
+        let mut ctx = if exotic_mode != crate::exotic_attn::ExoticAttnMode::None {
+            let q_dim = h * dh;
+            let kv_dim = kvh * dh;
+            let out_lh = GpuTensor::new_f16(vec![rows, q_dim]);
+            for g in 0..groups {
+                let seq_kv = kv_for(g);
+                let (qg_owned, kg_owned, vg_owned);
+                let (qg, kg, vg): (&GpuTensor, &GpuTensor, &GpuTensor) =
+                    if groups == 1 && seq_kv == seq {
+                        (&q, &k, &v)
+                    } else {
+                        qg_owned = GpuTensor::new_f16(vec![seq_kv, q_dim]);
+                        kg_owned = GpuTensor::new_f16(vec![seq_kv, kv_dim]);
+                        vg_owned = GpuTensor::new_f16(vec![seq_kv, kv_dim]);
+                        blit_copy_f16(&q.buffer, g * seq * q_dim, &qg_owned.buffer, 0, seq_kv * q_dim);
+                        blit_copy_f16(&k.buffer, g * seq * kv_dim, &kg_owned.buffer, 0, seq_kv * kv_dim);
+                        blit_copy_f16(&v.buffer, g * seq * kv_dim, &vg_owned.buffer, 0, seq_kv * kv_dim);
+                        (&qg_owned, &kg_owned, &vg_owned)
+                    };
+                let og = match exotic_mode {
+                    crate::exotic_attn::ExoticAttnMode::MaxVolAca(cfg) => {
+                        crate::exotic_attn::maxvol_aca_attention_gpu(
+                            qg, kg, vg, seq_kv, h, kvh, dh, &cfg,
+                        )
+                    }
+                    crate::exotic_attn::ExoticAttnMode::Fmm(base_cfg) => {
+                        let resolved = grid
+                            .filter(|&(gh, gw)| gh > 0 && gw > 0 && gh * gw <= seq_kv)
+                            .map(|(gh, gw)| (gh, gw, seq_kv - gh * gw, true))
+                            .or_else(|| {
+                                crate::layers::attention::infer_grid_2d(seq_kv)
+                                    .map(|(gh, gw)| (gh, gw, 0, true))
+                            });
+                        if let Some((gh, gw, text_len, text_at_end)) = resolved {
+                            let fmm_cfg = crate::exotic_attn::FmmConfig::image_2d(
+                                gh,
+                                gw,
+                                base_cfg.leaf_h,
+                                base_cfg.leaf_w,
+                            )
+                            .with_text(text_len, text_at_end);
+                            let plan = crate::exotic_attn::FmmTreePlan::build(fmm_cfg);
+                            crate::exotic_attn::fmm_attention_gpu(qg, kg, vg, h, kvh, dh, &plan)
+                        } else {
+                            let fallback = crate::exotic_attn::MaxVolAcaConfig::default();
+                            crate::exotic_attn::maxvol_aca_attention_gpu(
+                                qg, kg, vg, seq_kv, h, kvh, dh, &fallback,
+                            )
+                        }
+                    }
+                    crate::exotic_attn::ExoticAttnMode::None => unreachable!(),
+                };
+                blit_copy_f16(&og.buffer, 0, &out_lh.buffer, g * seq * q_dim, seq_kv * q_dim);
+                if seq_kv < seq {
+                    let pad_off = (g * seq + seq_kv) * q_dim * 2;
+                    let pad_len = (seq - seq_kv) * q_dim * 2;
+                    zero_range_gpu(&out_lh.buffer, pad_off, pad_len);
+                }
+            }
+            begin_batch();
+            Some(out_lh)
+        } else if dh == 128 && groups <= 4 {
+            let mut out_lh = GpuTensor::new_f16(vec![rows, h * dh]);
+            let q_s = (h * dh, dh, seq * h * dh);
+            let kv_s = (kvh * dh, dh, seq * kvh * dh);
+            let mut suf_valids = [0usize; 4];
+            let mut max_kv = 0usize;
+            for g in 0..groups {
+                let kv = kv_for(g);
+                suf_valids[g] = kv;
+                max_kv = max_kv.max(kv);
+            }
+            let per_head = groups as f64 * (4.0 * seq as f64 * max_kv as f64 * dh as f64);
+            let hpc = ((max_flops / per_head.max(1.0)) as usize).clamp(1, h);
+            let mut h0 = 0usize;
+            let mut ok = true;
+            while h0 < h {
+                let hn = hpc.min(h - h0);
+                if !flash_attention_gqa_strided_d128_gpu(
+                    &q, &k, &v, &mut out_lh, groups, h, kvh, seq, scale,
+                    q_s, kv_s, kv_s, q_s,
+                    &suf_valids[..groups], None, (h0, hn), AttentionMask::None,
+                ) {
+                    ok = false;
+                    break;
+                }
+                h0 += hn;
+            }
+            if ok { Some(out_lh) } else { None }
+        } else {
+            None
+        };
+
+        let mut ctx = match ctx.take() {
+            Some(c) => c,
+            None => {
+                prof::phase("attn.permute_gqa");
+                let qh = permute_lh_to_hl_f16_gpu(&q, groups, seq, h, dh);
+                let kh0 = permute_lh_to_hl_f16_gpu(&k, groups, seq, kvh, dh);
+                let vh0 = permute_lh_to_hl_f16_gpu(&v, groups, seq, kvh, dh);
+                let mut oh = GpuTensor::new_f16(vec![groups * h * seq * dh]);
+                prof::phase("attn.flash");
+
+                let n_rep = h / kvh;
+                let batched_flops =
+                    groups as f64 * h as f64 * (4.0 * seq as f64 * seq_kvs[0] as f64 * dh as f64);
+                let gqa_ok = if all_same_kv && (groups > 2 || batched_flops <= max_flops) {
+                    flash_attention_gqa_f16_gpu(
+                        &qh, &kh0, &vh0, &mut oh, groups, h, kvh, seq, seq, seq_kvs[0], dh, scale,
+                        AttentionMask::None,
+                    )
+                } else {
+                    let slice_h = |t: &GpuTensor, start_h: usize, cnt_h: usize| {
+                        let out = GpuTensor::new_f16(vec![cnt_h * seq * dh]);
+                        blit_copy_f16(&t.buffer, start_h * seq * dh, &out.buffer, 0, cnt_h * seq * dh);
+                        out
+                    };
+                    let mut all = true;
+                    'groups: for g in 0..groups {
+                        let seq_kv = kv_for(g);
+                        let per_head = 4.0 * seq as f64 * seq_kv as f64 * dh as f64;
+                        let hpc = ((max_flops / per_head) as usize).clamp(1, h);
+                        if groups == 1 && hpc == h {
+                            if !flash_attention_gqa_f16_gpu(
+                                &qh, &kh0, &vh0, &mut oh, 1, h, kvh, seq, seq, seq_kv, dh, scale,
+                                AttentionMask::None,
+                            ) {
+                                all = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        let step = if hpc >= n_rep { (hpc / n_rep) * n_rep } else { hpc };
+                        let mut h0 = 0;
+                        while h0 < h {
+                            let hn = if hpc >= n_rep {
+                                step.min(h - h0)
+                            } else {
+                                let kv_end = (h0 / n_rep + 1) * n_rep;
+                                step.min(kv_end - h0).min(h - h0)
+                            };
+                            let kv0 = h0 / n_rep;
+                            let kvn = (hn / n_rep).max(1);
+                            let qs = slice_h(&qh, g * h + h0, hn);
+                            let ks = slice_h(&kh0, g * kvh + kv0, kvn);
+                            let vs = slice_h(&vh0, g * kvh + kv0, kvn);
+                            let mut os = GpuTensor::new_f16(vec![hn * seq * dh]);
+                            if !flash_attention_gqa_f16_gpu(
+                                &qs, &ks, &vs, &mut os, 1, hn, kvn, seq, seq, seq_kv, dh, scale,
+                                AttentionMask::None,
+                            ) {
+                                all = false;
+                                break 'groups;
+                            }
+                            blit_copy_f16(&os.buffer, 0, &oh.buffer, (g * h + h0) * seq * dh, hn * seq * dh);
+                            h0 += hn;
+                        }
+                    }
+                    all
+                };
+                if !gqa_ok {
+                    if all_same_kv && (groups == 1 || seq_kvs[0] == seq) {
+                        let seq_kv = seq_kvs[0];
+                        let kh_small = permute_lh_to_hl_f16_gpu(&k, groups, seq_kv, kvh, dh);
+                        let vh_small = permute_lh_to_hl_f16_gpu(&v, groups, seq_kv, kvh, dh);
+                        let (kh, vh) = if h == kvh {
+                            (kh_small, vh_small)
+                        } else {
+                            let mut kh = GpuTensor::new_f16(vec![groups * h * seq_kv * dh]);
+                            let mut vh = GpuTensor::new_f16(vec![groups * h * seq_kv * dh]);
+                            gqa_repeat_f16_gpu(&kh_small, &mut kh, n_rep, seq_kv * dh);
+                            gqa_repeat_f16_gpu(&vh_small, &mut vh, n_rep, seq_kv * dh);
+                            (kh, vh)
+                        };
+                        flash_attention_best_f16_gpu(&qh, &kh, &vh, &mut oh, groups, h, seq, seq_kv, dh, scale);
+                    } else {
+                        for g in 0..groups {
+                            let seq_kv = kv_for(g);
+                            let qg = GpuTensor::new_f16(vec![h * seq * dh]);
+                            blit_copy_f16(&qh.buffer, g * h * seq * dh, &qg.buffer, 0, h * seq * dh);
+                            let kg_lh = GpuTensor::new_f16(vec![seq_kv, kvh * dh]);
+                            let vg_lh = GpuTensor::new_f16(vec![seq_kv, kvh * dh]);
+                            blit_copy_f16(&k.buffer, g * seq * kvh * dh, &kg_lh.buffer, 0, seq_kv * kvh * dh);
+                            blit_copy_f16(&v.buffer, g * seq * kvh * dh, &vg_lh.buffer, 0, seq_kv * kvh * dh);
+                            let kh_small = permute_lh_to_hl_f16_gpu(&kg_lh, 1, seq_kv, kvh, dh);
+                            let vh_small = permute_lh_to_hl_f16_gpu(&vg_lh, 1, seq_kv, kvh, dh);
+                            let (kh, vh) = if h == kvh {
+                                (kh_small, vh_small)
+                            } else {
+                                let mut kh = GpuTensor::new_f16(vec![h * seq_kv * dh]);
+                                let mut vh = GpuTensor::new_f16(vec![h * seq_kv * dh]);
+                                gqa_repeat_f16_gpu(&kh_small, &mut kh, n_rep, seq_kv * dh);
+                                gqa_repeat_f16_gpu(&vh_small, &mut vh, n_rep, seq_kv * dh);
+                                (kh, vh)
+                            };
+                            let mut og = GpuTensor::new_f16(vec![h * seq * dh]);
+                            flash_attention_best_f16_gpu(&qg, &kh, &vh, &mut og, 1, h, seq, seq_kv, dh, scale);
+                            blit_copy_f16(&og.buffer, 0, &oh.buffer, g * h * seq * dh, h * seq * dh);
+                        }
+                    }
+                }
+                prof::phase("attn.permute_gate");
+                let mut c = permute_hl_to_lh_f16_gpu(&oh, groups, seq, h, dh);
+                c.shape = vec![rows, h * dh];
+                c
+            }
+        };
+
+        prof::phase("attn.gate");
         sigmoid_gate_f16_gpu(&mut ctx, &gate);
         mag::probe("attn.ctx", &ctx, ctx.elements());
         prof::phase("attn.out_matmul");
@@ -517,11 +616,21 @@ pub struct GpuSwiGlu {
 
 impl GpuSwiGlu {
     pub fn load(comp: &ComponentTensors, p: &str, dim: usize, inter: usize) -> Result<Self> {
+        Self::load_with_quant(comp, p, dim, inter, WeightQuant::Bf16)
+    }
+
+    pub fn load_with_quant(
+        comp: &ComponentTensors,
+        p: &str,
+        dim: usize,
+        inter: usize,
+        quant: WeightQuant,
+    ) -> Result<Self> {
         let gate_p = format!("{p}.gate");
         let up_p = format!("{p}.up");
         Ok(Self {
-            gate_up: GpuLinear::load_fused(comp, &[(&gate_p, inter), (&up_p, inter)], dim)?,
-            down: GpuLinear::load(comp, &format!("{p}.down"), inter, dim, false)?,
+            gate_up: GpuLinear::load_fused_with_quant(comp, &[(&gate_p, inter), (&up_p, inter)], dim, quant)?,
+            down: GpuLinear::load_with_quant(comp, &format!("{p}.down"), inter, dim, false, quant)?,
             inter,
         })
     }
@@ -591,17 +700,18 @@ pub struct GpuBlock {
 impl GpuBlock {
     pub fn load(comp: &ComponentTensors, p: &str, cfg: &Krea2Config) -> Result<Self> {
         let d = cfg.hidden();
+        let quant = WeightQuant::from_env();
         let name = format!("{p}.scale_shift_table");
         expect_numel(comp, &name, 6 * d)?;
         Ok(Self {
             table: upload_bf16_bytes(&comp.get_bf16(&name)?),
             norm1: GpuRmsNorm::load(comp, &format!("{p}.norm1.weight"), d, cfg.norm_eps)?,
             norm2: GpuRmsNorm::load(comp, &format!("{p}.norm2.weight"), d, cfg.norm_eps)?,
-            attn: GpuAttention::load(
+            attn: GpuAttention::load_with_quant(
                 comp, &format!("{p}.attn"), d, cfg.num_attention_heads,
-                cfg.num_key_value_heads, cfg.norm_eps,
+                cfg.num_key_value_heads, cfg.norm_eps, quant,
             )?,
-            ff: GpuSwiGlu::load(comp, &format!("{p}.ff"), d, cfg.intermediate_size)?,
+            ff: GpuSwiGlu::load_with_quant(comp, &format!("{p}.ff"), d, cfg.intermediate_size, quant)?,
             dim: d,
         })
     }
@@ -619,6 +729,20 @@ impl GpuBlock {
         &self, x: &mut GpuTensor, groups: usize, seq: usize, seq_kvs: &[usize],
         temb_mod: &Buffer, rope: &GpuRope,
     ) {
+        self.forward_grouped_with_grid(x, groups, seq, seq_kvs, temb_mod, rope, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_grouped_with_grid(
+        &self,
+        x: &mut GpuTensor,
+        groups: usize,
+        seq: usize,
+        seq_kvs: &[usize],
+        temb_mod: &Buffer,
+        rope: &GpuRope,
+        grid: Option<(usize, usize)>,
+    ) {
         let d = self.dim;
         let rows = groups * seq;
         let lay = ModLayout::PerSample;
@@ -628,7 +752,7 @@ impl GpuBlock {
         let h = rms_norm_wf32_modulate_f16_gpu_out(
             x, &self.norm1.weight, &self.table, temb_mod, rows, d, self.norm1.eps, lay, 0, 1,
         );
-        let a = self.attn.forward_grouped(&h, groups, seq, seq_kvs, Some(rope));
+        let a = self.attn.forward_grouped_with_grid(&h, groups, seq, seq_kvs, Some(rope), grid);
         drop(h);
         prof::phase("block.gate_add");
         gate_rows_add_f16_gpu(x, &a, &self.table, temb_mod, rows, d, lay, 2);
@@ -762,41 +886,69 @@ impl Krea2CfgContext {
     }
 }
 
-/// Opt-in TeaCache state across denoising steps for [`GpuKrea2Transformer`].
+/// Opt-in TeaCache / TaylorSeer temporal cache across denoising steps for
+/// [`GpuKrea2Transformer`].
 ///
-/// Off by default (100% lossless). Enable via `KLEARU_KREA2_TEACACHE=<f32>`
-/// (e.g. `0.12`–`0.18`). On interior steps (`can_skip = true`), tracks the
-/// accumulated relative L1 change in `temb`; when below `threshold`, skips all
-/// 28 transformer blocks and reuses the previous step's `(x_out_img - x_in_img)`
-/// residual before running `final_norm + final_modulate + final_linear`.
+/// Off by default (100% lossless). Enable via:
+/// - `KLEARU_KREA2_TAYLOR=<f32>` (default 2nd-order TaylorSeer extrapolation;
+///   override with `KLEARU_KREA2_TAYLOR_ORDER=0|1|2` or `KLEARU_TAYLOR_ORDER`), or
+/// - legacy `KLEARU_KREA2_TEACACHE=<f32>` (default 0th-order hold; optionally
+///   upgrade with `KLEARU_KREA2_TAYLOR_ORDER` / `KLEARU_TAYLOR_ORDER`).
+///
+/// On interior steps (`can_skip = true`), tracks the accumulated relative L1
+/// change in `temb`; when below `threshold`, skips all 28 transformer blocks
+/// and reuses or extrapolates the cached `(x_out_img - x_in_img)` residual
+/// before running `final_norm + final_modulate + final_linear`.
 pub struct Krea2TeaCache {
     pub threshold: f32,
+    pub order: crate::temporal_cache::TaylorOrder,
     prev_temb: Option<Vec<f32>>,
     accum_delta: f32,
-    cached_residual: Option<GpuTensor>,
+    step_idx: usize,
+    /// Newest-first ring of `(detached_residual, step_idx)` (up to 3 entries).
+    history: Vec<(GpuTensor, usize)>,
     pub hits: usize,
     pub total: usize,
 }
 
 impl Krea2TeaCache {
     pub fn new(threshold: f32) -> Self {
+        Self::with_order(threshold, crate::temporal_cache::TaylorOrder::Zero)
+    }
+
+    pub fn with_order(threshold: f32, order: crate::temporal_cache::TaylorOrder) -> Self {
         Self {
             threshold,
+            order,
             prev_temb: None,
             accum_delta: 0.0,
-            cached_residual: None,
+            step_idx: 0,
+            history: Vec::with_capacity(order.max_history()),
             hits: 0,
             total: 0,
         }
     }
 
-    /// Build from `KLEARU_KREA2_TEACACHE=<f32>` when set to a positive finite value.
+    /// Build from `KLEARU_KREA2_TAYLOR=<f32>` (default 2nd-order TaylorSeer) or
+    /// legacy `KLEARU_KREA2_TEACACHE=<f32>` (default 0th-order TeaCache).
     pub fn from_env() -> Option<Self> {
-        std::env::var("KLEARU_KREA2_TEACACHE")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(Self::new)
+        use crate::temporal_cache::TaylorOrder;
+        let parse_pos = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        if let Some(thresh) = parse_pos("KLEARU_KREA2_TAYLOR") {
+            let order =
+                TaylorOrder::from_env_keys("KLEARU_KREA2_TAYLOR_ORDER", TaylorOrder::Second);
+            return Some(Self::with_order(thresh, order));
+        }
+        parse_pos("KLEARU_KREA2_TEACACHE").map(|thresh| {
+            let order =
+                TaylorOrder::from_env_keys("KLEARU_KREA2_TAYLOR_ORDER", TaylorOrder::Zero);
+            Self::with_order(thresh, order)
+        })
     }
 
     fn rel_l1(a: &[f32], b: &[f32]) -> f32 {
@@ -810,16 +962,17 @@ impl Krea2TeaCache {
     }
 
     fn should_skip(&mut self, temb: &[f32], can_skip: bool, expected_elems: usize) -> bool {
+        self.step_idx = self.total;
         self.total += 1;
         let step_delta = match &self.prev_temb {
             Some(prev) if prev.len() == temb.len() => Self::rel_l1(temb, prev),
             _ => f32::INFINITY,
         };
         self.prev_temb = Some(temb.to_vec());
-        let has_cache = self
-            .cached_residual
-            .as_ref()
-            .is_some_and(|r| r.elements() == expected_elems);
+        if self.history.first().is_some_and(|(r, _)| r.elements() != expected_elems) {
+            self.history.clear();
+        }
+        let has_cache = !self.history.is_empty();
         if can_skip && has_cache && (self.accum_delta + step_delta) < self.threshold {
             self.accum_delta += step_delta;
             self.hits += 1;
@@ -830,8 +983,29 @@ impl Krea2TeaCache {
         }
     }
 
+    fn apply_cached_residual(&self, dst: &mut GpuTensor) {
+        use crate::temporal_cache::{extrapolate_gpu, TaylorOrder};
+        if self.order != TaylorOrder::Zero && self.history.len() >= 2 {
+            let refs: Vec<(&GpuTensor, usize)> =
+                self.history.iter().map(|(t, s)| (t, *s)).collect();
+            let extrap = extrapolate_gpu(&refs, self.step_idx, self.order);
+            eadd_f16_gpu(dst, &extrap);
+        } else {
+            let (latest, _) = self.history.first().expect("cache hit requires non-empty history");
+            eadd_f16_gpu(dst, latest);
+        }
+    }
+
     fn store_residual(&mut self, res: GpuTensor) {
-        self.cached_residual = Some(res);
+        // Detach cached residual from the scratch buffer pool so it survives across steps.
+        let shape = res.shape.clone();
+        let dtype = res.dtype;
+        let detached = GpuTensor::from_buffer(res.into_buffer(), shape, dtype);
+        if self.history.first().is_some_and(|(r, _)| r.elements() != detached.elements()) {
+            self.history.clear();
+        }
+        self.history.insert(0, (detached, self.step_idx));
+        self.history.truncate(self.order.max_history());
     }
 }
 
@@ -1006,8 +1180,7 @@ impl GpuKrea2Transformer {
         begin_batch();
         let mut img_tok = self.img_in.forward(&img_g, n_img);
         if skip {
-            let cached = cache.as_ref().unwrap().cached_residual.as_ref().unwrap();
-            eadd_f16_gpu(&mut img_tok, cached);
+            cache.as_ref().unwrap().apply_cached_residual(&mut img_tok);
             prof::phase("tail");
             self.final_norm.forward(&mut img_tok, n_img);
             final_modulate_f16_gpu(&mut img_tok, &self.final_table, &temb_buf, n_img, d, ModLayout::PerSample);
@@ -1032,7 +1205,7 @@ impl GpuKrea2Transformer {
         mag::reset();
         for (i, b) in self.blocks.iter().enumerate() {
             mag::set_block(i);
-            b.forward(&mut x, rows, n_kv, &mod_buf, &ctx.rope);
+            b.forward_grouped_with_grid(&mut x, 1, rows, &[n_kv], &mod_buf, &ctx.rope, Some(ctx.grid));
             mag::probe("residual", &x, x.elements());
         }
         mag::report();
@@ -1098,11 +1271,10 @@ impl GpuKrea2Transformer {
         begin_batch();
         let img_tok = self.img_in.forward(&img_g, n_img);
         if skip {
-            let cached = cache.as_ref().unwrap().cached_residual.as_ref().unwrap();
             let mut img_out = GpuTensor::new_f16(vec![2 * n_img, d]);
             blit_copy_f16(&img_tok.buffer, 0, &img_out.buffer, 0, n_img * d);
             blit_copy_f16(&img_tok.buffer, 0, &img_out.buffer, n_img * d, n_img * d);
-            eadd_f16_gpu(&mut img_out, cached);
+            cache.as_ref().unwrap().apply_cached_residual(&mut img_out);
             prof::phase("tail");
             self.final_norm.forward(&mut img_out, 2 * n_img);
             final_modulate_f16_gpu(&mut img_out, &self.final_table, &temb_buf, 2 * n_img, d, ModLayout::PerSample);
@@ -1133,7 +1305,15 @@ impl GpuKrea2Transformer {
         mag::reset();
         for (i, b) in self.blocks.iter().enumerate() {
             mag::set_block(i);
-            b.forward_grouped(&mut x, 2, seq, &seq_kvs, &mod_buf, &cfg_ctx.rope);
+            b.forward_grouped_with_grid(
+                &mut x,
+                2,
+                seq,
+                &seq_kvs,
+                &mod_buf,
+                &cfg_ctx.rope,
+                Some(cfg_ctx.grid),
+            );
             mag::probe("residual", &x, x.elements());
         }
         mag::report();

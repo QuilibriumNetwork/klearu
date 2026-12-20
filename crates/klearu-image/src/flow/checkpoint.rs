@@ -11,6 +11,7 @@ use crate::error::{ImageGenError, Result};
 use crate::flow::model::{patchify_latents, FlowConfig, FlowImageTransformer, FlowLinear};
 use crate::flow::optim::{FlowAdamW, FlowAdamWConfig, FlowEma, FlowGradients, FlowLinearGrad};
 use crate::optim::LrSchedule;
+use klearu_accel::wy::CompactWy;
 
 fn f32_to_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
@@ -137,9 +138,39 @@ fn collect_model_tensors(
         push_lin(out, prefix, &format!("blk.{i}.qkv_proj"), &blk.qkv_proj);
         push(out, prefix, format!("blk.{i}.q_norm.gamma"), vec![dh], &blk.q_norm.gamma);
         push(out, prefix, format!("blk.{i}.k_norm.gamma"), vec![dh], &blk.k_norm.gamma);
-        push_lin(out, prefix, &format!("blk.{i}.o_proj"), &blk.o_proj);
-        push_lin(out, prefix, &format!("blk.{i}.mlp_gu"), &blk.mlp_gu);
-        push_lin(out, prefix, &format!("blk.{i}.mlp_down"), &blk.mlp_down);
+        if let Some(ref ldr) = blk.o_proj_ldr {
+            push(out, prefix, format!("blk.{i}.o_proj_ldr.g"), vec![ldr.alpha, ldr.n], ldr.g());
+            push(out, prefix, format!("blk.{i}.o_proj_ldr.h"), vec![ldr.alpha, ldr.n], ldr.h());
+        } else {
+            push_lin(out, prefix, &format!("blk.{i}.o_proj"), &blk.o_proj);
+        }
+        if let Some(ref rotor) = blk.cayley_rotor {
+            push(out, prefix, format!("blk.{i}.cayley.u"), vec![rotor.dim, rotor.rank], &rotor.u);
+            push(out, prefix, format!("blk.{i}.cayley.v"), vec![rotor.dim, rotor.rank], &rotor.v);
+        }
+        if let Some(ref wy) = blk.attn_wy {
+            if wy.k > 0 {
+                push(out, prefix, format!("blk.{i}.attn_wy.y"), vec![wy.dim, wy.k], &wy.y);
+                push(out, prefix, format!("blk.{i}.attn_wy.t"), vec![wy.k, wy.k], &wy.t);
+            }
+        }
+        if let Some(ref etf) = blk.etf_mlp {
+            let atoms = etf.num_atoms();
+            push(out, prefix, format!("blk.{i}.etf.gate_scale"), vec![atoms], etf.gate_scale());
+            push(out, prefix, format!("blk.{i}.etf.gate_bias"), vec![atoms], etf.gate_bias());
+            push(out, prefix, format!("blk.{i}.etf.out_scale"), vec![atoms], etf.out_scale());
+        } else if let Some(ref symp) = blk.symplectic {
+            for (l, sb) in symp.blocks.iter().enumerate() {
+                let half_d = sb.half_dim();
+                push(out, prefix, format!("blk.{i}.symp.{l}.w_v"), vec![sb.hidden_dim, half_d], &sb.w_v);
+                push(out, prefix, format!("blk.{i}.symp.{l}.b_v"), vec![sb.hidden_dim], &sb.b_v);
+                push(out, prefix, format!("blk.{i}.symp.{l}.w_t"), vec![sb.hidden_dim, half_d], &sb.w_t);
+                push(out, prefix, format!("blk.{i}.symp.{l}.b_t"), vec![sb.hidden_dim], &sb.b_t);
+            }
+        } else {
+            push_lin(out, prefix, &format!("blk.{i}.mlp_gu"), &blk.mlp_gu);
+            push_lin(out, prefix, &format!("blk.{i}.mlp_down"), &blk.mlp_down);
+        }
     }
 
     push_lin(out, prefix, "final_adaln", &model.final_adaln);
@@ -184,9 +215,44 @@ fn load_model_tensors(
         load_lin(&format!("blk.{i}.qkv_proj"), &mut blk.qkv_proj)?;
         blk.q_norm.gamma = read(&format!("blk.{i}.q_norm.gamma"), dh)?;
         blk.k_norm.gamma = read(&format!("blk.{i}.k_norm.gamma"), dh)?;
-        load_lin(&format!("blk.{i}.o_proj"), &mut blk.o_proj)?;
-        load_lin(&format!("blk.{i}.mlp_gu"), &mut blk.mlp_gu)?;
-        load_lin(&format!("blk.{i}.mlp_down"), &mut blk.mlp_down)?;
+        if let Some(ref mut ldr) = blk.o_proj_ldr {
+            let g_len = ldr.g().len();
+            let h_len = ldr.h().len();
+            ldr.g_mut().copy_from_slice(&read(&format!("blk.{i}.o_proj_ldr.g"), g_len)?);
+            ldr.h_mut().copy_from_slice(&read(&format!("blk.{i}.o_proj_ldr.h"), h_len)?);
+        } else {
+            load_lin(&format!("blk.{i}.o_proj"), &mut blk.o_proj)?;
+        }
+        if let Some(ref mut rotor) = blk.cayley_rotor {
+            rotor.u = read(&format!("blk.{i}.cayley.u"), rotor.u.len())?;
+            rotor.v = read(&format!("blk.{i}.cayley.v"), rotor.v.len())?;
+        }
+        let wy_y_name = format!("{prefix}blk.{i}.attn_wy.y");
+        if let Ok(vy) = st.tensor(&wy_y_name) {
+            let sh = vy.shape();
+            if sh.len() == 2 && sh[0] == d && sh[1] > 0 {
+                let k = sh[1];
+                let y = bytes_to_f32(vy.data(), vy.dtype(), d * k)?;
+                let t = read(&format!("blk.{i}.attn_wy.t"), k * k)?;
+                blk.attn_wy = Some(CompactWy { y, t, dim: d, k });
+            }
+        }
+        if let Some(ref mut etf) = blk.etf_mlp {
+            let atoms = etf.num_atoms();
+            etf.gate_scale_mut().copy_from_slice(&read(&format!("blk.{i}.etf.gate_scale"), atoms)?);
+            etf.gate_bias_mut().copy_from_slice(&read(&format!("blk.{i}.etf.gate_bias"), atoms)?);
+            etf.out_scale_mut().copy_from_slice(&read(&format!("blk.{i}.etf.out_scale"), atoms)?);
+        } else if let Some(ref mut symp) = blk.symplectic {
+            for (l, sb) in symp.blocks.iter_mut().enumerate() {
+                sb.w_v = read(&format!("blk.{i}.symp.{l}.w_v"), sb.w_v.len())?;
+                sb.b_v = read(&format!("blk.{i}.symp.{l}.b_v"), sb.b_v.len())?;
+                sb.w_t = read(&format!("blk.{i}.symp.{l}.w_t"), sb.w_t.len())?;
+                sb.b_t = read(&format!("blk.{i}.symp.{l}.b_t"), sb.b_t.len())?;
+            }
+        } else {
+            load_lin(&format!("blk.{i}.mlp_gu"), &mut blk.mlp_gu)?;
+            load_lin(&format!("blk.{i}.mlp_down"), &mut blk.mlp_down)?;
+        }
     }
 
     load_lin("final_adaln", &mut model.final_adaln)?;
@@ -235,9 +301,31 @@ fn collect_grad_tensors(
         push_lin(out, prefix, &format!("blk.{i}.qkv_proj"), &blk.qkv_proj);
         push(out, prefix, format!("blk.{i}.q_norm.gamma"), &blk.q_norm_gamma);
         push(out, prefix, format!("blk.{i}.k_norm.gamma"), &blk.k_norm_gamma);
-        push_lin(out, prefix, &format!("blk.{i}.o_proj"), &blk.o_proj);
-        push_lin(out, prefix, &format!("blk.{i}.mlp_gu"), &blk.mlp_gu);
-        push_lin(out, prefix, &format!("blk.{i}.mlp_down"), &blk.mlp_down);
+        if let (Some(dg), Some(dh)) = (blk.o_proj_ldr_dg.as_ref(), blk.o_proj_ldr_dh.as_ref()) {
+            push(out, prefix, format!("blk.{i}.o_proj_ldr.g"), dg);
+            push(out, prefix, format!("blk.{i}.o_proj_ldr.h"), dh);
+        } else {
+            push_lin(out, prefix, &format!("blk.{i}.o_proj"), &blk.o_proj);
+        }
+        if let (Some(du), Some(dv)) = (blk.cayley_du.as_ref(), blk.cayley_dv.as_ref()) {
+            push(out, prefix, format!("blk.{i}.cayley.u"), du);
+            push(out, prefix, format!("blk.{i}.cayley.v"), dv);
+        }
+        if let Some(ref etf) = blk.etf_mlp {
+            push(out, prefix, format!("blk.{i}.etf.gate_scale"), &etf.d_gate_scale);
+            push(out, prefix, format!("blk.{i}.etf.gate_bias"), &etf.d_gate_bias);
+            push(out, prefix, format!("blk.{i}.etf.out_scale"), &etf.d_out_scale);
+        } else if let Some(ref symp) = blk.symplectic {
+            for (l, sb) in symp.iter().enumerate() {
+                push(out, prefix, format!("blk.{i}.symp.{l}.w_v"), &sb.dw_v);
+                push(out, prefix, format!("blk.{i}.symp.{l}.b_v"), &sb.db_v);
+                push(out, prefix, format!("blk.{i}.symp.{l}.w_t"), &sb.dw_t);
+                push(out, prefix, format!("blk.{i}.symp.{l}.b_t"), &sb.db_t);
+            }
+        } else {
+            push_lin(out, prefix, &format!("blk.{i}.mlp_gu"), &blk.mlp_gu);
+            push_lin(out, prefix, &format!("blk.{i}.mlp_down"), &blk.mlp_down);
+        }
     }
 
     push_lin(out, prefix, "final_adaln", &g.final_adaln);
@@ -276,9 +364,31 @@ fn load_grad_tensors(st: &SafeTensors<'_>, prefix: &str, g: &mut FlowGradients) 
         load_lin(&format!("blk.{i}.qkv_proj"), &mut blk.qkv_proj)?;
         blk.q_norm_gamma = read(&format!("blk.{i}.q_norm.gamma"), blk.q_norm_gamma.len())?;
         blk.k_norm_gamma = read(&format!("blk.{i}.k_norm.gamma"), blk.k_norm_gamma.len())?;
-        load_lin(&format!("blk.{i}.o_proj"), &mut blk.o_proj)?;
-        load_lin(&format!("blk.{i}.mlp_gu"), &mut blk.mlp_gu)?;
-        load_lin(&format!("blk.{i}.mlp_down"), &mut blk.mlp_down)?;
+        if let (Some(dg), Some(dh)) = (blk.o_proj_ldr_dg.as_mut(), blk.o_proj_ldr_dh.as_mut()) {
+            *dg = read(&format!("blk.{i}.o_proj_ldr.g"), dg.len())?;
+            *dh = read(&format!("blk.{i}.o_proj_ldr.h"), dh.len())?;
+        } else {
+            load_lin(&format!("blk.{i}.o_proj"), &mut blk.o_proj)?;
+        }
+        if let (Some(du), Some(dv)) = (blk.cayley_du.as_mut(), blk.cayley_dv.as_mut()) {
+            *du = read(&format!("blk.{i}.cayley.u"), du.len())?;
+            *dv = read(&format!("blk.{i}.cayley.v"), dv.len())?;
+        }
+        if let Some(ref mut etf) = blk.etf_mlp {
+            etf.d_gate_scale = read(&format!("blk.{i}.etf.gate_scale"), etf.d_gate_scale.len())?;
+            etf.d_gate_bias = read(&format!("blk.{i}.etf.gate_bias"), etf.d_gate_bias.len())?;
+            etf.d_out_scale = read(&format!("blk.{i}.etf.out_scale"), etf.d_out_scale.len())?;
+        } else if let Some(ref mut symp) = blk.symplectic {
+            for (l, sb) in symp.iter_mut().enumerate() {
+                sb.dw_v = read(&format!("blk.{i}.symp.{l}.w_v"), sb.dw_v.len())?;
+                sb.db_v = read(&format!("blk.{i}.symp.{l}.b_v"), sb.db_v.len())?;
+                sb.dw_t = read(&format!("blk.{i}.symp.{l}.w_t"), sb.dw_t.len())?;
+                sb.db_t = read(&format!("blk.{i}.symp.{l}.b_t"), sb.db_t.len())?;
+            }
+        } else {
+            load_lin(&format!("blk.{i}.mlp_gu"), &mut blk.mlp_gu)?;
+            load_lin(&format!("blk.{i}.mlp_down"), &mut blk.mlp_down)?;
+        }
     }
 
     load_lin("final_adaln", &mut g.final_adaln)?;

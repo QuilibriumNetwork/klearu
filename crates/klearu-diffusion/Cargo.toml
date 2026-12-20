@@ -20,6 +20,10 @@ accelerate = ["dep:accelerate-src"]
 # uses AMX) for matrixes that fit AMX's window. Useful for very large matmuls
 # and as a foundation for future MPS/MPSGraph integration.
 metal = ["dep:metal", "dep:objc2", "dep:objc2-foundation"]
+# NVIDIA CUDA Driver API + NVRTC exotic GPU backend (runtime dynamic load, zero build-time SDK required).
+cuda = ["klearu-accel/cuda"]
+# AMD ROCm HIP Runtime + HIPRTC exotic GPU backend (runtime dynamic load, CDNA Wave64 + RDNA Wave32).
+hip = ["klearu-accel/hip"]
 
 [dependencies]
 klearu-core = { workspace = true }

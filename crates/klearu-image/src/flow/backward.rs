@@ -21,9 +21,13 @@ use crate::error::{ImageGenError, Result};
 use crate::flow::model::{
     apply_rope_head_major_backward_inplace, apply_rope_head_major_inplace,
     bidirectional_sdpa_forward, rms_norm_gamma_forward, rms_norm_unit_forward, sigmoid, silu,
-    sinusoidal_timesteps, FlowImageTransformer, FlowLinear,
+    sinusoidal_timesteps, ExoticMlpType, FlowImageTransformer, FlowLinear,
 };
 use crate::flow::optim::{FlowAdamW, FlowEma, FlowGradients, FlowLinearGrad};
+use crate::sparse_attention::{
+    tropical_bidirectional_attention_backward, tropical_bidirectional_attention_forward,
+    TropicalBidirectionalOut,
+};
 
 /// Batched inputs for one Rectified-Flow training step.
 pub struct FlowBatchInput<'a> {
@@ -47,7 +51,7 @@ pub struct FlowBatchInput<'a> {
 pub struct FlowBlockCache {
     pub u1: Vec<f32>,           // [B*S, d]
     pub inv1: Vec<f32>,         // [B*S]
-    pub h1: Vec<f32>,           // [B*S, d]
+    pub h1: Vec<f32>,           // [B*S, d] (post optional Compact WY rotation X Q)
     pub q_pre_norm: Vec<f32>,   // [B*H, S, dh]
     pub q_norm_invs: Vec<f32>,  // [B*H*S]
     pub k_pre_norm: Vec<f32>,   // [B*H, S, dh]
@@ -55,15 +59,17 @@ pub struct FlowBlockCache {
     pub q_rot: Vec<f32>,        // [B*H, S, dh]
     pub k_rot: Vec<f32>,        // [B*H, S, dh]
     pub v_h: Vec<f32>,          // [B*H, S, dh]
-    pub attn_w: Vec<f32>,       // [B*H, S, S]
+    pub attn_w: Vec<f32>,       // [B*H, S, S] (empty when tropical_attn is Some)
+    pub tropical_attn: Option<TropicalBidirectionalOut>,
     pub attn_pre_o: Vec<f32>,   // [B*S, d]
-    pub o_out: Vec<f32>,        // [B*S, d]
+    pub cayley_in: Vec<f32>,    // [B*S, d] pre-rotor o_out (empty when cayley_rotor is None)
+    pub o_out: Vec<f32>,        // [B*S, d] post-rotor output
     pub u2: Vec<f32>,           // [B*S, d]
     pub inv2: Vec<f32>,         // [B*S]
     pub h2: Vec<f32>,           // [B*S, d]
-    pub gu: Vec<f32>,           // [B*S, 2*m]
-    pub swiglu: Vec<f32>,       // [B*S, m]
-    pub mlp_out: Vec<f32>,      // [B*S, d]
+    pub gu: Vec<f32>,           // [B*S, 2*m] (empty for ETF / Symplectic)
+    pub swiglu: Vec<f32>,       // [B*S, m] (empty for ETF / Symplectic)
+    pub mlp_out: Vec<f32>,      // [B*S, d] (also serves as final state for Symplectic O(1) backprop)
 }
 
 /// Full forward cache for [`FlowImageTransformer`].
@@ -271,7 +277,12 @@ pub fn flow_forward_train(
         // Attention sub-block
         let x_in = x;
         let (u1, inv1) = rms_norm_unit_forward(&x_in, bs, d, cfg.rms_norm_eps);
-        let h1 = modulate_batch(&u1, &mod_l, batch, s, d, 0, d);
+        let mut h1 = modulate_batch(&u1, &mod_l, batch, s, d, 0, d);
+        if let Some(ref wy) = blk.attn_wy {
+            let mut h1_rot = vec![0.0_f32; bs * d];
+            wy.apply_inverse(&h1, bs, &mut h1_rot);
+            h1 = h1_rot;
+        }
 
         blk.qkv_proj.forward(&h1, bs, &mut qkv);
 
@@ -289,29 +300,65 @@ pub fn flow_forward_train(
         apply_rope_head_major_inplace(&mut q_rot, &rope_cos, &rope_sin, bh_total, s, dh);
         apply_rope_head_major_inplace(&mut k_rot, &rope_cos, &rope_sin, bh_total, s, dh);
 
-        // Bidirectional SDPA
-        let (attn_w, attn_h) = bidirectional_sdpa_forward(&q_rot, &k_rot, &v_h, bh_total, s, dh);
+        // Bidirectional SDPA (dense or tropical-pruned)
+        let (attn_w, tropical_attn, attn_h) = if cfg.tropical_attn_topk > 0 && s > cfg.tropical_attn_topk {
+            let trop = tropical_bidirectional_attention_forward(
+                &q_rot,
+                &k_rot,
+                &v_h,
+                bh_total,
+                s,
+                dh,
+                cfg.tropical_attn_topk,
+                l_text,
+            );
+            let ah = trop.attn_h.clone();
+            (Vec::new(), Some(trop), ah)
+        } else {
+            let (aw, ah) = bidirectional_sdpa_forward(&q_rot, &k_rot, &v_h, bh_total, s, dh);
+            (aw, None, ah)
+        };
 
         // Merge heads -> [B*S, d]
         let mut attn_pre_o = vec![0.0_f32; bs * d];
         merge_head_major(&attn_h, &mut attn_pre_o, batch, s, h, dh);
 
-        let mut o_out = vec![0.0_f32; bs * d];
-        blk.o_proj.forward(&attn_pre_o, bs, &mut o_out);
+        let mut o_raw = vec![0.0_f32; bs * d];
+        if let Some(ref ldr) = blk.o_proj_ldr {
+            ldr.forward_batch(&attn_pre_o, bs, &mut o_raw);
+        } else {
+            blk.o_proj.forward(&attn_pre_o, bs, &mut o_raw);
+        }
+
+        let (cayley_in, o_out) = if let Some(ref rotor) = blk.cayley_rotor {
+            let mut rotated = vec![0.0_f32; bs * d];
+            rotor.forward(&o_raw, bs, &mut rotated);
+            (o_raw, rotated)
+        } else {
+            (Vec::new(), o_raw)
+        };
 
         let x_mid = gated_residual_add(&x_in, &o_out, &mod_l, batch, s, d, 2 * d);
 
-        // SwiGLU MLP sub-block
+        // MLP sub-block (ZeroWeightEtf, Symplectic O(1)-memory, or SwiGLU)
         let (u2, inv2) = rms_norm_unit_forward(&x_mid, bs, d, cfg.rms_norm_eps);
         let h2 = modulate_batch(&u2, &mod_l, batch, s, d, 3 * d, 4 * d);
 
-        let mut gu = vec![0.0_f32; bs * 2 * m];
-        blk.mlp_gu.forward(&h2, bs, &mut gu);
-
-        let swiglu = swiglu_forward(&gu, bs, m);
-
-        let mut mlp_out = vec![0.0_f32; bs * d];
-        blk.mlp_down.forward(&swiglu, bs, &mut mlp_out);
+        let (gu, swiglu, mlp_out) = if let Some(ref etf) = blk.etf_mlp {
+            let mut out = vec![0.0_f32; bs * d];
+            etf.forward_batch(&h2, bs, &mut out);
+            (Vec::new(), Vec::new(), out)
+        } else if let Some(ref symp) = blk.symplectic {
+            let y_final = symp.forward_final_only(&h2, bs);
+            (Vec::new(), Vec::new(), y_final)
+        } else {
+            let mut gu = vec![0.0_f32; bs * 2 * m];
+            blk.mlp_gu.forward(&h2, bs, &mut gu);
+            let swiglu = swiglu_forward(&gu, bs, m);
+            let mut mlp_out = vec![0.0_f32; bs * d];
+            blk.mlp_down.forward(&swiglu, bs, &mut mlp_out);
+            (gu, swiglu, mlp_out)
+        };
 
         x = gated_residual_add(&x_mid, &mlp_out, &mod_l, batch, s, d, 5 * d);
 
@@ -327,7 +374,9 @@ pub fn flow_forward_train(
             k_rot,
             v_h,
             attn_w,
+            tropical_attn,
             attn_pre_o,
+            cayley_in,
             o_out,
             u2,
             inv2,
@@ -478,8 +527,9 @@ pub fn flow_backward(
 
     // Reusable per-block scratch buffers.
     let mut grad_mlp_out = vec![0.0_f32; bs * d];
-    let mut grad_swiglu = vec![0.0_f32; bs * m];
-    let mut grad_gu = vec![0.0_f32; bs * 2 * m];
+    let is_swiglu = matches!(cfg.mlp_type, ExoticMlpType::SwiGlu);
+    let mut grad_swiglu = if is_swiglu { vec![0.0_f32; bs * m] } else { Vec::new() };
+    let mut grad_gu = if is_swiglu { vec![0.0_f32; bs * 2 * m] } else { Vec::new() };
     let mut grad_h2 = vec![0.0_f32; bs * d];
     let mut grad_u2 = vec![0.0_f32; bs * d];
     let mut grad_o_out = vec![0.0_f32; bs * d];
@@ -503,7 +553,7 @@ pub fn flow_backward(
         }
         grad_mod_l.fill(0.0);
 
-        // ---- SwiGLU MLP sub-block backward ----
+        // ---- MLP sub-block backward (ZeroWeightEtf, Symplectic O(1)-memory, or SwiGLU) ----
         // x = x_mid + gate_mlp * mlp_out
         for b in 0..batch {
             let gate_mlp = &mod_l[b * 6 * d + 5 * d..(b + 1) * 6 * d];
@@ -520,25 +570,40 @@ pub fn flow_backward(
             }
         }
 
-        linear_backward(
-            &blk.mlp_down,
-            &bc.swiglu,
-            &grad_mlp_out,
-            bs,
-            &mut bg.mlp_down,
-            Some(&mut grad_swiglu),
-        );
+        if let Some(ref etf) = blk.etf_mlp {
+            let etf_g = bg.etf_mlp.as_mut().expect("FlowBlockGrad missing etf_mlp");
+            etf.backward_batch(&bc.h2, &grad_mlp_out, bs, &mut grad_h2, etf_g);
+        } else if let Some(ref symp) = blk.symplectic {
+            let (dx, s_grads) = symp.backward_o1_memory(&bc.mlp_out, &grad_mlp_out, bs);
+            grad_h2.copy_from_slice(&dx);
+            let dst_symp = bg.symplectic.as_mut().expect("FlowBlockGrad missing symplectic");
+            for (dst, src) in dst_symp.iter_mut().zip(s_grads.iter()) {
+                for (a, &b) in dst.dw_v.iter_mut().zip(src.dw_v.iter()) { *a += b; }
+                for (a, &b) in dst.db_v.iter_mut().zip(src.db_v.iter()) { *a += b; }
+                for (a, &b) in dst.dw_t.iter_mut().zip(src.dw_t.iter()) { *a += b; }
+                for (a, &b) in dst.db_t.iter_mut().zip(src.db_t.iter()) { *a += b; }
+            }
+        } else {
+            linear_backward(
+                &blk.mlp_down,
+                &bc.swiglu,
+                &grad_mlp_out,
+                bs,
+                &mut bg.mlp_down,
+                Some(&mut grad_swiglu),
+            );
 
-        swiglu_backward(&bc.gu, &grad_swiglu, &mut grad_gu, bs, m);
+            swiglu_backward(&bc.gu, &grad_swiglu, &mut grad_gu, bs, m);
 
-        linear_backward(
-            &blk.mlp_gu,
-            &bc.h2,
-            &grad_gu,
-            bs,
-            &mut bg.mlp_gu,
-            Some(&mut grad_h2),
-        );
+            linear_backward(
+                &blk.mlp_gu,
+                &bc.h2,
+                &grad_gu,
+                bs,
+                &mut bg.mlp_gu,
+                Some(&mut grad_h2),
+            );
+        }
 
         // AdaLN2 modulate backward: h2 = u2 * (1 + scale_mlp) + shift_mlp
         for b in 0..batch {
@@ -580,27 +645,59 @@ pub fn flow_backward(
             }
         }
 
-        linear_backward(
-            &blk.o_proj,
-            &bc.attn_pre_o,
-            &grad_o_out,
-            bs,
-            &mut bg.o_proj,
-            Some(&mut grad_attn_pre_o),
-        );
+        // Optional non-Abelian SO(d) Cayley rotor backward
+        let grad_o_pre_rotor = if let Some(ref rotor) = blk.cayley_rotor {
+            let (dx, du, dv) = rotor.backward(&bc.cayley_in, &grad_o_out, bs);
+            let dst_du = bg.cayley_du.as_mut().expect("FlowBlockGrad missing cayley_du");
+            let dst_dv = bg.cayley_dv.as_mut().expect("FlowBlockGrad missing cayley_dv");
+            for (a, &b) in dst_du.iter_mut().zip(du.iter()) { *a += b; }
+            for (a, &b) in dst_dv.iter_mut().zip(dv.iter()) { *a += b; }
+            Some(dx)
+        } else {
+            None
+        };
+        let grad_o_in: &[f32] = grad_o_pre_rotor.as_deref().unwrap_or(&grad_o_out);
+
+        if let Some(ref ldr) = blk.o_proj_ldr {
+            let dg = bg.o_proj_ldr_dg.as_mut().expect("FlowBlockGrad missing o_proj_ldr_dg");
+            let dh = bg.o_proj_ldr_dh.as_mut().expect("FlowBlockGrad missing o_proj_ldr_dh");
+            ldr.backward_batch(&bc.attn_pre_o, grad_o_in, bs, &mut grad_attn_pre_o, dg, dh);
+        } else {
+            linear_backward(
+                &blk.o_proj,
+                &bc.attn_pre_o,
+                grad_o_in,
+                bs,
+                &mut bg.o_proj,
+                Some(&mut grad_attn_pre_o),
+            );
+        }
 
         split_single_to_head_major(&grad_attn_pre_o, &mut grad_attn_h, batch, s, h, dh);
 
-        let (mut grad_q, mut grad_k, grad_v) = bidirectional_sdpa_backward(
-            &bc.q_rot,
-            &bc.k_rot,
-            &bc.v_h,
-            &bc.attn_w,
-            &grad_attn_h,
-            bh_total,
-            s,
-            dh,
-        );
+        let (mut grad_q, mut grad_k, grad_v) = if let Some(ref trop_cache) = bc.tropical_attn {
+            tropical_bidirectional_attention_backward(
+                &bc.q_rot,
+                &bc.k_rot,
+                &bc.v_h,
+                trop_cache,
+                &grad_attn_h,
+                bh_total,
+                s,
+                dh,
+            )
+        } else {
+            bidirectional_sdpa_backward(
+                &bc.q_rot,
+                &bc.k_rot,
+                &bc.v_h,
+                &bc.attn_w,
+                &grad_attn_h,
+                bh_total,
+                s,
+                dh,
+            )
+        };
 
         apply_rope_head_major_backward_inplace(
             &mut grad_q,
@@ -646,6 +743,13 @@ pub fn flow_backward(
             &mut bg.qkv_proj,
             Some(&mut grad_h1),
         );
+
+        if let Some(ref wy) = blk.attn_wy {
+            // Forward applied H1' = H1 Q (`apply_inverse`), so exact adjoint is (dL/dH1') Q^T (`apply`).
+            let mut unrot = vec![0.0_f32; bs * d];
+            wy.apply(&grad_h1, bs, &mut unrot);
+            grad_h1.copy_from_slice(&unrot);
+        }
 
         // AdaLN1 modulate backward: h1 = u1 * (1 + scale_msa) + shift_msa
         for b in 0..batch {

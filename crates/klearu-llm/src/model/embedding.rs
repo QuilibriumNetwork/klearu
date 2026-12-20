@@ -1,5 +1,5 @@
 use klearu_accel::memory::ContiguousWeightStore;
-use klearu_accel::simd::dense_dot_dense_simd;
+use klearu_accel::simd::{dense_dot_dense_simd, gemv_4rows_simd};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
@@ -29,27 +29,62 @@ impl Embedding {
     }
 
     /// Use embedding weights as LM head (tied embeddings).
-    /// Computes `logits[i] = dot(hidden, embedding[i])` for each vocab token.
-    /// Parallelized with rayon when the `parallel` feature is enabled.
+    /// Computes `logits[i] = dot(hidden, embedding[i])` for each vocab token
+    /// using 4-row tiled SIMD GEMV, parallelized in cache-friendly chunks with rayon.
     pub fn lm_head_forward(&self, hidden: &[f32], logits: &mut [f32]) {
+        let vocab = self.vocab_size;
+        let hs = self.hidden_size;
+        let out = &mut logits[..vocab];
         #[cfg(feature = "parallel")]
         {
-            let hs = self.hidden_size;
             let weights = &self.weights;
-            logits[..self.vocab_size]
-                .par_iter_mut()
+            out.par_chunks_mut(64)
                 .enumerate()
-                .for_each(|(i, logit)| {
-                    let row = weights.get_weights(i);
-                    *logit = dense_dot_dense_simd(&row[..hs], hidden);
+                .for_each(|(chunk_idx, chunk)| {
+                    let base = chunk_idx * 64;
+                    let len = chunk.len();
+                    let quads = len / 4;
+                    for q in 0..quads {
+                        let r = base + q * 4;
+                        let dots = gemv_4rows_simd(
+                            &weights.get_weights(r)[..hs],
+                            &weights.get_weights(r + 1)[..hs],
+                            &weights.get_weights(r + 2)[..hs],
+                            &weights.get_weights(r + 3)[..hs],
+                            hidden,
+                        );
+                        chunk[q * 4] = dots[0];
+                        chunk[q * 4 + 1] = dots[1];
+                        chunk[q * 4 + 2] = dots[2];
+                        chunk[q * 4 + 3] = dots[3];
+                    }
+                    for local in (quads * 4)..len {
+                        let row = weights.get_weights(base + local);
+                        chunk[local] = dense_dot_dense_simd(&row[..hs], hidden);
+                    }
                 });
             return;
         }
         #[cfg(not(feature = "parallel"))]
         {
-            for (i, logit) in logits.iter_mut().enumerate().take(self.vocab_size) {
+            let quads = vocab / 4;
+            for q in 0..quads {
+                let r = q * 4;
+                let dots = gemv_4rows_simd(
+                    &self.weights.get_weights(r)[..hs],
+                    &self.weights.get_weights(r + 1)[..hs],
+                    &self.weights.get_weights(r + 2)[..hs],
+                    &self.weights.get_weights(r + 3)[..hs],
+                    hidden,
+                );
+                out[r] = dots[0];
+                out[r + 1] = dots[1];
+                out[r + 2] = dots[2];
+                out[r + 3] = dots[3];
+            }
+            for i in (quads * 4)..vocab {
                 let row = self.weights.get_weights(i);
-                *logit = dense_dot_dense_simd(&row[..self.hidden_size], hidden);
+                out[i] = dense_dot_dense_simd(&row[..hs], hidden);
             }
         }
     }

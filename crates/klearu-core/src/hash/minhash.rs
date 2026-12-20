@@ -1,10 +1,12 @@
-//! Densified One Permutation Hashing (DOPH).
+//! Densified One Permutation Hashing (DOPH / MinHash).
 //!
-//! A single random permutation of the input dimensions is partitioned into K
-//! bins.  Within each bin the hash value is the minimum permuted index among
-//! non-zero entries.  Empty bins are "densified" by borrowing from the
-//! previous non-empty bin (circular).  The K per-bin hashes are combined into
-//! a single code using a polynomial hash: sum(h_i * prime^i) mod 2^range_pow.
+//! A single random permutation of the input dimensions is partitioned into `k`
+//! balanced bins (`bin = (permuted * k) / input_dim`, eliminating trailing
+//! permanently-empty bins when `k` does not divide `input_dim`). Within each
+//! bin, the hash value is the minimum permuted index among non-zero entries.
+//! Empty bins are densified by borrowing circularly from the next non-empty
+//! bin. The `k` per-bin hashes are combined using universal multiply-shift
+//! hashing taking the **high bits** `>> (64 - range_pow)`.
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -12,34 +14,37 @@ use rand::SeedableRng;
 
 use crate::tensor::SparseVector;
 
-use super::HashFamily;
+use super::{multiply_shift_hash, HashFamily, MAX_HASH_BITS};
 
 /// Densified One Permutation MinHash family.
 pub struct MinHash {
-    /// For each table, the permutation of [0..input_dim].
+    /// For each table, the permutation of `[0..input_dim)`.
     /// `permutations[table][original_dim] = permuted_index`.
     permutations: Vec<Vec<u32>>,
     input_dim: usize,
     k: usize,
     num_tables: usize,
-    /// Size of each bin: `input_dim / k` (rounded up if needed, with the last
-    /// bin potentially smaller).
-    bin_size: usize,
+    range_pow: usize,
 }
 
 impl MinHash {
-    /// Create a new MinHash (DOPH) family.
-    ///
-    /// # Arguments
-    /// * `input_dim` - Dimensionality of input vectors.
-    /// * `k` - Number of bins (hash functions) per table.
-    /// * `num_tables` - Number of hash tables (L).
-    /// * `seed` - RNG seed for reproducibility.
+    /// Create a new MinHash (DOPH) family with `range_pow` defaulting to `k.min(64)`.
     pub fn new(input_dim: usize, k: usize, num_tables: usize, seed: u64) -> Self {
+        Self::with_range_pow(input_dim, k, num_tables, k.min(MAX_HASH_BITS), seed)
+    }
+
+    /// Create a new MinHash (DOPH) family projecting into `[0, 2^range_pow)` via
+    /// universal high-bit multiply-shift hashing.
+    pub fn with_range_pow(
+        input_dim: usize,
+        k: usize,
+        num_tables: usize,
+        range_pow: usize,
+        seed: u64,
+    ) -> Self {
         assert!(k > 0, "k must be > 0");
         assert!(input_dim > 0, "input_dim must be > 0");
-        // Bin size: ceiling division so all dims are covered.
-        let bin_size = (input_dim + k - 1) / k;
+        let range_pow = range_pow.min(MAX_HASH_BITS);
 
         let mut rng = StdRng::seed_from_u64(seed);
         let mut permutations = Vec::with_capacity(num_tables);
@@ -55,25 +60,33 @@ impl MinHash {
             input_dim,
             k,
             num_tables,
-            bin_size,
+            range_pow,
         }
     }
 
-    /// Compute the K per-bin minimum permuted indices for a given table.
+    /// Map a permuted index in `0..input_dim` to a balanced bin in `0..k`.
     ///
-    /// Returns a Vec of K values, where each value is the minimum permuted
-    /// index among non-zero dimensions that fall into that bin, or `u32::MAX`
-    /// for empty bins (before densification).
-    fn compute_bin_mins(&self, nonzero_dims: &[u32], table: usize) -> Vec<u32> {
+    /// Unlike `permuted / ceil(input_dim / k)`, balanced partitioning guarantees
+    /// every bin receives `floor(D/k)` or `ceil(D/k)` dimensions whenever `D >= k`
+    /// (zero trailing empty bins).
+    #[inline]
+    fn bin_of(&self, permuted: u32) -> usize {
+        ((permuted as u64 * self.k as u64) / self.input_dim as u64) as usize
+    }
+
+    /// Compute the `k` per-bin minimum permuted indices for a given table.
+    fn compute_bin_mins(
+        &self,
+        nonzero_dims: impl Iterator<Item = u32>,
+        table: usize,
+    ) -> Vec<u32> {
         let perm = &self.permutations[table];
         let mut bin_mins = vec![u32::MAX; self.k];
 
-        for &dim in nonzero_dims {
+        for dim in nonzero_dims {
             let permuted = perm[dim as usize];
-            let bin = permuted as usize / self.bin_size;
-            if bin < self.k {
-                bin_mins[bin] = bin_mins[bin].min(permuted);
-            }
+            let bin = self.bin_of(permuted);
+            bin_mins[bin] = bin_mins[bin].min(permuted);
         }
 
         bin_mins
@@ -87,16 +100,11 @@ impl MinHash {
             return;
         }
 
-        // If all bins are empty, fill them all with 0 (degenerate case).
         if bin_mins.iter().all(|&v| v == u32::MAX) {
-            for m in bin_mins.iter_mut() {
-                *m = 0;
-            }
+            bin_mins.fill(0);
             return;
         }
 
-        // For each empty bin, search forward (circularly) for the first
-        // non-empty bin and borrow its value.
         for i in 0..k {
             if bin_mins[i] == u32::MAX {
                 let mut j = (i + 1) % k;
@@ -108,28 +116,27 @@ impl MinHash {
         }
     }
 
-    /// Combine K per-bin hash values into a single u64 using polynomial hashing.
-    ///
-    /// hash = sum(h_i * PRIME^i) mod 2^k, where k = self.k (the range_pow).
+    /// Combine `k` per-bin hash values into `[0, 2^range_pow)` using universal
+    /// multiply-shift hashing (high bits `>> (64 - range_pow)`).
     fn combine(&self, bin_mins: &[u32]) -> u64 {
-        const PRIME: u64 = 0x517cc1b727220a95; // large prime
-        let mask = if self.k >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << self.k) - 1
-        };
-
-        let mut hash = 0u64;
-        let mut prime_pow = 1u64;
-        for &h in bin_mins {
-            hash = hash.wrapping_add((h as u64).wrapping_mul(prime_pow));
-            prime_pow = prime_pow.wrapping_mul(PRIME);
+        if self.range_pow == 0 {
+            return 0;
         }
-        hash & mask
+        const PRIME: u64 = 0x517C_C1B7_2722_0A95;
+        const GOLD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+        let mut acc = 0u64;
+        for (i, &h) in bin_mins.iter().enumerate() {
+            acc = acc
+                .wrapping_mul(PRIME)
+                .wrapping_add((h as u64).wrapping_add(1).wrapping_mul(GOLD))
+                .wrapping_add(i as u64);
+            acc ^= acc >> 31;
+        }
+        multiply_shift_hash(acc, self.range_pow)
     }
 
-    /// Core hashing logic shared by dense and sparse paths.
-    fn hash_impl(&self, nonzero_dims: &[u32], table: usize) -> u64 {
+    fn hash_impl(&self, nonzero_dims: impl Iterator<Item = u32>, table: usize) -> u64 {
         let mut bin_mins = self.compute_bin_mins(nonzero_dims, table);
         Self::densify(&mut bin_mins);
         self.combine(&bin_mins)
@@ -139,21 +146,23 @@ impl MinHash {
 impl HashFamily for MinHash {
     fn hash_dense(&self, input: &[f32], table: usize) -> u64 {
         debug_assert_eq!(input.len(), self.input_dim);
-        let nonzero_dims: Vec<u32> = input
+        let nonzeros = input
             .iter()
             .enumerate()
-            .filter(|(_, &v)| v != 0.0)
-            .map(|(i, _)| i as u32)
-            .collect();
-        self.hash_impl(&nonzero_dims, table)
+            .filter_map(|(i, &v)| if v != 0.0 { Some(i as u32) } else { None });
+        self.hash_impl(nonzeros, table)
     }
 
     fn hash_sparse(&self, input: &SparseVector, table: usize) -> u64 {
-        self.hash_impl(&input.indices, table)
+        self.hash_impl(input.indices.iter().copied(), table)
     }
 
     fn k(&self) -> usize {
         self.k
+    }
+
+    fn hash_bits(&self) -> usize {
+        self.range_pow
     }
 
     fn input_dim(&self) -> usize {
@@ -170,8 +179,7 @@ mod tests {
     use super::*;
     use crate::hash::test_helpers::*;
     use rand::rngs::StdRng;
-    use rand::Rng;
-    use rand::SeedableRng;
+    use rand::{Rng, SeedableRng};
 
     const DIM: usize = 128;
     const K: usize = 8;
@@ -206,15 +214,11 @@ mod tests {
     #[test]
     fn different_inputs_different_hashes() {
         let h = MinHash::new(DIM, K, L, SEED);
-        // MinHash only considers which dimensions are nonzero, so we need
-        // vectors with genuinely different sparsity patterns.
         let mut v1 = vec![0.0f32; DIM];
         let mut v2 = vec![0.0f32; DIM];
-        // v1: first half nonzero
         for i in 0..DIM / 2 {
             v1[i] = 1.0;
         }
-        // v2: second half nonzero
         for i in DIM / 2..DIM {
             v2[i] = 1.0;
         }
@@ -224,7 +228,6 @@ mod tests {
 
     #[test]
     fn densification_handles_empty_bins() {
-        // Very sparse input: should still hash without panicking.
         let h = MinHash::new(DIM, K, L, SEED);
         let sparse = SparseVector::from_pairs(DIM, vec![(10, 1.0)]);
         let max = 1u64 << K;
@@ -235,10 +238,36 @@ mod tests {
     }
 
     #[test]
+    fn no_trailing_empty_bin_when_k_does_not_divide_dim() {
+        // Previously dim=10, k=6 gave bin_size = ceil(10/6) = 2, leaving bin 5 permanently empty!
+        let h = MinHash::new(10, 6, 2, SEED);
+        let all_dims: Vec<u32> = (0..10).collect();
+        let mins = h.compute_bin_mins(all_dims.into_iter(), 0);
+        assert!(
+            mins.iter().all(|&m| m != u32::MAX),
+            "all 6 bins should be populated for dim=10, got {mins:?}"
+        );
+    }
+
+    #[test]
+    fn high_bit_multiply_shift_mixes_even_values() {
+        // Even-only bin mins should not force bit 0 to 0.
+        let h = MinHash::with_range_pow(32, 4, 1, 8, SEED);
+        let mut saw_odd = false;
+        for base in (0u32..40).step_by(2) {
+            let hv = h.combine(&[base, base + 2, base + 4, base + 6]);
+            assert!(hv < 256);
+            if hv & 1 == 1 {
+                saw_odd = true;
+            }
+        }
+        assert!(saw_odd, "multiply-shift high bits should mix even inputs into odd hashes");
+    }
+
+    #[test]
     fn all_empty_vector_hashes() {
         let h = MinHash::new(DIM, K, L, SEED);
         let sparse = SparseVector::new(DIM);
-        // All bins empty => densify fills all with 0 => deterministic.
         let h1: Vec<u64> = (0..L).map(|t| h.hash_sparse(&sparse, t)).collect();
         let h2: Vec<u64> = (0..L).map(|t| h.hash_sparse(&sparse, t)).collect();
         assert_eq!(h1, h2);
@@ -256,14 +285,8 @@ mod tests {
 
     #[test]
     fn densify_circular_borrow() {
-        // Test that densification wraps around.
         let mut bins = vec![u32::MAX, 5, u32::MAX, u32::MAX];
         MinHash::densify(&mut bins);
-        // Original: [MAX, 5, MAX, MAX]
-        // Densification iterates in-place; later searches see earlier fills.
-        // i=0: search from 1: bins[1]=5, so bins[0]=5
-        // i=2: search from 3: bins[3]=MAX, wrap to 0: bins[0]=5 => bins[2]=5
-        // i=3: search from 0: bins[0]=5 => bins[3]=5
         assert_eq!(bins, vec![5, 5, 5, 5]);
     }
 }

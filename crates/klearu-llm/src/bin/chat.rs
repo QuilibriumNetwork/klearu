@@ -3,11 +3,16 @@ use std::path::{Path, PathBuf};
 
 use rand::SeedableRng;
 
+use klearu_accel::e8::E8Bits;
+use klearu_accel::leech::LeechBits;
+use klearu_llm::bilinear::BilinearCheckpoint;
+use klearu_llm::cats_teal::{CatsTealCalibration, RuntimeSparsityConfig};
 use klearu_llm::generate::chat_template::{ChatMessage, ChatTemplate};
-use klearu_llm::generate::pipeline::{GenerateConfig, Pipeline, detect_eos_tokens};
+use klearu_llm::generate::pipeline::{detect_eos_tokens, GenerateConfig, Pipeline};
 use klearu_llm::generate::sampler::SamplerConfig;
 #[cfg(feature = "sparse")]
 use klearu_llm::generate::sparse_pipeline::SparsePipeline;
+use klearu_llm::model::attention::KvSparsityConfig;
 
 // --- Per-user steering-vector support (frozen-body continual learning) ---
 //
@@ -271,7 +276,7 @@ macro_rules! run_chat_loop {
         eprintln!("Ready. Type a message, or /+ /- /alpha N /info /quit. Ctrl-D to quit.\n");
 
         let stdin = io::stdin();
-        let hidden_size = $pipeline.model.config.hidden_size;
+        let hidden_size = $pipeline.model.config().hidden_size;
         let (vec_path, state_path, mut user_vec, mut state, mut alpha) = match &$user_state {
             Some((vp, sp, v, s, a)) => (vp.clone(), sp.clone(), UserVector { hidden_size: v.hidden_size, v: v.v.clone() }, WelfordState { n_pos: s.n_pos, n_neg: s.n_neg, mean_pos: s.mean_pos.clone(), mean_neg: s.mean_neg.clone() }, *a),
             None => (PathBuf::new(), PathBuf::new(), UserVector::empty(hidden_size), WelfordState::empty(hidden_size), 0.0),
@@ -667,10 +672,22 @@ macro_rules! run_chat_loop {
     }};
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    if *i >= args.len() {
+        eprintln!("Missing value for {flag}");
+        std::process::exit(1);
+    }
+    &args[*i]
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: {} <model_dir> [--temp <f32>] [--top-k <n>] [--top-p <f32>] [--max-tokens <n>] [--template <name>] [--system <msg>] [--sparse] [--head-sparsity <f32>] [--neuron-sparsity <f32>]", args[0]);
+        eprintln!(
+            "Usage: {} <model_dir> [--temp <f32>] [--top-k <n>] [--top-p <f32>] [--max-tokens <n>] [--rep-penalty <f32>] [--template <name>] [--system <msg>] [--e8-bits <2|3>] [--e8-all] [--leech-bits <1.5|2.5>] [--leech-all] [--wy-rank <k>] [--bilinear <path.kbl1>] [--cats-keep <f32>] [--cats-cal <path>] [--teal-keep <f32>] [--kv-sparse] [--tropical-kv] [--tropical-topk <k>] [--sparse] [--head-keep <f32>] [--neuron-keep <f32>] [--user <dir>] [--alpha <f32>] [--library <dir>] [--calibration <name>] [--profiles <path>] [--cache <path>] [--cache-threshold <f32>]",
+            args[0]
+        );
         eprintln!();
         eprintln!("Templates: zephyr, chatml, llama2, llama3, mistral, raw, auto (default)");
         std::process::exit(1);
@@ -687,8 +704,37 @@ fn main() {
     let mut template_name = "auto".to_string();
     let mut system_msg: Option<String> = None;
     let mut use_sparse = false;
-    let mut head_sparsity = 0.5f32;
-    let mut neuron_sparsity = 0.5f32;
+    #[allow(unused_variables, unused_assignments)]
+    let mut head_keep_ratio = 0.5f32;
+    #[allow(unused_variables, unused_assignments)]
+    let mut neuron_keep_ratio = 0.5f32;
+    let mut runtime_sparsity = RuntimeSparsityConfig::from_env();
+    let mut kv_sparsity = KvSparsityConfig::from_env();
+    let mut wy_rank = runtime_sparsity.wy_rank;
+    let mut cats_cal_path: Option<PathBuf> = None;
+    let mut bilinear_path: Option<PathBuf> = std::env::var("KLEARU_LLM_BILINEAR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut e8_bits: Option<E8Bits> = std::env::var("KLEARU_LLM_E8_BITS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .and_then(E8Bits::from_u8);
+    let mut e8_all = std::env::var("KLEARU_LLM_E8_ALL")
+        .ok()
+        .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut leech_bits: Option<LeechBits> = std::env::var("KLEARU_LLM_LEECH_BITS")
+        .ok()
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "1.5" | "1.67" | "15" => Some(LeechBits::Bit1_5),
+            "2.5" | "2.67" | "25" => Some(LeechBits::Bit2_5),
+            _ => None,
+        });
+    let mut leech_all = std::env::var("KLEARU_LLM_LEECH_ALL")
+        .ok()
+        .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut user_dir: Option<PathBuf> = None;
     let mut alpha: f32 = 1.0;
     let mut library: Option<PathBuf> = None;
@@ -701,71 +747,110 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--temp" | "--temperature" => {
-                i += 1;
-                temperature = args[i].parse().expect("Invalid temperature");
+                temperature = next_arg(&args, &mut i, "--temp").parse().expect("Invalid temperature");
             }
             "--top-k" => {
-                i += 1;
-                top_k = args[i].parse().expect("Invalid top-k");
+                top_k = next_arg(&args, &mut i, "--top-k").parse().expect("Invalid top-k");
             }
             "--top-p" => {
-                i += 1;
-                top_p = args[i].parse().expect("Invalid top-p");
+                top_p = next_arg(&args, &mut i, "--top-p").parse().expect("Invalid top-p");
             }
             "--max-tokens" => {
-                i += 1;
-                max_tokens = args[i].parse().expect("Invalid max-tokens");
+                max_tokens = next_arg(&args, &mut i, "--max-tokens").parse().expect("Invalid max-tokens");
             }
             "--rep-penalty" => {
-                i += 1;
-                rep_penalty = args[i].parse().expect("Invalid rep-penalty");
+                rep_penalty = next_arg(&args, &mut i, "--rep-penalty").parse().expect("Invalid rep-penalty");
             }
             "--template" => {
-                i += 1;
-                template_name = args[i].clone();
+                template_name = next_arg(&args, &mut i, "--template").to_string();
             }
             "--system" => {
-                i += 1;
-                system_msg = Some(args[i].clone());
+                system_msg = Some(next_arg(&args, &mut i, "--system").to_string());
+            }
+            "--cats-keep" => {
+                let v: f32 = next_arg(&args, &mut i, "--cats-keep").parse().expect("Invalid --cats-keep");
+                runtime_sparsity.cats_keep_ratio = v.clamp(0.0, 1.0);
+            }
+            "--cats-cal" => {
+                cats_cal_path = Some(PathBuf::from(next_arg(&args, &mut i, "--cats-cal")));
+            }
+            "--teal-keep" => {
+                let v: f32 = next_arg(&args, &mut i, "--teal-keep").parse().expect("Invalid --teal-keep");
+                runtime_sparsity.teal_keep_ratio = v.clamp(0.0, 1.0);
+            }
+            "--kv-sparse" => {
+                kv_sparsity.enabled = true;
+            }
+            "--tropical-kv" => {
+                kv_sparsity.enabled = true;
+                kv_sparsity.tropical_candidates = true;
+            }
+            "--tropical-topk" => {
+                let k: usize = next_arg(&args, &mut i, "--tropical-topk")
+                    .parse()
+                    .expect("Invalid --tropical-topk");
+                kv_sparsity.tropical_top_k = k;
+                if k > 0 {
+                    kv_sparsity.enabled = true;
+                    kv_sparsity.tropical_candidates = true;
+                }
+            }
+            "--wy-rank" => {
+                wy_rank = next_arg(&args, &mut i, "--wy-rank")
+                    .parse()
+                    .expect("Invalid --wy-rank");
+                runtime_sparsity.wy_rank = wy_rank;
+            }
+            "--e8-bits" => {
+                let b: u8 = next_arg(&args, &mut i, "--e8-bits").parse().expect("Invalid --e8-bits (expected 2 or 3)");
+                e8_bits = Some(E8Bits::from_u8(b).expect("--e8-bits must be 2 or 3"));
+            }
+            "--e8-all" => {
+                e8_all = true;
+            }
+            "--leech-bits" => {
+                let raw = next_arg(&args, &mut i, "--leech-bits");
+                leech_bits = Some(match raw.trim() {
+                    "1.5" | "1.67" | "15" => LeechBits::Bit1_5,
+                    "2.5" | "2.67" | "25" => LeechBits::Bit2_5,
+                    _ => panic!("--leech-bits must be 1.5 or 2.5"),
+                });
+            }
+            "--leech-all" => {
+                leech_all = true;
+            }
+            "--bilinear" => {
+                bilinear_path = Some(PathBuf::from(next_arg(&args, &mut i, "--bilinear")));
             }
             "--sparse" => {
                 use_sparse = true;
             }
-            "--head-sparsity" => {
-                i += 1;
-                head_sparsity = args[i].parse().expect("Invalid head-sparsity");
+            "--head-sparsity" | "--head-keep" => {
+                head_keep_ratio = next_arg(&args, &mut i, "--head-keep").parse().expect("Invalid head-keep");
             }
-            "--neuron-sparsity" => {
-                i += 1;
-                neuron_sparsity = args[i].parse().expect("Invalid neuron-sparsity");
+            "--neuron-sparsity" | "--neuron-keep" => {
+                neuron_keep_ratio = next_arg(&args, &mut i, "--neuron-keep").parse().expect("Invalid neuron-keep");
             }
             "--user" => {
-                i += 1;
-                user_dir = Some(PathBuf::from(&args[i]));
+                user_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--user")));
             }
             "--alpha" => {
-                i += 1;
-                alpha = args[i].parse().expect("Invalid alpha");
+                alpha = next_arg(&args, &mut i, "--alpha").parse().expect("Invalid alpha");
             }
             "--library" => {
-                i += 1;
-                library = Some(PathBuf::from(&args[i]));
+                library = Some(PathBuf::from(next_arg(&args, &mut i, "--library")));
             }
             "--calibration" => {
-                i += 1;
-                calibration_name = Some(args[i].clone());
+                calibration_name = Some(next_arg(&args, &mut i, "--calibration").to_string());
             }
             "--profiles" => {
-                i += 1;
-                profiles_path = Some(PathBuf::from(&args[i]));
+                profiles_path = Some(PathBuf::from(next_arg(&args, &mut i, "--profiles")));
             }
             "--cache" => {
-                i += 1;
-                cache_path = Some(PathBuf::from(&args[i]));
+                cache_path = Some(PathBuf::from(next_arg(&args, &mut i, "--cache")));
             }
             "--cache-threshold" => {
-                i += 1;
-                cache_threshold = args[i].parse().expect("Invalid cache-threshold");
+                cache_threshold = next_arg(&args, &mut i, "--cache-threshold").parse().expect("Invalid cache-threshold");
             }
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -773,6 +858,23 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if let Some(ref cal_path) = cats_cal_path {
+        let cal = CatsTealCalibration::load(cal_path).unwrap_or_else(|e| {
+            eprintln!("Failed to load CATS/TEAL calibration {}: {e}", cal_path.display());
+            std::process::exit(1);
+        });
+        let override_cats = runtime_sparsity.cats_keep_ratio;
+        let override_teal = runtime_sparsity.teal_keep_ratio;
+        runtime_sparsity = RuntimeSparsityConfig::from_calibration(cal);
+        if override_cats < 1.0 {
+            runtime_sparsity.cats_keep_ratio = override_cats;
+        }
+        if override_teal < 1.0 {
+            runtime_sparsity.teal_keep_ratio = override_teal;
+        }
+        runtime_sparsity.wy_rank = wy_rank;
     }
 
     // Detect or use specified template
@@ -812,6 +914,7 @@ fn main() {
     if use_sparse {
         #[cfg(not(feature = "sparse"))]
         {
+            let _ = (head_keep_ratio, neuron_keep_ratio);
             eprintln!("Error: --sparse requires the 'sparse' feature. Rebuild with --features sparse");
             std::process::exit(1);
         }
@@ -819,24 +922,26 @@ fn main() {
         #[cfg(feature = "sparse")]
         {
             eprintln!(
-                "Loading sparse model from {} (head_sparsity={head_sparsity}, neuron_sparsity={neuron_sparsity})...",
+                "Loading sparse model from {} (head_keep={head_keep_ratio}, neuron_keep={neuron_keep_ratio})...",
                 model_dir.display()
             );
             let mut pipeline =
-                SparsePipeline::from_dir(&model_dir, head_sparsity, neuron_sparsity)
+                SparsePipeline::from_dir(&model_dir, head_keep_ratio, neuron_keep_ratio)
                     .unwrap_or_else(|e| {
                         eprintln!("Failed to load model: {e}");
                         std::process::exit(1);
                     });
+            if kv_sparsity.enabled {
+                pipeline.model.model.set_kv_sparsity(kv_sparsity);
+                eprintln!("KV-cache sparsity enabled: {:?}", kv_sparsity);
+            }
             eprintln!(
                 "Model loaded: {} layers, hidden_size={}, vocab_size={}",
-                pipeline.model.model.config.num_layers,
-                pipeline.model.model.config.hidden_size,
-                pipeline.model.model.config.vocab_size
+                pipeline.model.config().num_layers,
+                pipeline.model.config().hidden_size,
+                pipeline.model.config().vocab_size
             );
-            // Sparse pipeline path: steering not yet plumbed; fall back to plain chat.
             let user_state: Option<(PathBuf, PathBuf, UserVector, WelfordState, f32)> = None;
-            let library: Option<PathBuf> = None;
             run_chat_loop!(pipeline, template, config, system_msg, user_state, library, calibration_name, profiles_path, cache_path, cache_threshold);
         }
     } else {
@@ -845,6 +950,86 @@ fn main() {
             eprintln!("Failed to load model: {e}");
             std::process::exit(1);
         });
+        if let Some(ref bpath) = bilinear_path {
+            let ckpt = BilinearCheckpoint::load(bpath).unwrap_or_else(|e| {
+                eprintln!("Failed to load bilinear checkpoint {}: {e}", bpath.display());
+                std::process::exit(1);
+            });
+            let n_patched = ckpt.layers.len();
+            pipeline
+                .model
+                .apply_bilinear_checkpoint(&ckpt, true)
+                .unwrap_or_else(|e| {
+                    eprintln!("Bilinear checkpoint mismatch: {e}");
+                    std::process::exit(1);
+                });
+            eprintln!(
+                "Patched {n_patched} distilled Bilinear MLP layers from {}",
+                bpath.display()
+            );
+        }
+        if let Some(bits) = leech_bits {
+            let (before, after) = if leech_all {
+                pipeline.model.quantize_all_to_leech_with_wy(bits, wy_rank)
+            } else {
+                pipeline.model.quantize_mlp_to_leech_with_wy(bits, wy_rank)
+            };
+            eprintln!(
+                "Hadamard + Leech Lambda_24 ({:.2} bpw, scope={}, wy_rank={}) quantized weights: {:.1} MB -> {:.1} MB ({:.2}x smaller)",
+                bits.effective_bpw(),
+                if leech_all { "all" } else { "mlp" },
+                wy_rank,
+                before as f64 / (1024.0 * 1024.0),
+                after as f64 / (1024.0 * 1024.0),
+                before as f64 / after.max(1) as f64,
+            );
+        } else if let Some(bits) = e8_bits {
+            let (before, after) = if e8_all {
+                pipeline.model.quantize_all_to_e8_with_wy(bits, wy_rank)
+            } else {
+                pipeline.model.quantize_mlp_to_e8_with_wy(bits, wy_rank)
+            };
+            eprintln!(
+                "Hadamard + E8 ({:.2} bpw, scope={}, wy_rank={}) quantized weights: {:.1} MB -> {:.1} MB ({:.2}x smaller)",
+                bits.effective_bpw(),
+                if e8_all { "all" } else { "mlp" },
+                wy_rank,
+                before as f64 / (1024.0 * 1024.0),
+                after as f64 / (1024.0 * 1024.0),
+                before as f64 / after.max(1) as f64,
+            );
+        } else if wy_rank > 0 {
+            let (before, after) = pipeline.model.apply_wy_preconditioning(wy_rank, true);
+            eprintln!(
+                "Compact WY outlier pre-conditioning (rank={}, scope=all): {:.1} MB -> {:.1} MB (+{:.2} MB)",
+                wy_rank,
+                before as f64 / (1024.0 * 1024.0),
+                after as f64 / (1024.0 * 1024.0),
+                after.saturating_sub(before) as f64 / (1024.0 * 1024.0),
+            );
+        }
+        if runtime_sparsity.is_active() {
+            if let Some(ref cal) = runtime_sparsity.calibration {
+                if let Err(e) = cal.validate(&pipeline.model.config) {
+                    eprintln!("CATS/TEAL calibration mismatch: {e}");
+                    std::process::exit(1);
+                }
+            }
+            eprintln!(
+                "CATS/TEAL runtime sparsity enabled (cats_keep={:.2}, teal_keep={:.2}, protect={}/{}, calibrated={})",
+                runtime_sparsity.cats_keep_ratio,
+                runtime_sparsity.teal_keep_ratio,
+                runtime_sparsity.protect_first_layers,
+                runtime_sparsity.protect_last_layers,
+                runtime_sparsity.calibration.is_some(),
+            );
+            pipeline.model.set_runtime_sparsity(runtime_sparsity);
+            pipeline.model.prepare_for_sparsity();
+        }
+        if kv_sparsity.enabled {
+            pipeline.model.set_kv_sparsity(kv_sparsity);
+            eprintln!("KV-cache sparsity enabled: {:?}", kv_sparsity);
+        }
         eprintln!(
             "Model loaded: {} layers, hidden_size={}, vocab_size={}",
             pipeline.model.config.num_layers,

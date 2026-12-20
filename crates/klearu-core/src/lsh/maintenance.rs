@@ -1,22 +1,26 @@
 //! Hash-table rebuild scheduling.
 //!
 //! The [`RebuildScheduler`] controls when the LSH index should be rebuilt from
-//! scratch.  Rebuilds start at a base interval and grow exponentially with
-//! each successive rebuild:
+//! scratch. Rebuilds start at a base interval and grow exponentially with each
+//! successive rebuild:
 //!
 //! ```text
-//! rebuild_i_at = sum_{j=0}^{i} floor(base * e^(lambda * j))
+//! interval_i = max(1, floor(base * e^(lambda * i)))
 //! ```
 //!
-//! This means early rebuilds happen frequently (to adapt to rapidly changing
-//! weights) while later rebuilds become increasingly rare as the network
-//! converges.
+//! All arithmetic is overflow-safe (exponent capping + `saturating_add`) so
+//! `next_rebuild_step` can never panic in debug mode or wrap around into an
+//! infinite rebuild loop in release mode.
+
+/// Maximum exponent passed to `f64::exp` before saturating to `usize::MAX`.
+/// `e^44 ≈ 1.285e19`, comfortably saturating 64-bit `usize` without infinity.
+const MAX_DECAY_EXPONENT: f64 = 44.0;
 
 /// Exponential-decay rebuild scheduler.
 ///
 /// Tracks a step counter and determines when the next rebuild should happen.
-/// The interval between rebuilds grows exponentially by a factor of
-/// `e^decay` with each successive rebuild.
+/// The interval between rebuilds grows exponentially by a factor of `e^decay`
+/// with each successive rebuild.
 pub struct RebuildScheduler {
     base_interval: usize,
     decay: f64,
@@ -30,9 +34,8 @@ impl RebuildScheduler {
     ///
     /// # Arguments
     /// * `base_interval` - Number of steps before the first rebuild.
-    /// * `decay` - Exponential growth rate (`lambda`).  A value of 0.0
-    ///   gives a fixed interval; positive values make rebuilds increasingly
-    ///   rare.
+    /// * `decay` - Exponential growth rate (`lambda`). A value of `0.0` gives a
+    ///   fixed interval; positive values make rebuilds increasingly rare.
     pub fn new(base_interval: usize, decay: f64) -> Self {
         Self {
             base_interval,
@@ -43,18 +46,36 @@ impl RebuildScheduler {
         }
     }
 
-    /// Advance by one step.  Returns `true` if a rebuild should be performed
-    /// at this step.
+    /// Compute the next interval safely without float-to-int overflow or wrap.
+    fn compute_next_interval(&self) -> usize {
+        if self.base_interval == 0 {
+            return 1;
+        }
+        let exponent = self.decay * (self.rebuild_count as f64);
+        if !exponent.is_finite() || exponent >= MAX_DECAY_EXPONENT {
+            return usize::MAX;
+        }
+        let exp_val = exponent.max(-50.0).exp();
+        let scaled = (self.base_interval as f64) * exp_val;
+        if !scaled.is_finite() || scaled >= (usize::MAX as f64) {
+            usize::MAX
+        } else {
+            (scaled as usize).max(1)
+        }
+    }
+
+    fn trigger_rebuild(&mut self) {
+        self.rebuild_count = self.rebuild_count.saturating_add(1);
+        let next_interval = self.compute_next_interval();
+        self.next_rebuild_step = self.current_step.saturating_add(next_interval);
+    }
+
+    /// Advance by one step. Returns `true` if a rebuild should be performed at
+    /// this step.
     pub fn step(&mut self) -> bool {
-        self.current_step += 1;
-        if self.current_step >= self.next_rebuild_step {
-            self.rebuild_count += 1;
-            // Next interval = base * e^(decay * rebuild_count)
-            let next_interval =
-                (self.base_interval as f64 * (self.decay * self.rebuild_count as f64).exp())
-                    as usize;
-            // Ensure at least 1 step between rebuilds.
-            self.next_rebuild_step = self.current_step + next_interval.max(1);
+        self.current_step = self.current_step.saturating_add(1);
+        if self.next_rebuild_step != usize::MAX && self.current_step >= self.next_rebuild_step {
+            self.trigger_rebuild();
             true
         } else {
             false
@@ -63,18 +84,10 @@ impl RebuildScheduler {
 
     /// Check if a rebuild should happen at the given step, and update internal
     /// state.
-    ///
-    /// Unlike [`step`](Self::step), this method jumps the internal step counter
-    /// directly to `step` rather than incrementing by one.  This is useful when
-    /// the caller tracks the global step externally.
     pub fn should_rebuild(&mut self, step: u64) -> bool {
-        self.current_step = step as usize;
-        if self.current_step >= self.next_rebuild_step {
-            self.rebuild_count += 1;
-            let next_interval =
-                (self.base_interval as f64 * (self.decay * self.rebuild_count as f64).exp())
-                    as usize;
-            self.next_rebuild_step = self.current_step + next_interval.max(1);
+        self.current_step = usize::try_from(step).unwrap_or(usize::MAX);
+        if self.next_rebuild_step != usize::MAX && self.current_step >= self.next_rebuild_step {
+            self.trigger_rebuild();
             true
         } else {
             false
@@ -123,7 +136,6 @@ mod tests {
                 rebuild_steps.push(s.current_step());
             }
         }
-        // With decay=0, e^(0*n) = 1 for all n, so interval stays at 5.
         assert_eq!(rebuild_steps, vec![5, 10, 15, 20, 25, 30]);
     }
 
@@ -138,7 +150,6 @@ mod tests {
                 last_rebuild = s.current_step();
             }
         }
-        // Each successive interval should be >= the previous one.
         for window in intervals.windows(2) {
             assert!(
                 window[1] >= window[0],
@@ -155,7 +166,6 @@ mod tests {
         for _ in 0..10 {
             s.step();
         }
-        // After first rebuild, next should be at 20.
         assert_eq!(s.next_rebuild(), 20);
     }
 
@@ -184,13 +194,45 @@ mod tests {
     fn large_decay_still_rebuilds() {
         let mut s = RebuildScheduler::new(5, 2.0);
         let mut count = 0;
-        for _ in 0..10000 {
+        for _ in 0..10_000 {
             if s.step() {
                 count += 1;
             }
         }
-        // Even with large decay, at least one rebuild should happen.
         assert!(count >= 1);
+    }
+
+    #[test]
+    fn extreme_decay_and_large_steps_never_overflow_or_loop() {
+        // Previously decay=100.0 caused exp(100) -> overflow -> panic/wrap -> infinite rebuilds.
+        let mut s = RebuildScheduler::new(10, 100.0);
+        assert!(s.should_rebuild(10));
+        assert_eq!(s.next_rebuild(), usize::MAX);
+        // Subsequent steps (even huge ones) must NOT spuriously rebuild or panic.
+        for step in [11u64, 1_000, 1_000_000_000, u64::MAX / 2] {
+            assert!(
+                !s.should_rebuild(step),
+                "unexpected rebuild at step {step} after saturation"
+            );
+        }
+
+        // Also test many rebuilds driving decay * rebuild_count > 1000 via should_rebuild jumps.
+        let mut s2 = RebuildScheduler::new(1, 1.0);
+        let mut step = 1u64;
+        let mut rebuilds = 0usize;
+        for _ in 0..2000 {
+            if s2.should_rebuild(step) {
+                rebuilds += 1;
+                if s2.next_rebuild() == usize::MAX {
+                    break;
+                }
+                step = s2.next_rebuild() as u64;
+            } else {
+                step = step.saturating_add(1);
+            }
+        }
+        assert!(rebuilds > 0 && rebuilds < 100, "unexpected rebuild count: {rebuilds}");
+        assert!(!s2.step(), "must not enter infinite rebuild loop after saturation");
     }
 
     #[test]

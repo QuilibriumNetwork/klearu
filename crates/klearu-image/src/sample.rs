@@ -261,6 +261,7 @@ mod tests {
             rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 

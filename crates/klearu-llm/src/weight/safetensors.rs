@@ -134,6 +134,20 @@ impl SafeTensorsFile {
         Ok(unsafe { std::slice::from_raw_parts(self.raw.add(start), info.data_len) })
     }
 
+    /// Return zero-copy little-endian BF16 bytes if the tensor is stored as `BF16`,
+    /// or `None` if it is `F32`/`F16`.
+    pub fn tensor_bf16_bytes(&self, name: &str) -> Result<Option<&[u8]>> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| LlmError::MissingWeight(name.to_string()))?;
+        if info.dtype == Dtype::BF16 {
+            Ok(Some(self.tensor_data(name)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Load tensor data as f32, converting from BF16/F16 if needed.
     pub fn tensor_to_f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self

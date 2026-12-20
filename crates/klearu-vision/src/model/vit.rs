@@ -5,6 +5,9 @@
 ///
 /// Supports CLS token pooling (standard ViT) or global average pooling (DINOv2/SigLIP).
 
+use klearu_accel::blas::sgemm_nt;
+use klearu_accel::simd::axpy_simd;
+
 use crate::config::ViTConfig;
 use crate::layers::{Conv2d, LayerNorm, LayerScale, LinearBias, RoPE2d, gelu_inplace};
 
@@ -101,23 +104,20 @@ impl ViTBlock {
         }
 
         // x = x + ls2(mlp(norm2(x)))
-        let mut mlp_buf = vec![0.0f32; self.mlp_fc1.out_features()];
-        let mut mlp_out = vec![0.0f32; embed_dim];
+        let mut normed2 = tokens.to_vec();
         for t in 0..seq_len {
-            let token = &mut tokens[t * embed_dim..(t + 1) * embed_dim];
-            let mut normed_token = token.to_vec();
-            self.norm2.forward(&mut normed_token);
-
-            self.mlp_fc1.forward(&normed_token, &mut mlp_buf);
-            gelu_inplace(&mut mlp_buf);
-            self.mlp_fc2.forward(&mlp_buf, &mut mlp_out);
-            if let Some(ref ls2) = self.ls2 {
-                ls2.forward(&mut mlp_out);
+            self.norm2.forward(&mut normed2[t * embed_dim..(t + 1) * embed_dim]);
+        }
+        let mut hidden = self.mlp_fc1.forward_batch_alloc(&normed2, seq_len);
+        gelu_inplace(&mut hidden);
+        let mut mlp_out = self.mlp_fc2.forward_batch_alloc(&hidden, seq_len);
+        if let Some(ref ls2) = self.ls2 {
+            for t in 0..seq_len {
+                ls2.forward(&mut mlp_out[t * embed_dim..(t + 1) * embed_dim]);
             }
-
-            for d in 0..embed_dim {
-                token[d] += mlp_out[d];
-            }
+        }
+        for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+            *x += m;
         }
     }
 }
@@ -155,15 +155,12 @@ impl ViTSelfAttention {
         rope_2d: Option<(&RoPE2d, usize, usize, bool)>,
     ) -> Vec<f32> {
         let dim = self.num_heads * self.head_dim;
-
-        // QKV projection
-        let mut qkv_buf = vec![0.0f32; seq_len * dim * 3];
-        for t in 0..seq_len {
-            self.qkv.forward(
-                &input[t * dim..(t + 1) * dim],
-                &mut qkv_buf[t * dim * 3..(t + 1) * dim * 3],
-            );
+        if seq_len == 0 || dim == 0 {
+            return Vec::new();
         }
+
+        // Batched QKV projection: [seq_len, dim] -> [seq_len, 3 * dim]
+        let mut qkv_buf = self.qkv.forward_batch_alloc(input, seq_len);
 
         // Apply 2D RoPE to patch Q & K per head when provided (e.g. EVA-02).
         if let Some((rope, grid_h, grid_w, has_cls)) = rope_2d {
@@ -190,24 +187,28 @@ impl ViTSelfAttention {
         }
 
         let scale = (self.head_dim as f32).powf(-0.5);
+        let qkv_stride = 3 * dim;
+        let hd = self.head_dim;
         let mut attn_output = vec![0.0f32; seq_len * dim];
+        let mut scores = vec![0.0f32; seq_len * seq_len];
 
         for head in 0..self.num_heads {
-            let head_offset = head * self.head_dim;
+            let head_offset = head * hd;
 
-            // Compute attention scores
-            let mut scores = vec![0.0f32; seq_len * seq_len];
-            for qi in 0..seq_len {
-                for ki in 0..seq_len {
-                    let mut dot = 0.0f32;
-                    for d in 0..self.head_dim {
-                        let q = qkv_buf[qi * dim * 3 + head_offset + d];
-                        let k = qkv_buf[ki * dim * 3 + dim + head_offset + d];
-                        dot += q * k;
-                    }
-                    scores[qi * seq_len + ki] = dot * scale;
-                }
-            }
+            // Compute attention scores: Q @ K^T * scale via BLAS SGEMM
+            sgemm_nt(
+                seq_len,
+                seq_len,
+                hd,
+                scale,
+                &qkv_buf[head_offset..],
+                qkv_stride,
+                &qkv_buf[dim + head_offset..],
+                qkv_stride,
+                0.0,
+                &mut scores,
+                seq_len,
+            );
 
             // Softmax
             for qi in 0..seq_len {
@@ -219,35 +220,26 @@ impl ViTSelfAttention {
                     sum += *v;
                 }
                 if sum > 0.0 {
+                    let inv = 1.0 / sum;
                     for v in row.iter_mut() {
-                        *v /= sum;
+                        *v *= inv;
                     }
                 }
             }
 
-            // Weighted sum of V
+            // Cache-friendly weighted sum of V: for qi { for vi { axpy_simd(out_i, v_j, score) } }
             for qi in 0..seq_len {
-                for d in 0..self.head_dim {
-                    let mut sum = 0.0f32;
-                    for vi in 0..seq_len {
-                        let v = qkv_buf[vi * dim * 3 + 2 * dim + head_offset + d];
-                        sum += scores[qi * seq_len + vi] * v;
-                    }
-                    attn_output[qi * dim + head_offset + d] = sum;
+                let out_row = &mut attn_output[qi * dim + head_offset..qi * dim + head_offset + hd];
+                let score_row = &scores[qi * seq_len..(qi + 1) * seq_len];
+                for (vi, &s) in score_row.iter().enumerate() {
+                    let v_base = vi * qkv_stride + 2 * dim + head_offset;
+                    axpy_simd(out_row, &qkv_buf[v_base..v_base + hd], s);
                 }
             }
         }
 
-        // Output projection
-        let mut proj_output = vec![0.0f32; seq_len * dim];
-        for t in 0..seq_len {
-            self.proj.forward(
-                &attn_output[t * dim..(t + 1) * dim],
-                &mut proj_output[t * dim..(t + 1) * dim],
-            );
-        }
-
-        proj_output
+        // Batched output projection: [seq_len, dim] -> [seq_len, dim]
+        self.proj.forward_batch_alloc(&attn_output, seq_len)
     }
 }
 
@@ -414,6 +406,164 @@ impl ViTModel {
                 mean
             }
         }
+    }
+
+    /// Run a dense forward pass and record per-block activations for calibrating
+    /// a [`crate::sparse::predictor_store::VisionPredictorStore`].
+    ///
+    /// Records pre-attention normalized inputs (`norm1(x)`), post-attention
+    /// normalized inputs (`norm2(x_post_attn)`), post-GELU MLP activations
+    /// weighted by `||W_fc2[:, n]||_2`, and per-head attention outputs weighted
+    /// by each head's projection Frobenius norm.
+    #[cfg(feature = "sparse")]
+    pub fn record_block_activations(
+        &self,
+        image: &[f32],
+    ) -> Vec<crate::sparse::calibrate::BlockActivations> {
+        use crate::sparse::calibrate::BlockActivations;
+
+        let embed_dim = self.config.embed_dim;
+        let image_size = self.config.image_size;
+
+        let patch_tokens = self.patch_embed.forward(image, image_size, image_size);
+        let num_patches = patch_tokens.len() / embed_dim;
+
+        let (mut tokens, seq_len) = if self.pool_type == PoolType::Cls {
+            let seq_len = 1 + num_patches;
+            let mut tokens = vec![0.0f32; seq_len * embed_dim];
+            tokens[..embed_dim].copy_from_slice(&self.cls_token);
+            tokens[embed_dim..].copy_from_slice(&patch_tokens);
+            (tokens, seq_len)
+        } else {
+            (patch_tokens, num_patches)
+        };
+
+        for (t, p) in tokens.iter_mut().zip(self.pos_embed.iter()) {
+            *t += p;
+        }
+
+        let mut records = Vec::with_capacity(self.blocks.len());
+
+        for block in &self.blocks {
+            // 1. Pre-attention LayerNorm
+            let mut normed1 = tokens.clone();
+            for t in 0..seq_len {
+                block.norm1.forward(&mut normed1[t * embed_dim..(t + 1) * embed_dim]);
+            }
+
+            // 2. Dense self-attention while recording per-head outputs [num_heads, seq_len, head_dim]
+            let num_heads = block.attn.num_heads;
+            let hd = block.attn.head_dim;
+            let qkv_stride = 3 * embed_dim;
+            let scale = (hd as f32).powf(-0.5);
+
+            let qkv_buf = block.attn.qkv.forward_batch_alloc(&normed1, seq_len);
+            let mut attn_concat = vec![0.0f32; seq_len * embed_dim];
+            let mut attn_head_outputs = vec![0.0f32; num_heads * seq_len * hd];
+            let mut scores = vec![0.0f32; seq_len * seq_len];
+
+            for head in 0..num_heads {
+                let head_offset = head * hd;
+                sgemm_nt(
+                    seq_len,
+                    seq_len,
+                    hd,
+                    scale,
+                    &qkv_buf[head_offset..],
+                    qkv_stride,
+                    &qkv_buf[embed_dim + head_offset..],
+                    qkv_stride,
+                    0.0,
+                    &mut scores,
+                    seq_len,
+                );
+                for qi in 0..seq_len {
+                    let row = &mut scores[qi * seq_len..(qi + 1) * seq_len];
+                    let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum = 0.0f32;
+                    for v in row.iter_mut() {
+                        *v = (*v - max).exp();
+                        sum += *v;
+                    }
+                    if sum > 0.0 {
+                        let inv = 1.0 / sum;
+                        for v in row.iter_mut() {
+                            *v *= inv;
+                        }
+                    }
+                }
+                let head_rec_base = head * seq_len * hd;
+                for qi in 0..seq_len {
+                    let out_row =
+                        &mut attn_concat[qi * embed_dim + head_offset..qi * embed_dim + head_offset + hd];
+                    let score_row = &scores[qi * seq_len..(qi + 1) * seq_len];
+                    for (vi, &s) in score_row.iter().enumerate() {
+                        let v_base = vi * qkv_stride + 2 * embed_dim + head_offset;
+                        axpy_simd(out_row, &qkv_buf[v_base..v_base + hd], s);
+                    }
+                    attn_head_outputs[head_rec_base + qi * hd..head_rec_base + (qi + 1) * hd]
+                        .copy_from_slice(out_row);
+                }
+            }
+
+            let proj_col_norms = block.attn.proj.weights.col_l2_norms();
+            let attn_head_proj_norms: Vec<f32> = (0..num_heads)
+                .map(|h| {
+                    proj_col_norms[h * hd..(h + 1) * hd]
+                        .iter()
+                        .map(|&n| n * n)
+                        .sum::<f32>()
+                        .sqrt()
+                })
+                .collect();
+
+            let mut attn_out = block.attn.proj.forward_batch_alloc(&attn_concat, seq_len);
+            if let Some(ref ls1) = block.ls1 {
+                for t in 0..seq_len {
+                    ls1.forward(&mut attn_out[t * embed_dim..(t + 1) * embed_dim]);
+                }
+            }
+            for (x, a) in tokens.iter_mut().zip(attn_out.iter()) {
+                *x += a;
+            }
+
+            // 3. Post-attention LayerNorm (input to MLP and MLP predictor)
+            let mut normed2 = tokens.clone();
+            for t in 0..seq_len {
+                block.norm2.forward(&mut normed2[t * embed_dim..(t + 1) * embed_dim]);
+            }
+
+            // 4. MLP: record post-GELU activations & fc2 column L2 norms
+            let mlp_hidden = block.mlp_fc1.out_features();
+            let mut post_gelu = block.mlp_fc1.forward_batch_alloc(&normed2, seq_len);
+            gelu_inplace(&mut post_gelu);
+            let mlp_down_col_norms = block.mlp_fc2.weights.col_l2_norms();
+
+            let mut mlp_out = block.mlp_fc2.forward_batch_alloc(&post_gelu, seq_len);
+            if let Some(ref ls2) = block.ls2 {
+                for t in 0..seq_len {
+                    ls2.forward(&mut mlp_out[t * embed_dim..(t + 1) * embed_dim]);
+                }
+            }
+            for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+                *x += m;
+            }
+
+            records.push(BlockActivations {
+                input: normed1,
+                mlp_input: normed2,
+                mlp_post_activation: post_gelu,
+                mlp_down_col_norms,
+                attn_head_outputs,
+                attn_head_proj_norms,
+                dim: embed_dim,
+                mlp_hidden,
+                num_heads,
+                seq_len,
+            });
+        }
+
+        records
     }
 }
 

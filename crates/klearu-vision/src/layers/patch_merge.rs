@@ -48,13 +48,13 @@ impl PatchMerge {
             }
         }
 
-        // LayerNorm → Linear reduction
-        let mut output = vec![0.0f32; num_out * out_dim];
+        // LayerNorm → batched Linear reduction
         for t in 0..num_out {
             let token = &mut merged[t * merged_dim..(t + 1) * merged_dim];
             self.norm.forward(token);
-            self.reduction.forward(token, &mut output[t * out_dim..(t + 1) * out_dim]);
         }
+        let mut output = vec![0.0f32; num_out * out_dim];
+        self.reduction.forward_batch(&merged, num_out, &mut output);
 
         output
     }

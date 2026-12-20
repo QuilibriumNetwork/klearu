@@ -30,7 +30,7 @@ use klearu_image::flow::backward::{
 use klearu_image::flow::checkpoint::{
     load_flow_with_optimizer, save_flow_with_optimizer, FlowDataset,
 };
-use klearu_image::flow::model::{FlowConfig, FlowImageTransformer};
+use klearu_image::flow::model::{ExoticMlpType, FlowConfig, FlowImageTransformer};
 use klearu_image::flow::optim::{FlowAdamW, FlowAdamWConfig, FlowEma, FlowGradients};
 use klearu_image::optim::LrSchedule;
 
@@ -51,6 +51,15 @@ struct Args {
     latent_w: Option<usize>,
     latent_channels: Option<usize>,
     text_dim: Option<usize>,
+    mlp_type: String,
+    etf_bases: usize,
+    etf_topk: usize,
+    symplectic_layers: usize,
+    symplectic_dt: f32,
+    cayley_rank: usize,
+    ldr_rank: usize,
+    wy_rank: usize,
+    tropical_topk: usize,
     batch_size: usize,
     accumulate: usize,
     steps: u64,
@@ -89,6 +98,15 @@ fn parse_args() -> Result<Args, String> {
         latent_w: None,
         latent_channels: None,
         text_dim: None,
+        mlp_type: "swiglu".into(),
+        etf_bases: 8,
+        etf_topk: 0,
+        symplectic_layers: 4,
+        symplectic_dt: 0.25,
+        cayley_rank: 0,
+        ldr_rank: 0,
+        wy_rank: 0,
+        tropical_topk: 0,
         batch_size: 4,
         accumulate: 1,
         steps: 1000,
@@ -133,6 +151,15 @@ fn parse_args() -> Result<Args, String> {
             "--latent-w" => a.latent_w = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--latent-channels" => a.latent_channels = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--text-dim" => a.text_dim = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
+            "--mlp-type" => a.mlp_type = next(&mut i)?,
+            "--etf-bases" => a.etf_bases = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--etf-topk" => a.etf_topk = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--symplectic-layers" => a.symplectic_layers = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--symplectic-dt" => a.symplectic_dt = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--cayley-rank" => a.cayley_rank = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--ldr-rank" => a.ldr_rank = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--wy-rank" => a.wy_rank = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
+            "--tropical-topk" => a.tropical_topk = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--batch-size" => a.batch_size = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--accumulate" => a.accumulate = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--steps" => a.steps = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
@@ -174,6 +201,15 @@ fn print_help() {
     eprintln!("  --validation FILE        optional validation FlowDataset .safetensors");
     eprintln!("  --synthetic N            generate synthetic N-example 4-class dataset");
     eprintln!("  --preset NAME            pilot | medium | baseline (default: pilot)");
+    eprintln!("  --mlp-type NAME          swiglu | etf | symplectic (default: swiglu)");
+    eprintln!("  --etf-bases N            orthonormal MUB bases for --mlp-type etf (default: 8)");
+    eprintln!("  --etf-topk N             top-k active atoms cap for --mlp-type etf (default: 0 = dense)");
+    eprintln!("  --symplectic-layers N    leapfrog layers per block for symplectic MLP (default: 4)");
+    eprintln!("  --symplectic-dt F        leapfrog step size dt for symplectic MLP (default: 0.25)");
+    eprintln!("  --cayley-rank N          non-Abelian SO(d) Cayley rotor half-rank (default: 0 = off)");
+    eprintln!("  --ldr-rank N             LDR FFT attention o_proj displacement rank (default: 0 = dense)");
+    eprintln!("  --wy-rank N              Compact WY outlier preconditioner rank (default: 0 = off)");
+    eprintln!("  --tropical-topk N        tropical (max,+) attention candidate top-k (default: 0 = dense)");
     eprintln!("  --batch-size N           microbatch size (default: 4)");
     eprintln!("  --accumulate N           microbatches per optimizer step (default: 1)");
     eprintln!("  --steps N                total optimizer steps (default: 1000)");
@@ -227,6 +263,26 @@ fn build_config(args: &Args) -> ImgResult<FlowConfig> {
     if let Some(v) = args.text_dim {
         cfg.text_dim = v;
     }
+    cfg.mlp_type = match args.mlp_type.as_str() {
+        "swiglu" => ExoticMlpType::SwiGlu,
+        "etf" => ExoticMlpType::ZeroWeightEtf {
+            num_bases: args.etf_bases,
+            top_k: args.etf_topk,
+        },
+        "symplectic" => ExoticMlpType::Symplectic {
+            num_layers: args.symplectic_layers,
+            dt: args.symplectic_dt,
+        },
+        other => {
+            return Err(ImageGenError::Config(format!(
+                "unknown --mlp-type {other:?} (expected swiglu|etf|symplectic)"
+            )))
+        }
+    };
+    cfg.cayley_rotor_rank = args.cayley_rank;
+    cfg.ldr_proj_rank = args.ldr_rank;
+    cfg.wy_precond_rank = args.wy_rank;
+    cfg.tropical_attn_topk = args.tropical_topk;
     cfg.validate()?;
     Ok(cfg)
 }
@@ -381,12 +437,17 @@ fn run(args: Args) -> ImgResult<()> {
     };
 
     eprintln!(
-        "[flow_train] model: {:.2}M params | {}L x {}d x {}H (dh={}) | latent {}x{}x{} (p={}) | examples={} | eff_batch={}",
+        "[flow_train] model: {:.2}M params | {}L x {}d x {}H (dh={}) | mlp={:?} cayley={} ldr={} wy={} tropical={} | latent {}x{}x{} (p={}) | examples={} | eff_batch={}",
         model.param_count() as f64 / 1e6,
         model.config.num_layers,
         model.config.hidden_size,
         model.config.num_heads,
         model.config.head_dim(),
+        model.config.mlp_type,
+        model.config.cayley_rotor_rank,
+        model.config.ldr_proj_rank,
+        model.config.wy_precond_rank,
+        model.config.tropical_attn_topk,
         model.config.latent_channels,
         model.config.latent_h,
         model.config.latent_w,

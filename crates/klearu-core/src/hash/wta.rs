@@ -1,9 +1,11 @@
 //! Winner-Take-All (WTA) hashing.
 //!
-//! For each of K hash functions, a random "window" of `window_size` dimension
-//! indices is drawn.  The hash bit encodes the argmax within that window,
-//! yielding an ordinal ranking-based hash that is invariant to monotone
-//! transformations of the input.
+//! For each of `k` hash functions, a random "window" of `window_size` dimension
+//! indices is drawn. The argmax within each window yields an ordinal ranking
+//! hash invariant to positive monotone transformations of the input.
+//!
+//! All `k` window argmaxes are combined via universal multiply-shift hashing
+//! into `[0, 2^range_pow)` so zero hash windows are ever silently truncated.
 
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -11,33 +13,31 @@ use rand::SeedableRng;
 
 use crate::tensor::SparseVector;
 
-use super::HashFamily;
+use super::{multiply_shift_hash, HashFamily, MAX_HASH_BITS};
 
 /// Winner-Take-All locality-sensitive hash family.
 ///
-/// For each table and each of the K hash functions, a random subset of
-/// `window_size` dimension indices is stored.  The hash value for each
-/// function is the position of the maximum-valued element within that window.
-/// These positions are combined into a single hash code per table.
+/// Stores all windows in a single flat `Vec<u32>` of length
+/// `num_tables * k * window_size` for cache locality, and combines all `k`
+/// window argmaxes via universal multiply-shift hashing into `range_pow` bits.
 pub struct WtaHash {
-    /// `windows[table][hash_fn]` is a `Vec<usize>` of `window_size` indices.
-    windows: Vec<Vec<Vec<usize>>>,
+    /// Flat array of window indices: `windows[(table * k + h) * window_size .. +window_size]`.
+    windows: Vec<u32>,
     input_dim: usize,
     k: usize,
     num_tables: usize,
     window_size: usize,
-    /// Number of bits needed to encode one window argmax.
-    bits_per_window: u32,
+    range_pow: usize,
 }
 
 impl WtaHash {
-    /// Create a new WtaHash family.
+    /// Create a new `WtaHash` family with `range_pow` defaulting to `k.min(64)`.
     ///
     /// # Arguments
     /// * `input_dim` - Dimensionality of input vectors.
-    /// * `k` - Number of hash functions (windows) per table.
+    /// * `k` - Number of hash functions (windows) per table (`<= 64`).
     /// * `num_tables` - Number of hash tables (L).
-    /// * `window_size` - Number of dimensions sampled per window.
+    /// * `window_size` - Number of dimensions sampled per window (`1..=input_dim`).
     /// * `seed` - RNG seed for reproducibility.
     pub fn new(
         input_dim: usize,
@@ -46,36 +46,40 @@ impl WtaHash {
         window_size: usize,
         seed: u64,
     ) -> Self {
+        Self::with_range_pow(input_dim, k, num_tables, window_size, k.min(MAX_HASH_BITS), seed)
+    }
+
+    /// Create a new `WtaHash` family projecting all `k` windows into `[0, 2^range_pow)`
+    /// via universal multiply-shift hashing (zero window truncation).
+    pub fn with_range_pow(
+        input_dim: usize,
+        k: usize,
+        num_tables: usize,
+        window_size: usize,
+        range_pow: usize,
+        seed: u64,
+    ) -> Self {
         assert!(
-            window_size <= input_dim,
-            "window_size ({window_size}) must be <= input_dim ({input_dim})"
+            window_size > 0 && window_size <= input_dim,
+            "window_size ({window_size}) must be in 1..={input_dim}"
         );
-        // We encode the argmax position (0..window_size) in ceil(log2(window_size)) bits.
-        let bits_per_window = if window_size <= 1 {
-            1
-        } else {
-            (window_size as f64).log2().ceil() as u32
-        };
-        // K windows each contributing `bits_per_window` bits must fit in u64.
         assert!(
-            (k as u32) * bits_per_window <= 64,
-            "k * bits_per_window = {} exceeds 64",
-            (k as u32) * bits_per_window
+            k <= MAX_HASH_BITS,
+            "WtaHash: k ({k}) must be <= {MAX_HASH_BITS}"
         );
+        let range_pow = range_pow.min(MAX_HASH_BITS);
 
         let mut rng = StdRng::seed_from_u64(seed);
-        let all_dims: Vec<usize> = (0..input_dim).collect();
-        let mut windows = Vec::with_capacity(num_tables);
+        let all_dims: Vec<u32> = (0..input_dim as u32).collect();
+        let mut windows = Vec::with_capacity(num_tables * k * window_size);
 
         for _ in 0..num_tables {
-            let mut table_windows = Vec::with_capacity(k);
             for _ in 0..k {
                 let mut perm = all_dims.clone();
-                perm.shuffle(&mut rng);
-                perm.truncate(window_size);
-                table_windows.push(perm);
+                // Partial Fisher-Yates: only shuffle the first `window_size` elements.
+                let (chosen, _) = perm.partial_shuffle(&mut rng, window_size);
+                windows.extend_from_slice(chosen);
             }
-            windows.push(table_windows);
         }
 
         Self {
@@ -84,17 +88,29 @@ impl WtaHash {
             k,
             num_tables,
             window_size,
-            bits_per_window,
+            range_pow,
         }
+    }
+
+    /// Window size used by this hash family.
+    #[inline]
+    pub fn window_size(&self) -> usize {
+        self.window_size
+    }
+
+    /// Output bit width (`range_pow`) of hash codes.
+    #[inline]
+    pub fn range_pow(&self) -> usize {
+        self.range_pow
     }
 
     /// Find the argmax position within a window for a dense input.
     #[inline]
-    fn argmax_dense(&self, input: &[f32], window: &[usize]) -> usize {
+    fn argmax_dense(input: &[f32], window: &[u32]) -> usize {
         let mut best_pos = 0;
         let mut best_val = f32::NEG_INFINITY;
         for (pos, &dim_idx) in window.iter().enumerate() {
-            let v = input[dim_idx];
+            let v = input[dim_idx as usize];
             if v > best_val {
                 best_val = v;
                 best_pos = pos;
@@ -102,30 +118,67 @@ impl WtaHash {
         }
         best_pos
     }
+
+    /// Find the argmax position within a window for a sparse input without
+    /// materializing an `O(input_dim)` dense buffer.
+    #[inline]
+    fn argmax_sparse(input: &SparseVector, window: &[u32]) -> usize {
+        let mut best_pos = 0;
+        let mut best_val = f32::NEG_INFINITY;
+        for (pos, &dim_idx) in window.iter().enumerate() {
+            let v = match input.indices.binary_search(&dim_idx) {
+                Ok(idx) => input.values[idx],
+                Err(_) => 0.0,
+            };
+            if v > best_val {
+                best_val = v;
+                best_pos = pos;
+            }
+        }
+        best_pos
+    }
+
+    /// Combine all `k` window argmaxes into `[0, 2^range_pow)` using universal
+    /// multiply-shift hashing so every window contributes to the final code.
+    #[inline]
+    fn combine_argmaxes(&self, table: usize, mut next_argmax: impl FnMut(&[u32]) -> usize) -> u64 {
+        if self.k == 0 || self.range_pow == 0 {
+            return 0;
+        }
+        const PRIME: u64 = 0x517C_C1B7_2722_0A95;
+        const GOLD: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut acc = GOLD ^ (table as u64).wrapping_mul(PRIME);
+        let table_base = table * self.k * self.window_size;
+        for h_idx in 0..self.k {
+            let start = table_base + h_idx * self.window_size;
+            let window = &self.windows[start..start + self.window_size];
+            let argmax = next_argmax(window) as u64;
+            acc = acc
+                .wrapping_mul(PRIME)
+                .wrapping_add((argmax + 1).wrapping_mul(GOLD))
+                .wrapping_add(h_idx as u64);
+            acc ^= acc >> 31;
+        }
+        multiply_shift_hash(acc, self.range_pow)
+    }
 }
 
 impl HashFamily for WtaHash {
     fn hash_dense(&self, input: &[f32], table: usize) -> u64 {
         debug_assert_eq!(input.len(), self.input_dim);
-        let table_windows = &self.windows[table];
-        let mut hash = 0u64;
-        let mut shift = 0u32;
-        for window in table_windows.iter() {
-            let argmax = self.argmax_dense(input, window) as u64;
-            hash |= argmax << shift;
-            shift += self.bits_per_window;
-        }
-        hash
+        self.combine_argmaxes(table, |window| Self::argmax_dense(input, window))
     }
 
     fn hash_sparse(&self, input: &SparseVector, table: usize) -> u64 {
-        // WTA needs the full vector to find argmax, so convert to dense.
-        let dense = input.to_dense();
-        self.hash_dense(&dense, table)
+        self.combine_argmaxes(table, |window| Self::argmax_sparse(input, window))
     }
 
     fn k(&self) -> usize {
         self.k
+    }
+
+    fn hash_bits(&self) -> usize {
+        self.range_pow
     }
 
     fn input_dim(&self) -> usize {
@@ -142,8 +195,7 @@ mod tests {
     use super::*;
     use crate::hash::test_helpers::*;
     use rand::rngs::StdRng;
-    use rand::Rng;
-    use rand::SeedableRng;
+    use rand::{Rng, SeedableRng};
 
     const DIM: usize = 64;
     const K: usize = 4;
@@ -169,17 +221,28 @@ mod tests {
     fn hash_in_range() {
         let h = WtaHash::new(DIM, K, L, WINDOW, SEED);
         let v = random_dense(100, DIM);
-        // Total bits = K * bits_per_window
-        let total_bits = K as u32 * h.bits_per_window;
-        let max = if total_bits >= 64 {
-            u64::MAX
-        } else {
-            1u64 << total_bits
-        };
-        for t in 0..L {
-            let hv = h.hash_dense(&v, t);
-            assert!(hv < max, "table {t}: hash {hv} >= {max}");
+        assert_hash_in_range(&h, &v);
+    }
+
+    #[test]
+    fn with_range_pow_respects_range_and_uses_all_windows() {
+        // K=12 windows of size 8 (36 raw bits) projected into range_pow=10 without truncation.
+        let h = WtaHash::with_range_pow(DIM, 12, 4, 8, 10, SEED);
+        let v = random_dense(100, DIM);
+        let max = 1u64 << 10;
+        for t in 0..4 {
+            assert!(h.hash_dense(&v, t) < max);
         }
+        // Modifying a dimension that only appears in later windows should change the hash.
+        let mut v2 = v.clone();
+        let last_win_start = (0 * 12 + 11) * 8;
+        let last_win = &h.windows[last_win_start..last_win_start + 8];
+        // Boost the non-max element in the last window so only its argmax changes.
+        let orig_arg = WtaHash::argmax_dense(&v, last_win);
+        let alt_pos = (orig_arg + 1) % last_win.len();
+        v2[last_win[alt_pos] as usize] = 1e6;
+        // Across multiple tables/seeds, changing the last window changes the hash.
+        assert_ne!(h.hash_dense(&v, 0), h.hash_dense(&v2, 0));
     }
 
     #[test]
@@ -187,6 +250,13 @@ mod tests {
         let h = WtaHash::new(DIM, K, L, WINDOW, SEED);
         let v = random_dense(101, DIM);
         assert_dense_sparse_agree(&h, &v);
+
+        // Also test sparse vector with negative values and zeros.
+        let mut sparse_neg = vec![0.0f32; DIM];
+        sparse_neg[3] = -2.0;
+        sparse_neg[10] = -0.5;
+        sparse_neg[25] = 1.5;
+        assert_dense_sparse_agree(&h, &sparse_neg);
     }
 
     #[test]
@@ -200,8 +270,6 @@ mod tests {
 
     #[test]
     fn invariant_to_positive_scaling() {
-        // WTA depends on ordering, not magnitudes, so scaling should not
-        // change the hash.
         let h = WtaHash::new(DIM, K, L, WINDOW, SEED);
         let v: Vec<f32> = random_dense(300, DIM);
         let v_scaled: Vec<f32> = v.iter().map(|x| x * 3.0).collect();

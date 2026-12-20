@@ -12,5 +12,13 @@
 //!   access patterns.
 
 pub mod bf16;
+pub mod blas;
+pub mod e8;
+pub mod etf;
+pub mod gpu;
+pub mod ldr;
+pub mod leech;
 pub mod memory;
 pub mod simd;
+pub mod tropical;
+pub mod wy;

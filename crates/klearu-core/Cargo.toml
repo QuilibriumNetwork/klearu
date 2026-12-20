@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+klearu-accel = { workspace = true }
 ndarray = { workspace = true }
 rayon = { workspace = true }
 rand = { workspace = true }

@@ -14,6 +14,10 @@ cli = ["dep:image", "klearu-diffusion/image-io"]
 accelerate = ["klearu-diffusion/accelerate"]
 # Metal residence for GPU inference.
 metal = ["klearu-diffusion/metal"]
+# NVIDIA CUDA Driver API + NVRTC exotic GPU backend.
+cuda = ["klearu-accel/cuda", "klearu-diffusion/cuda"]
+# AMD ROCm HIP Runtime + HIPRTC exotic GPU backend.
+hip = ["klearu-accel/hip", "klearu-diffusion/hip"]
 
 [dependencies]
 klearu-core = { workspace = true }

@@ -1,7 +1,7 @@
 mod index;
 mod maintenance;
 
-pub use index::{create_lsh_index, LshIndex, LshIndexTrait};
+pub use index::{create_lsh_index, LshIndex, LshIndexTrait, MAX_RANGE_POW};
 pub use maintenance::RebuildScheduler;
 
 use crate::bucket::NeuronId;

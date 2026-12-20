@@ -1,13 +1,16 @@
+use std::collections::HashMap;
+
+use klearu_accel::simd::dense_dot_dense_simd;
 use klearu_core::bucket::NeuronId;
 use klearu_core::lsh::LshIndexTrait;
 
 /// Sparse inference engine that uses LSH at inference time.
-/// Unlike training SLIDE which always uses LSH, vanilla SLIDE
-/// disables LSH at inference. BOLT re-enables it with potentially
-/// different sparsity settings.
+///
+/// Unlike vanilla SLIDE which disables LSH at inference, BOLT re-enables it
+/// with an optional `sparsity_multiplier` on the candidate budget.
 pub struct SparseInferenceEngine {
     /// Multiplier on number of active neurons compared to training.
-    /// >1.0 means evaluate more neurons at inference for better accuracy.
+    /// `> 1.0` evaluates more neurons at inference for higher accuracy.
     sparsity_multiplier: f32,
 }
 
@@ -21,14 +24,123 @@ impl SparseInferenceEngine {
         self.sparsity_multiplier
     }
 
-    /// Perform sparse inference on a single input.
-    /// Returns (active_neuron_ids, activations) pairs sorted by neuron ID.
+    /// Compute effective top-k budget, clamping `>= 1` whenever `base_top_k > 0`
+    /// and `sparsity_multiplier > 0.0`.
+    #[inline]
+    fn effective_k(&self, base_top_k: usize) -> usize {
+        if base_top_k == 0 || self.sparsity_multiplier <= 0.0 {
+            return 0;
+        }
+        ((base_top_k as f32 * self.sparsity_multiplier).round() as usize).max(1)
+    }
+
+    /// Select the top `k` candidates using `O(C)` quickselect with deterministic
+    /// `(count desc, neuron_id asc)` tie-breaking.
+    fn select_candidates(&self, input: &[f32], lsh_index: &dyn LshIndexTrait, k: usize) -> Vec<NeuronId> {
+        if k == 0 {
+            return Vec::new();
+        }
+        let candidates = lsh_index.query_with_counts(input);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let mut pairs: Vec<(NeuronId, u32)> = candidates
+            .into_iter()
+            .map(|c| (c.neuron_id, c.count))
+            .collect();
+
+        let cmp = |a: &(NeuronId, u32), b: &(NeuronId, u32)| {
+            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        };
+
+        if pairs.len() > k {
+            pairs.select_nth_unstable_by(k - 1, cmp);
+            pairs.truncate(k);
+        }
+
+        let mut ids: Vec<NeuronId> = pairs.into_iter().map(|(id, _)| id).collect();
+        // Sort ascending by NeuronId as documented.
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Fast `O(1)` slice-indexed sparse inference with ReLU activation.
     ///
-    /// `input`: the input feature vector.
-    /// `lsh_index`: the LSH index to query for candidate neurons.
-    /// `weights`: (neuron_id, weight_vector) pairs for neurons in this layer.
-    /// `biases`: (neuron_id, bias) pairs for neurons in this layer.
-    /// `base_top_k`: the base number of neurons to select (before multiplier).
+    /// - `weights`: contiguous row-major `[num_neurons * dim]` weight buffer.
+    /// - `biases`: contiguous `[num_neurons]` bias slice (missing entries default to `0.0`).
+    /// - `dim`: input dimensionality (`input.len()`).
+    ///
+    /// Returns `(neuron_id, activation)` pairs sorted by `NeuronId` ascending.
+    pub fn infer_indexed(
+        &self,
+        input: &[f32],
+        lsh_index: &dyn LshIndexTrait,
+        weights: &[f32],
+        biases: &[f32],
+        dim: usize,
+        base_top_k: usize,
+    ) -> Vec<(NeuronId, f32)> {
+        self.infer_indexed_impl(input, lsh_index, weights, biases, dim, base_top_k, true)
+    }
+
+    /// Fast `O(1)` slice-indexed sparse inference returning raw pre-activations (no ReLU).
+    ///
+    /// Returns `(neuron_id, pre_activation)` pairs sorted by `NeuronId` ascending.
+    pub fn infer_linear_indexed(
+        &self,
+        input: &[f32],
+        lsh_index: &dyn LshIndexTrait,
+        weights: &[f32],
+        biases: &[f32],
+        dim: usize,
+        base_top_k: usize,
+    ) -> Vec<(NeuronId, f32)> {
+        self.infer_indexed_impl(input, lsh_index, weights, biases, dim, base_top_k, false)
+    }
+
+    fn infer_indexed_impl(
+        &self,
+        input: &[f32],
+        lsh_index: &dyn LshIndexTrait,
+        weights: &[f32],
+        biases: &[f32],
+        dim: usize,
+        base_top_k: usize,
+        apply_relu: bool,
+    ) -> Vec<(NeuronId, f32)> {
+        if dim == 0 || input.len() != dim {
+            return Vec::new();
+        }
+        let num_neurons = weights.len() / dim;
+        if num_neurons == 0 {
+            return Vec::new();
+        }
+
+        let eff_k = self.effective_k(base_top_k);
+        let selected_ids = self.select_candidates(input, lsh_index, eff_k);
+
+        let mut results = Vec::with_capacity(selected_ids.len());
+        for neuron_id in selected_ids {
+            let idx = neuron_id as usize;
+            if idx >= num_neurons {
+                continue;
+            }
+            let row = &weights[idx * dim..(idx + 1) * dim];
+            let bias = biases.get(idx).copied().unwrap_or(0.0);
+            let pre = dense_dot_dense_simd(input, row) + bias;
+            let act = if apply_relu { pre.max(0.0) } else { pre };
+            results.push((neuron_id, act));
+        }
+        results
+    }
+
+    /// Perform sparse inference on a single input with ReLU activation.
+    ///
+    /// Uses `O(1)` direct indexing when `weights`/`biases` are dense-ordered by
+    /// `NeuronId` and falls back to a lazily built `HashMap` (never `O(k * N)`
+    /// linear `.find()`). Returns `(neuron_id, activation)` sorted by `NeuronId`
+    /// ascending.
     pub fn infer(
         &self,
         input: &[f32],
@@ -37,39 +149,11 @@ impl SparseInferenceEngine {
         biases: &[(NeuronId, f32)],
         base_top_k: usize,
     ) -> Vec<(NeuronId, f32)> {
-        let effective_k = (base_top_k as f32 * self.sparsity_multiplier) as usize;
-
-        // Query the LSH index -- returns candidates with match counts
-        let candidates = lsh_index.query(input);
-
-        // Sort by hit count descending, take top effective_k
-        let mut sorted_candidates: Vec<(NeuronId, u32)> = candidates
-            .iter()
-            .map(|c| (c.neuron_id, c.count))
-            .collect();
-        sorted_candidates.sort_by(|a, b| b.1.cmp(&a.1));
-        sorted_candidates.truncate(effective_k);
-
-        // Compute activations for selected neurons
-        let mut results = Vec::with_capacity(sorted_candidates.len());
-        for (neuron_id, _count) in &sorted_candidates {
-            if let Some((_, w)) = weights.iter().find(|(id, _)| id == neuron_id) {
-                let bias = biases
-                    .iter()
-                    .find(|(id, _)| id == neuron_id)
-                    .map(|(_, b)| *b)
-                    .unwrap_or(0.0);
-                let activation: f32 =
-                    input.iter().zip(w.iter()).map(|(a, b)| a * b).sum::<f32>() + bias;
-                let activation = activation.max(0.0); // ReLU
-                results.push((*neuron_id, activation));
-            }
-        }
-
-        results
+        self.infer_pairs_impl(input, lsh_index, weights, biases, base_top_k, true)
     }
 
-    /// Perform sparse inference returning raw pre-activation values (no ReLU).
+    /// Perform sparse inference returning raw pre-activation values (no ReLU),
+    /// sorted by `NeuronId` ascending.
     pub fn infer_linear(
         &self,
         input: &[f32],
@@ -78,30 +162,67 @@ impl SparseInferenceEngine {
         biases: &[(NeuronId, f32)],
         base_top_k: usize,
     ) -> Vec<(NeuronId, f32)> {
-        let effective_k = (base_top_k as f32 * self.sparsity_multiplier) as usize;
+        self.infer_pairs_impl(input, lsh_index, weights, biases, base_top_k, false)
+    }
 
-        let candidates = lsh_index.query(input);
-        let mut sorted_candidates: Vec<(NeuronId, u32)> = candidates
-            .iter()
-            .map(|c| (c.neuron_id, c.count))
-            .collect();
-        sorted_candidates.sort_by(|a, b| b.1.cmp(&a.1));
-        sorted_candidates.truncate(effective_k);
-
-        let mut results = Vec::with_capacity(sorted_candidates.len());
-        for (neuron_id, _count) in &sorted_candidates {
-            if let Some((_, w)) = weights.iter().find(|(id, _)| id == neuron_id) {
-                let bias = biases
-                    .iter()
-                    .find(|(id, _)| id == neuron_id)
-                    .map(|(_, b)| *b)
-                    .unwrap_or(0.0);
-                let activation: f32 =
-                    input.iter().zip(w.iter()).map(|(a, b)| a * b).sum::<f32>() + bias;
-                results.push((*neuron_id, activation));
-            }
+    fn infer_pairs_impl(
+        &self,
+        input: &[f32],
+        lsh_index: &dyn LshIndexTrait,
+        weights: &[(NeuronId, Vec<f32>)],
+        biases: &[(NeuronId, f32)],
+        base_top_k: usize,
+        apply_relu: bool,
+    ) -> Vec<(NeuronId, f32)> {
+        let eff_k = self.effective_k(base_top_k);
+        let selected_ids = self.select_candidates(input, lsh_index, eff_k);
+        if selected_ids.is_empty() || weights.is_empty() {
+            return Vec::new();
         }
 
+        // Lazy O(1) lookup maps constructed ONLY if direct indexing misses (sparse/reordered IDs).
+        let mut weight_map: Option<HashMap<NeuronId, &[f32]>> = None;
+        let mut bias_map: Option<HashMap<NeuronId, f32>> = None;
+
+        let mut results = Vec::with_capacity(selected_ids.len());
+        for neuron_id in selected_ids {
+            let idx = neuron_id as usize;
+
+            // O(1) direct check first, then O(1) lazy map lookup.
+            let w_opt: Option<&[f32]> = match weights.get(idx) {
+                Some((id, w)) if *id == neuron_id => Some(w.as_slice()),
+                _ => {
+                    let map = weight_map.get_or_insert_with(|| {
+                        weights
+                            .iter()
+                            .map(|(id, w)| (*id, w.as_slice()))
+                            .collect()
+                    });
+                    map.get(&neuron_id).copied()
+                }
+            };
+
+            let Some(w) = w_opt else {
+                continue;
+            };
+
+            let bias = match biases.get(idx) {
+                Some((id, b)) if *id == neuron_id => *b,
+                _ if biases.is_empty() => 0.0,
+                _ => {
+                    let map = bias_map.get_or_insert_with(|| {
+                        biases.iter().copied().collect()
+                    });
+                    map.get(&neuron_id).copied().unwrap_or(0.0)
+                }
+            };
+
+            let pre = dense_dot_dense_simd(input, w) + bias;
+            let act = if apply_relu { pre.max(0.0) } else { pre };
+            results.push((neuron_id, act));
+        }
+
+        // `selected_ids` is already sorted ascending, so `results` is sorted by NeuronId ascending.
         results
     }
 }
@@ -112,10 +233,7 @@ mod tests {
     use klearu_core::config::{BucketType, HashFunctionType, LshConfig};
     use klearu_core::lsh::create_lsh_index;
 
-    fn make_test_index(
-        neurons: &[(NeuronId, Vec<f32>)],
-        dim: usize,
-    ) -> Box<dyn LshIndexTrait> {
+    fn make_test_index(neurons: &[(NeuronId, Vec<f32>)], dim: usize) -> Box<dyn LshIndexTrait> {
         let config = LshConfig {
             hash_function: HashFunctionType::SimHash,
             bucket_type: BucketType::Fifo,
@@ -134,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sparse_inference_basic() {
+    fn test_sparse_inference_basic_and_sorted_ascending() {
         let dim = 4;
         let neurons: Vec<(NeuronId, Vec<f32>)> = vec![
             (0, vec![1.0, 0.0, 0.0, 0.0]),
@@ -150,8 +268,71 @@ mod tests {
         let input = vec![1.0, 0.0, 0.0, 0.0];
         let results = engine.infer(&input, index.as_ref(), &neurons, &biases, 4);
 
-        // Should get some results (LSH might not find all, but should find at least one)
-        assert!(!results.is_empty() || neurons.is_empty());
+        assert!(!results.is_empty());
+        assert!(results.windows(2).all(|w| w[0].0 < w[1].0), "results must be sorted ascending by NeuronId: {results:?}");
+    }
+
+    #[test]
+    fn test_infer_indexed_matches_infer_pairs() {
+        let dim = 4;
+        let neurons: Vec<(NeuronId, Vec<f32>)> = vec![
+            (0, vec![1.0, 0.2, -0.1, 0.3]),
+            (1, vec![0.8, 0.4, 0.1, -0.2]),
+            (2, vec![-0.5, 0.9, 0.2, 0.1]),
+            (3, vec![0.9, 0.1, 0.0, 0.5]),
+        ];
+        let biases_pairs = vec![(0, 0.1), (1, -0.2), (2, 0.3), (3, 0.05)];
+        let flat_weights: Vec<f32> = neurons.iter().flat_map(|(_, w)| w.iter().copied()).collect();
+        let flat_biases: Vec<f32> = biases_pairs.iter().map(|(_, b)| *b).collect();
+
+        let index = make_test_index(&neurons, dim);
+        let engine = SparseInferenceEngine::new(1.0);
+        let input = vec![1.0, 0.2, 0.0, 0.3];
+
+        let r_pairs = engine.infer(&input, index.as_ref(), &neurons, &biases_pairs, 3);
+        let r_indexed = engine.infer_indexed(&input, index.as_ref(), &flat_weights, &flat_biases, dim, 3);
+        assert_eq!(r_pairs.len(), r_indexed.len());
+        for (a, b) in r_pairs.iter().zip(r_indexed.iter()) {
+            assert_eq!(a.0, b.0);
+            assert!((a.1 - b.1).abs() < 1e-6);
+        }
+
+        let r_lin_pairs = engine.infer_linear(&input, index.as_ref(), &neurons, &biases_pairs, 3);
+        let r_lin_indexed = engine.infer_linear_indexed(&input, index.as_ref(), &flat_weights, &flat_biases, dim, 3);
+        assert_eq!(r_lin_pairs, r_lin_indexed);
+    }
+
+    #[test]
+    fn test_sparse_noncontiguous_neuron_ids_lookup() {
+        let dim = 2;
+        let neurons = vec![(100, vec![1.0, 0.0]), (250, vec![0.9, 0.1])];
+        let biases = vec![(100, 0.5), (250, -0.25)];
+        let index = make_test_index(&neurons, dim);
+        let engine = SparseInferenceEngine::new(1.0);
+
+        let res = engine.infer_linear(&[2.0, 0.0], index.as_ref(), &neurons, &biases, 2);
+        assert!(res.windows(2).all(|w| w[0].0 < w[1].0));
+        for &(id, val) in &res {
+            if id == 100 {
+                assert!((val - 2.5).abs() < 1e-6);
+            } else if id == 250 {
+                assert!((val - (1.8 - 0.25)).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn test_effective_k_clamped_at_least_one_when_base_positive() {
+        let engine = SparseInferenceEngine::new(0.01);
+        assert_eq!(engine.effective_k(1), 1);
+        assert_eq!(engine.effective_k(0), 0);
+
+        let dim = 2;
+        let neurons = vec![(0, vec![1.0, 0.0])];
+        let biases = vec![(0, 0.0)];
+        let index = make_test_index(&neurons, dim);
+        let res = engine.infer(&[1.0, 0.0], index.as_ref(), &neurons, &biases, 1);
+        assert_eq!(res.len(), 1);
     }
 
     #[test]
@@ -169,7 +350,6 @@ mod tests {
         let input = vec![1.0, 0.0];
         let results = engine.infer(&input, index.as_ref(), &neurons, &biases, 2);
 
-        // Check that returned activations are non-negative (ReLU)
         for (_, act) in &results {
             assert!(*act >= 0.0);
         }
@@ -187,7 +367,6 @@ mod tests {
         let input = vec![1.0, 1.0];
         let results = engine.infer(&input, index.as_ref(), &neurons, &biases, 1);
 
-        // Dot product = -2.0, ReLU clamps to 0.0
         for (_, act) in &results {
             assert!((*act - 0.0).abs() < f32::EPSILON);
         }
@@ -205,7 +384,6 @@ mod tests {
         let input = vec![1.0, 1.0];
         let results = engine.infer_linear(&input, index.as_ref(), &neurons, &biases, 1);
 
-        // Linear mode should preserve negative activations
         for (_, act) in &results {
             assert!(*act <= 0.0);
         }
@@ -232,8 +410,7 @@ mod tests {
         let index = create_lsh_index(&config, 4, 42);
         let engine = SparseInferenceEngine::new(1.0);
 
-        let input = vec![1.0, 0.0, 0.0, 0.0];
-        let results = engine.infer(&input, index.as_ref(), &[], &[], 10);
+        let results = engine.infer(&[1.0, 0.0, 0.0, 0.0], index.as_ref(), &[], &[], 10);
         assert!(results.is_empty());
     }
 
@@ -241,7 +418,6 @@ mod tests {
     fn test_sparse_inference_missing_bias() {
         let dim = 2;
         let neurons: Vec<(NeuronId, Vec<f32>)> = vec![(0, vec![1.0, 0.0])];
-        // No bias for neuron 0 -- should default to 0.0
         let biases: Vec<(NeuronId, f32)> = vec![];
 
         let index = make_test_index(&neurons, dim);
@@ -250,7 +426,6 @@ mod tests {
         let input = vec![2.0, 0.0];
         let results = engine.infer(&input, index.as_ref(), &neurons, &biases, 1);
 
-        // If neuron 0 was found, activation = 2.0*1.0 + 0.0*0.0 + 0.0(default bias) = 2.0
         for (id, act) in &results {
             if *id == 0 {
                 assert!((*act - 2.0).abs() < f32::EPSILON);
@@ -271,17 +446,14 @@ mod tests {
         let biases: Vec<(NeuronId, f32)> = neurons.iter().map(|(id, _)| (*id, 0.0)).collect();
 
         let index = make_test_index(&neurons, dim);
-
         let input = vec![1.0, 0.0, 0.0, 0.0];
 
-        // With multiplier 0.5, we get fewer neurons than with 2.0
         let engine_small = SparseInferenceEngine::new(0.5);
         let engine_large = SparseInferenceEngine::new(2.0);
 
         let results_small = engine_small.infer(&input, index.as_ref(), &neurons, &biases, 10);
         let results_large = engine_large.infer(&input, index.as_ref(), &neurons, &biases, 10);
 
-        // Larger multiplier should yield at least as many results
         assert!(results_large.len() >= results_small.len());
     }
 }

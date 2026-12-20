@@ -182,6 +182,7 @@ impl Pipeline {
             self.model.forward_prefill(&input_ids)
         };
 
+        let base_pos = input_ids.len().max(1);
         for step in 0..config.max_new_tokens {
             let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
 
@@ -199,7 +200,7 @@ impl Pipeline {
             }
 
             if step + 1 < config.max_new_tokens {
-                let pos = input_ids.len() + step;
+                let pos = base_pos + step;
                 logits = self.model.forward_decode(next_token, pos);
             }
         }
@@ -256,6 +257,7 @@ impl Pipeline {
         }
         let mut logits = self.model.apply_lm_head(&hidden);
 
+        let base_pos = input_ids.len().max(1);
         for step in 0..config.max_new_tokens {
             let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
 
@@ -271,10 +273,10 @@ impl Pipeline {
                 break;
             }
 
-            let pos = input_ids.len() + step;
-            hidden = self.model.forward_decode_hidden(next_token, pos);
-            last_hidden = hidden.clone();
             if step + 1 < config.max_new_tokens {
+                let pos = base_pos + step;
+                hidden = self.model.forward_decode_hidden(next_token, pos);
+                last_hidden = hidden.clone();
                 if alpha != 0.0 {
                     for (h, &v) in hidden.iter_mut().zip(steering_vec.iter()) {
                         *h += alpha * v;
@@ -305,6 +307,7 @@ impl Pipeline {
             self.model.forward_prefill(input_ids)
         };
 
+        let base_pos = input_ids.len().max(1);
         for step in 0..config.max_new_tokens {
             let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
 
@@ -315,7 +318,7 @@ impl Pipeline {
             all_ids.push(next_token);
 
             if step + 1 < config.max_new_tokens {
-                let pos = input_ids.len() + step;
+                let pos = base_pos + step;
                 logits = self.model.forward_decode(next_token, pos);
             }
         }

@@ -79,6 +79,10 @@ export interface LlmStatus {
   model_dir: string | null;
   hidden_size: number | null;
   num_layers: number | null;
+  quant_label?: string | null;
+  wy_rank?: number;
+  tropical_kv?: boolean;
+  bilinear_layers?: number;
 }
 
 export async function llmStatus(): Promise<LlmStatus> {
@@ -560,6 +564,15 @@ export interface JobTrainImageArgs {
   bpe?: string;
   binary_path?: string;
   label?: string;
+  mlp_type?: string;
+  etf_bases?: number;
+  etf_topk?: number;
+  symplectic_layers?: number;
+  symplectic_dt?: number;
+  cayley_rank?: number;
+  ldr_rank?: number;
+  wy_rank?: number;
+  tropical_topk?: number;
 }
 
 export interface JobDistillArgs {

@@ -41,6 +41,37 @@ pub trait X0Predictor {
     ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
         Box::new(move |z, ts| self.predict_x0(text_ids, z, ts, h_patches, w_patches))
     }
+
+    /// Per-step single-branch predictor supporting opt-in step-caching (`can_skip`).
+    fn prepare_t2i_step<'a>(
+        &'a self,
+        text_ids: &'a [u32],
+        h_patches: usize,
+        w_patches: usize,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> Vec<f32> + 'a> {
+        let f = self.prepare_t2i(text_ids, h_patches, w_patches);
+        Box::new(move |z, ts, _can_skip| f(z, ts))
+    }
+
+    /// True when this predictor executes on the Metal GPU backend.
+    fn uses_gpu(&self) -> bool {
+        false
+    }
+
+    /// Batched two-branch CFG predictor (`(x0_cond, x0_uncond)`). Defaults to
+    /// running two separate passes; GPU implementations batch both branches
+    /// into one weight sweep.
+    fn prepare_t2i_cfg_step<'a>(
+        &'a self,
+        cond_ids: &'a [u32],
+        uncond_ids: &'a [u32],
+        h_patches: usize,
+        w_patches: usize,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> (Vec<f32>, Vec<f32>) + 'a> {
+        let fc = self.prepare_t2i(cond_ids, h_patches, w_patches);
+        let fu = self.prepare_t2i(uncond_ids, h_patches, w_patches);
+        Box::new(move |z, ts, _can_skip| (fc(z, ts), fu(z, ts)))
+    }
 }
 
 impl X0Predictor for super::model::HiDreamModel {
@@ -51,6 +82,10 @@ impl X0Predictor for super::model::HiDreamModel {
 
 #[cfg(feature = "metal")]
 impl X0Predictor for super::gpu::GpuHiDreamModel {
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
     fn predict_x0(&self, t: &[u32], z: &[f32], ts: f32, hp: usize, wp: usize) -> Vec<f32> {
         self.forward_t2i(t, z, ts, hp, wp)
     }
@@ -63,6 +98,33 @@ impl X0Predictor for super::gpu::GpuHiDreamModel {
     ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
         let prep = self.prepare_t2i(text_ids, h_patches, w_patches);
         Box::new(move |z, ts| self.forward_t2i_prepared(&prep, z, ts))
+    }
+
+    fn prepare_t2i_step<'a>(
+        &'a self,
+        text_ids: &'a [u32],
+        h_patches: usize,
+        w_patches: usize,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> Vec<f32> + 'a> {
+        let prep = self.prepare_t2i(text_ids, h_patches, w_patches);
+        let mut cache = super::gpu::HiDreamTeaCache::from_env();
+        Box::new(move |z, ts, can_skip| {
+            self.forward_t2i_prepared_with_cache(&prep, z, ts, cache.as_mut(), can_skip)
+        })
+    }
+
+    fn prepare_t2i_cfg_step<'a>(
+        &'a self,
+        cond_ids: &'a [u32],
+        uncond_ids: &'a [u32],
+        h_patches: usize,
+        w_patches: usize,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> (Vec<f32>, Vec<f32>) + 'a> {
+        let prep = self.prepare_t2i_cfg(cond_ids, uncond_ids, h_patches, w_patches);
+        let mut cache = super::gpu::HiDreamTeaCache::from_env();
+        Box::new(move |z, ts, can_skip| {
+            self.forward_t2i_cfg_prepared_with_cache(&prep, z, ts, cache.as_mut(), can_skip)
+        })
     }
 }
 
@@ -104,6 +166,29 @@ pub trait RefX0Predictor {
     ) -> Box<dyn Fn(&[f32], f32) -> Vec<f32> + 'a> {
         Box::new(move |z_target, ts| self.predict_x0_ref(ctx, z_target, ts))
     }
+
+    fn prepare_ref_step<'a>(
+        &'a self,
+        ctx: &'a RefContext,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> Vec<f32> + 'a> {
+        let f = self.prepare_ref(ctx);
+        Box::new(move |z_target, ts, _can_skip| f(z_target, ts))
+    }
+
+    /// True when this predictor executes on the Metal GPU backend.
+    fn uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn prepare_ref_cfg_step<'a>(
+        &'a self,
+        cond: &'a RefContext,
+        uncond: &'a RefContext,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> (Vec<f32>, Vec<f32>) + 'a> {
+        let fc = self.prepare_ref(cond);
+        let fu = self.prepare_ref(uncond);
+        Box::new(move |z_target, ts, _can_skip| (fc(z_target, ts), fu(z_target, ts)))
+    }
 }
 
 fn ref_vinputs(ctx: &RefContext, z_target: &[f32]) -> (Vec<f32>, usize) {
@@ -127,6 +212,10 @@ impl RefX0Predictor for super::model::HiDreamModel {
 
 #[cfg(feature = "metal")]
 impl RefX0Predictor for super::gpu::GpuHiDreamModel {
+    fn uses_gpu(&self) -> bool {
+        true
+    }
+
     fn predict_x0_ref(&self, ctx: &RefContext, z_target: &[f32], timestep: f32) -> Vec<f32> {
         let (vinputs, gen_len) = ref_vinputs(ctx, z_target);
         self.forward_ref(
@@ -150,6 +239,38 @@ impl RefX0Predictor for super::gpu::GpuHiDreamModel {
             ctx.tms_token_id,
         );
         Box::new(move |z_target, ts| self.forward_ref_prepared(&prep, z_target, ts))
+    }
+
+    fn prepare_ref_step<'a>(
+        &'a self,
+        ctx: &'a RefContext,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> Vec<f32> + 'a> {
+        let prep = self.prepare_ref(
+            &ctx.text_ids,
+            &ctx.vision_embeds,
+            &ctx.deepstack,
+            &ctx.ref_patches,
+            ctx.tgt_len,
+            &ctx.positions,
+            ctx.image_token_id,
+            ctx.tms_token_id,
+        );
+        let mut cache = super::gpu::HiDreamTeaCache::from_env();
+        Box::new(move |z_target, ts, can_skip| {
+            self.forward_ref_prepared_with_cache(&prep, z_target, ts, cache.as_mut(), can_skip)
+        })
+    }
+
+    fn prepare_ref_cfg_step<'a>(
+        &'a self,
+        cond: &'a RefContext,
+        uncond: &'a RefContext,
+    ) -> Box<dyn FnMut(&[f32], f32, bool) -> (Vec<f32>, Vec<f32>) + 'a> {
+        let prep = self.prepare_ref_cfg(cond, uncond);
+        let mut cache = super::gpu::HiDreamTeaCache::from_env();
+        Box::new(move |z_target, ts, can_skip| {
+            self.forward_ref_cfg_prepared_with_cache(&prep, z_target, ts, cache.as_mut(), can_skip)
+        })
     }
 }
 
@@ -187,9 +308,14 @@ pub fn generate_ref_cb<M: RefX0Predictor>(
     }
 
     if n_steps > 0 {
-        let cond_step = model.prepare_ref(cond);
-        let uncond_step = if do_cfg {
-            Some(model.prepare_ref(uncond.unwrap()))
+        let amg_cfg = crate::exotic_attn::AmgDenoiseConfig::from_env();
+        let mut cfg_step = if do_cfg {
+            Some(model.prepare_ref_cfg_step(cond, uncond.unwrap()))
+        } else {
+            None
+        };
+        let mut cond_step = if !do_cfg {
+            Some(model.prepare_ref_step(cond))
         } else {
             None
         };
@@ -198,13 +324,13 @@ pub fn generate_ref_cb<M: RefX0Predictor>(
             let step_t = scheduler.timesteps()[step];
             let t_pixeldit = 1.0 - step_t / NUM_TRAIN_TIMESTEPS;
             let sigma = scheduler.velocity_sigma(step);
+            let can_skip = step > 0 && step + 1 < n_steps;
 
-            let x0_cond = cond_step(&z, t_pixeldit);
-            if debug && step < 2 {
-                stats(&format!("ref step {step} x0"), &x0_cond);
-            }
-            let v_guided: Vec<f32> = if do_cfg {
-                let x0_uncond = uncond_step.as_ref().unwrap()(&z, t_pixeldit);
+            let v_guided: Vec<f32> = if let Some(ref mut f_cfg) = cfg_step {
+                let (x0_cond, x0_uncond) = f_cfg(&z, t_pixeldit, can_skip);
+                if debug && step < 2 {
+                    stats(&format!("ref step {step} x0"), &x0_cond);
+                }
                 x0_cond
                     .iter()
                     .zip(&x0_uncond)
@@ -216,6 +342,10 @@ pub fn generate_ref_cb<M: RefX0Predictor>(
                     })
                     .collect()
             } else {
+                let x0_cond = cond_step.as_mut().unwrap()(&z, t_pixeldit, can_skip);
+                if debug && step < 2 {
+                    stats(&format!("ref step {step} x0"), &x0_cond);
+                }
                 x0_cond.iter().zip(&z).map(|(&c, &zi)| (c - zi) / sigma).collect()
             };
             let model_output: Vec<f32> = v_guided.iter().map(|&v| -v).collect();
@@ -229,6 +359,21 @@ pub fn generate_ref_cb<M: RefX0Predictor>(
             };
             let step_noise = if scheduler.needs_noise() { Some(noise_fn(z.len())) } else { None };
             z = scheduler.step(step, &model_output, &z, step_noise.as_deref(), s_noise, params.noise_clip_std);
+
+            if let Some(ref amg) = amg_cfg {
+                if step + 1 < n_steps || n_steps <= 1 {
+                    let mut chw = unpatchify(&z, h, w);
+                    crate::pipeline::apply_amg_denoise_chw(
+                        &mut chw,
+                        super::config::IN_CHANNELS,
+                        h,
+                        w,
+                        amg,
+                        model.uses_gpu(),
+                    );
+                    z = patchify(&chw, h, w);
+                }
+            }
 
             on_step(step + 1, n_steps);
             if abort.load(Ordering::Relaxed) {
@@ -382,24 +527,31 @@ pub fn generate_t2i_cb<M: X0Predictor>(
     }
 
     if start_step < n_steps {
-        let cond_step = model.prepare_t2i(cond_ids, hp, wp);
-        let uncond_step = if do_cfg {
-            Some(model.prepare_t2i(uncond_ids.unwrap(), hp, wp))
+        let amg_cfg = crate::exotic_attn::AmgDenoiseConfig::from_env();
+        let mut cfg_step = if do_cfg {
+            Some(model.prepare_t2i_cfg_step(cond_ids, uncond_ids.unwrap(), hp, wp))
         } else {
             None
         };
+        let mut cond_step = if !do_cfg {
+            Some(model.prepare_t2i_step(cond_ids, hp, wp))
+        } else {
+            None
+        };
+        let total_denoise = n_steps.saturating_sub(start_step);
 
         for step in start_step..n_steps {
             let step_t = scheduler.timesteps()[step];
             let t_pixeldit = 1.0 - step_t / NUM_TRAIN_TIMESTEPS;
             let sigma = scheduler.velocity_sigma(step);
+            let rel_step = step - start_step;
+            let can_skip = rel_step > 0 && rel_step + 1 < total_denoise;
 
-            let x0_cond = cond_step(&z, t_pixeldit);
-            if debug && step < 2 {
-                stats(&format!("step {step} x0"), &x0_cond);
-            }
-            let v_guided: Vec<f32> = if do_cfg {
-                let x0_uncond = uncond_step.as_ref().unwrap()(&z, t_pixeldit);
+            let v_guided: Vec<f32> = if let Some(ref mut f_cfg) = cfg_step {
+                let (x0_cond, x0_uncond) = f_cfg(&z, t_pixeldit, can_skip);
+                if debug && step < 2 {
+                    stats(&format!("step {step} x0"), &x0_cond);
+                }
                 // v = (x0 − z)/σ for each branch; CFG on velocity.
                 x0_cond
                     .iter()
@@ -412,6 +564,10 @@ pub fn generate_t2i_cb<M: X0Predictor>(
                     })
                     .collect()
             } else {
+                let x0_cond = cond_step.as_mut().unwrap()(&z, t_pixeldit, can_skip);
+                if debug && step < 2 {
+                    stats(&format!("step {step} x0"), &x0_cond);
+                }
                 x0_cond.iter().zip(&z).map(|(&c, &zi)| (c - zi) / sigma).collect()
             };
             let model_output: Vec<f32> = v_guided.iter().map(|&v| -v).collect();
@@ -433,6 +589,21 @@ pub fn generate_t2i_cb<M: X0Predictor>(
                 s_noise,
                 params.noise_clip_std,
             );
+
+            if let Some(ref amg) = amg_cfg {
+                if step + 1 < n_steps || n_steps <= 1 {
+                    let mut chw = unpatchify(&z, h, w);
+                    crate::pipeline::apply_amg_denoise_chw(
+                        &mut chw,
+                        super::config::IN_CHANNELS,
+                        h,
+                        w,
+                        amg,
+                        model.uses_gpu(),
+                    );
+                    z = patchify(&chw, h, w);
+                }
+            }
 
             // Inpaint (RePaint): pin the known region to the forward trajectory at
             // the next σ so it stays consistent while the model fills the mask.

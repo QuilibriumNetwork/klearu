@@ -2,8 +2,10 @@
 
 use rayon::prelude::*;
 
+use crate::exotic_arch::SymplecticBlockGrads;
 use crate::flow::model::{FlowBlock, FlowImageTransformer, FlowLinear};
 use crate::optim::LrSchedule;
+use klearu_accel::etf::ZeroWeightEtfMlpGrads;
 
 /// Gradient buffers mirroring [`FlowLinear`].
 #[derive(Clone)]
@@ -29,8 +31,14 @@ pub struct FlowBlockGrad {
     pub q_norm_gamma: Vec<f32>,
     pub k_norm_gamma: Vec<f32>,
     pub o_proj: FlowLinearGrad,
+    pub o_proj_ldr_dg: Option<Vec<f32>>,
+    pub o_proj_ldr_dh: Option<Vec<f32>>,
+    pub cayley_du: Option<Vec<f32>>,
+    pub cayley_dv: Option<Vec<f32>>,
     pub mlp_gu: FlowLinearGrad,
     pub mlp_down: FlowLinearGrad,
+    pub etf_mlp: Option<ZeroWeightEtfMlpGrads>,
+    pub symplectic: Option<Vec<SymplecticBlockGrads>>,
 }
 
 impl FlowBlockGrad {
@@ -41,8 +49,16 @@ impl FlowBlockGrad {
             q_norm_gamma: vec![0.0; blk.q_norm.gamma.len()],
             k_norm_gamma: vec![0.0; blk.k_norm.gamma.len()],
             o_proj: FlowLinearGrad::zeros_for(&blk.o_proj),
+            o_proj_ldr_dg: blk.o_proj_ldr.as_ref().map(|ldr| vec![0.0; ldr.g().len()]),
+            o_proj_ldr_dh: blk.o_proj_ldr.as_ref().map(|ldr| vec![0.0; ldr.h().len()]),
+            cayley_du: blk.cayley_rotor.as_ref().map(|r| vec![0.0; r.u.len()]),
+            cayley_dv: blk.cayley_rotor.as_ref().map(|r| vec![0.0; r.v.len()]),
             mlp_gu: FlowLinearGrad::zeros_for(&blk.mlp_gu),
             mlp_down: FlowLinearGrad::zeros_for(&blk.mlp_down),
+            etf_mlp: blk.etf_mlp.as_ref().map(|e| ZeroWeightEtfMlpGrads::new(e.num_atoms())),
+            symplectic: blk.symplectic.as_ref().map(|s| {
+                s.blocks.iter().map(SymplecticBlockGrads::zeros_for).collect()
+            }),
         }
     }
 }
@@ -107,8 +123,25 @@ impl FlowGradients {
             f(&blk.q_norm_gamma);
             f(&blk.k_norm_gamma);
             visit_lin(&blk.o_proj, &mut f);
+            if let Some(ref dg) = blk.o_proj_ldr_dg { f(dg); }
+            if let Some(ref dh) = blk.o_proj_ldr_dh { f(dh); }
+            if let Some(ref du) = blk.cayley_du { f(du); }
+            if let Some(ref dv) = blk.cayley_dv { f(dv); }
             visit_lin(&blk.mlp_gu, &mut f);
             visit_lin(&blk.mlp_down, &mut f);
+            if let Some(ref etf) = blk.etf_mlp {
+                f(&etf.d_gate_scale);
+                f(&etf.d_gate_bias);
+                f(&etf.d_out_scale);
+            }
+            if let Some(ref symp) = blk.symplectic {
+                for sb in symp {
+                    f(&sb.dw_v);
+                    f(&sb.db_v);
+                    f(&sb.dw_t);
+                    f(&sb.db_t);
+                }
+            }
         }
         visit_lin(&self.final_adaln, &mut f);
         visit_lin(&self.patch_out, &mut f);
@@ -137,8 +170,25 @@ impl FlowGradients {
             f(&mut blk.q_norm_gamma);
             f(&mut blk.k_norm_gamma);
             visit_lin(&mut blk.o_proj, &mut f);
+            if let Some(ref mut dg) = blk.o_proj_ldr_dg { f(dg); }
+            if let Some(ref mut dh) = blk.o_proj_ldr_dh { f(dh); }
+            if let Some(ref mut du) = blk.cayley_du { f(du); }
+            if let Some(ref mut dv) = blk.cayley_dv { f(dv); }
             visit_lin(&mut blk.mlp_gu, &mut f);
             visit_lin(&mut blk.mlp_down, &mut f);
+            if let Some(ref mut etf) = blk.etf_mlp {
+                f(&mut etf.d_gate_scale);
+                f(&mut etf.d_gate_bias);
+                f(&mut etf.d_out_scale);
+            }
+            if let Some(ref mut symp) = blk.symplectic {
+                for sb in symp.iter_mut() {
+                    f(&mut sb.dw_v);
+                    f(&mut sb.db_v);
+                    f(&mut sb.dw_t);
+                    f(&mut sb.db_t);
+                }
+            }
         }
         visit_lin(&mut self.final_adaln, &mut f);
         visit_lin(&mut self.patch_out, &mut f);
@@ -395,30 +445,82 @@ impl FlowAdamW {
                 lr_t,
                 false,
             );
-            update_linear(
-                &mut b.o_proj,
-                &bg.o_proj,
-                &mut mb.o_proj,
-                &mut vb.o_proj,
-                &cfg,
-                lr_t,
-            );
-            update_linear(
-                &mut b.mlp_gu,
-                &bg.mlp_gu,
-                &mut mb.mlp_gu,
-                &mut vb.mlp_gu,
-                &cfg,
-                lr_t,
-            );
-            update_linear(
-                &mut b.mlp_down,
-                &bg.mlp_down,
-                &mut mb.mlp_down,
-                &mut vb.mlp_down,
-                &cfg,
-                lr_t,
-            );
+            if let Some(ref mut ldr) = b.o_proj_ldr {
+                update_buf(
+                    ldr.g_mut(),
+                    bg.o_proj_ldr_dg.as_ref().expect("missing o_proj_ldr_dg"),
+                    mb.o_proj_ldr_dg.as_mut().expect("missing m.o_proj_ldr_dg"),
+                    vb.o_proj_ldr_dg.as_mut().expect("missing v.o_proj_ldr_dg"),
+                    &cfg, lr_t, true,
+                );
+                update_buf(
+                    ldr.h_mut(),
+                    bg.o_proj_ldr_dh.as_ref().expect("missing o_proj_ldr_dh"),
+                    mb.o_proj_ldr_dh.as_mut().expect("missing m.o_proj_ldr_dh"),
+                    vb.o_proj_ldr_dh.as_mut().expect("missing v.o_proj_ldr_dh"),
+                    &cfg, lr_t, true,
+                );
+            } else {
+                update_linear(
+                    &mut b.o_proj,
+                    &bg.o_proj,
+                    &mut mb.o_proj,
+                    &mut vb.o_proj,
+                    &cfg,
+                    lr_t,
+                );
+            }
+            if let Some(ref mut rotor) = b.cayley_rotor {
+                update_buf(
+                    &mut rotor.u,
+                    bg.cayley_du.as_ref().expect("missing cayley_du"),
+                    mb.cayley_du.as_mut().expect("missing m.cayley_du"),
+                    vb.cayley_du.as_mut().expect("missing v.cayley_du"),
+                    &cfg, lr_t, false,
+                );
+                update_buf(
+                    &mut rotor.v,
+                    bg.cayley_dv.as_ref().expect("missing cayley_dv"),
+                    mb.cayley_dv.as_mut().expect("missing m.cayley_dv"),
+                    vb.cayley_dv.as_mut().expect("missing v.cayley_dv"),
+                    &cfg, lr_t, false,
+                );
+            }
+            if let Some(ref mut etf) = b.etf_mlp {
+                let eg = bg.etf_mlp.as_ref().expect("missing etf_mlp grad");
+                let em = mb.etf_mlp.as_mut().expect("missing m.etf_mlp");
+                let ev = vb.etf_mlp.as_mut().expect("missing v.etf_mlp");
+                update_buf(etf.gate_scale_mut(), &eg.d_gate_scale, &mut em.d_gate_scale, &mut ev.d_gate_scale, &cfg, lr_t, false);
+                update_buf(etf.gate_bias_mut(), &eg.d_gate_bias, &mut em.d_gate_bias, &mut ev.d_gate_bias, &cfg, lr_t, false);
+                update_buf(etf.out_scale_mut(), &eg.d_out_scale, &mut em.d_out_scale, &mut ev.d_out_scale, &cfg, lr_t, false);
+            } else if let Some(ref mut symp) = b.symplectic {
+                let sg = bg.symplectic.as_ref().expect("missing symplectic grad");
+                let sm = mb.symplectic.as_mut().expect("missing m.symplectic");
+                let sv = vb.symplectic.as_mut().expect("missing v.symplectic");
+                for l in 0..symp.blocks.len() {
+                    update_buf(&mut symp.blocks[l].w_v, &sg[l].dw_v, &mut sm[l].dw_v, &mut sv[l].dw_v, &cfg, lr_t, true);
+                    update_buf(&mut symp.blocks[l].b_v, &sg[l].db_v, &mut sm[l].db_v, &mut sv[l].db_v, &cfg, lr_t, false);
+                    update_buf(&mut symp.blocks[l].w_t, &sg[l].dw_t, &mut sm[l].dw_t, &mut sv[l].dw_t, &cfg, lr_t, true);
+                    update_buf(&mut symp.blocks[l].b_t, &sg[l].db_t, &mut sm[l].db_t, &mut sv[l].db_t, &cfg, lr_t, false);
+                }
+            } else {
+                update_linear(
+                    &mut b.mlp_gu,
+                    &bg.mlp_gu,
+                    &mut mb.mlp_gu,
+                    &mut vb.mlp_gu,
+                    &cfg,
+                    lr_t,
+                );
+                update_linear(
+                    &mut b.mlp_down,
+                    &bg.mlp_down,
+                    &mut mb.mlp_down,
+                    &mut vb.mlp_down,
+                    &cfg,
+                    lr_t,
+                );
+            }
         }
 
         update_linear(
@@ -546,9 +648,31 @@ impl FlowEma {
             ema_linear(&mut sb.qkv_proj, &mb.qkv_proj, d);
             ema_slice(&mut sb.q_norm.gamma, &mb.q_norm.gamma, d);
             ema_slice(&mut sb.k_norm.gamma, &mb.k_norm.gamma, d);
-            ema_linear(&mut sb.o_proj, &mb.o_proj, d);
-            ema_linear(&mut sb.mlp_gu, &mb.mlp_gu, d);
-            ema_linear(&mut sb.mlp_down, &mb.mlp_down, d);
+            if let (Some(sl), Some(ml)) = (sb.o_proj_ldr.as_mut(), mb.o_proj_ldr.as_ref()) {
+                ema_slice(sl.g_mut(), ml.g(), d);
+                ema_slice(sl.h_mut(), ml.h(), d);
+            } else {
+                ema_linear(&mut sb.o_proj, &mb.o_proj, d);
+            }
+            if let (Some(sr), Some(mr)) = (sb.cayley_rotor.as_mut(), mb.cayley_rotor.as_ref()) {
+                ema_slice(&mut sr.u, &mr.u, d);
+                ema_slice(&mut sr.v, &mr.v, d);
+            }
+            if let (Some(se), Some(me)) = (sb.etf_mlp.as_mut(), mb.etf_mlp.as_ref()) {
+                ema_slice(se.gate_scale_mut(), me.gate_scale(), d);
+                ema_slice(se.gate_bias_mut(), me.gate_bias(), d);
+                ema_slice(se.out_scale_mut(), me.out_scale(), d);
+            } else if let (Some(ss), Some(ms)) = (sb.symplectic.as_mut(), mb.symplectic.as_ref()) {
+                for (sl, ml) in ss.blocks.iter_mut().zip(ms.blocks.iter()) {
+                    ema_slice(&mut sl.w_v, &ml.w_v, d);
+                    ema_slice(&mut sl.b_v, &ml.b_v, d);
+                    ema_slice(&mut sl.w_t, &ml.w_t, d);
+                    ema_slice(&mut sl.b_t, &ml.b_t, d);
+                }
+            } else {
+                ema_linear(&mut sb.mlp_gu, &mb.mlp_gu, d);
+                ema_linear(&mut sb.mlp_down, &mb.mlp_down, d);
+            }
         }
 
         ema_linear(&mut self.shadow.final_adaln, &model.final_adaln, d);

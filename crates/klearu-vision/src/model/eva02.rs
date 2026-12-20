@@ -59,16 +59,14 @@ impl EVA02Block {
             *x += a;
         }
 
-        // x = x + mlp(norm2(x))
-        let mut mlp_out = vec![0.0f32; embed_dim];
+        // x = x + mlp(norm2(x)) using batched BLAS SGEMM
+        let mut normed2 = tokens.to_vec();
         for t in 0..seq_len {
-            let token = &mut tokens[t * embed_dim..(t + 1) * embed_dim];
-            let mut normed_token = token.to_vec();
-            self.norm2.forward(&mut normed_token);
-            self.mlp.forward(&normed_token, &mut mlp_out);
-            for d in 0..embed_dim {
-                token[d] += mlp_out[d];
-            }
+            self.norm2.forward(&mut normed2[t * embed_dim..(t + 1) * embed_dim]);
+        }
+        let mlp_out = self.mlp.forward_batch_alloc(&normed2, seq_len);
+        for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+            *x += m;
         }
     }
 }

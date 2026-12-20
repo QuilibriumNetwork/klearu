@@ -244,31 +244,40 @@ fn accumulate_grads(dst: &mut Gradients, src: &Gradients) {
         add_slice(&mut db.k_proj_w, &sb.k_proj_w);
         add_slice(&mut db.v_proj_w, &sb.v_proj_w);
         add_slice(&mut db.o_proj_w, &sb.o_proj_w);
+        if let (Some(d), Some(s)) = (db.o_proj_ldr_dg.as_mut(), sb.o_proj_ldr_dg.as_ref()) {
+            add_slice(d, s);
+        }
+        if let (Some(d), Some(s)) = (db.o_proj_ldr_dh.as_mut(), sb.o_proj_ldr_dh.as_ref()) {
+            add_slice(d, s);
+        }
+        if let (Some(d), Some(s)) = (db.cayley_du.as_mut(), sb.cayley_du.as_ref()) {
+            add_slice(d, s);
+        }
+        if let (Some(d), Some(s)) = (db.cayley_dv.as_mut(), sb.cayley_dv.as_ref()) {
+            add_slice(d, s);
+        }
         add_slice(&mut db.norm_mlp_gamma, &sb.norm_mlp_gamma);
         add_slice(&mut db.mlp_gate_w, &sb.mlp_gate_w);
         add_slice(&mut db.mlp_up_w, &sb.mlp_up_w);
         add_slice(&mut db.mlp_down_w, &sb.mlp_down_w);
+        if let (Some(de), Some(se)) = (db.etf_mlp.as_mut(), sb.etf_mlp.as_ref()) {
+            de.add_assign(se);
+        }
+        if let (Some(ds), Some(ss)) = (db.symplectic.as_mut(), sb.symplectic.as_ref()) {
+            for (dl, sl) in ds.iter_mut().zip(ss.iter()) {
+                add_slice(&mut dl.dw_v, &sl.dw_v);
+                add_slice(&mut dl.db_v, &sl.db_v);
+                add_slice(&mut dl.dw_t, &sl.dw_t);
+                add_slice(&mut dl.db_t, &sl.db_t);
+            }
+        }
     }
     add_slice(&mut dst.final_norm_gamma, &src.final_norm_gamma);
     add_slice(&mut dst.lm_head_w, &src.lm_head_w);
 }
 
 fn scale_grads(g: &mut Gradients, k: f32) {
-    scale_slice(&mut g.embed, k);
-    scale_slice(&mut g.pos_embed, k);
-    for b in g.blocks.iter_mut() {
-        scale_slice(&mut b.norm_attn_gamma, k);
-        scale_slice(&mut b.q_proj_w, k);
-        scale_slice(&mut b.k_proj_w, k);
-        scale_slice(&mut b.v_proj_w, k);
-        scale_slice(&mut b.o_proj_w, k);
-        scale_slice(&mut b.norm_mlp_gamma, k);
-        scale_slice(&mut b.mlp_gate_w, k);
-        scale_slice(&mut b.mlp_up_w, k);
-        scale_slice(&mut b.mlp_down_w, k);
-    }
-    scale_slice(&mut g.final_norm_gamma, k);
-    scale_slice(&mut g.lm_head_w, k);
+    g.for_each_buffer_mut(|buf| scale_slice(buf, k));
 }
 
 // ============================================================================
@@ -308,32 +317,14 @@ const GRAD_MAGIC: u32 = 0x4B4C474D;
 /// element order is fixed (so coordinator and workers agree).
 pub fn flatten_grad(g: &Gradients) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::with_capacity(grad_element_count(g));
-    out.extend_from_slice(&g.embed);
-    out.extend_from_slice(&g.pos_embed);
-    for b in g.blocks.iter() {
-        out.extend_from_slice(&b.norm_attn_gamma);
-        out.extend_from_slice(&b.q_proj_w);
-        out.extend_from_slice(&b.k_proj_w);
-        out.extend_from_slice(&b.v_proj_w);
-        out.extend_from_slice(&b.o_proj_w);
-        out.extend_from_slice(&b.norm_mlp_gamma);
-        out.extend_from_slice(&b.mlp_gate_w);
-        out.extend_from_slice(&b.mlp_up_w);
-        out.extend_from_slice(&b.mlp_down_w);
-    }
-    out.extend_from_slice(&g.final_norm_gamma);
-    out.extend_from_slice(&g.lm_head_w);
+    g.for_each_buffer(|buf| out.extend_from_slice(buf));
     out
 }
 
 /// Element count of a flattened gradient — useful for pre-sizing buffers.
 pub fn grad_element_count(g: &Gradients) -> usize {
-    let mut n = g.embed.len() + g.pos_embed.len() + g.final_norm_gamma.len() + g.lm_head_w.len();
-    for b in g.blocks.iter() {
-        n += b.norm_attn_gamma.len() + b.q_proj_w.len() + b.k_proj_w.len()
-           + b.v_proj_w.len() + b.o_proj_w.len() + b.norm_mlp_gamma.len()
-           + b.mlp_gate_w.len() + b.mlp_up_w.len() + b.mlp_down_w.len();
-    }
+    let mut n = 0usize;
+    g.for_each_buffer(|buf| n += buf.len());
     n
 }
 
@@ -347,26 +338,11 @@ pub fn unflatten_grad(g: &mut Gradients, flat: &[f32]) -> Result<()> {
         });
     }
     let mut off = 0usize;
-    let copy = |dst: &mut [f32], flat: &[f32], off: &mut usize| {
+    g.for_each_buffer_mut(|dst| {
         let n = dst.len();
-        dst.copy_from_slice(&flat[*off..*off + n]);
-        *off += n;
-    };
-    copy(&mut g.embed, flat, &mut off);
-    copy(&mut g.pos_embed, flat, &mut off);
-    for b in g.blocks.iter_mut() {
-        copy(&mut b.norm_attn_gamma, flat, &mut off);
-        copy(&mut b.q_proj_w, flat, &mut off);
-        copy(&mut b.k_proj_w, flat, &mut off);
-        copy(&mut b.v_proj_w, flat, &mut off);
-        copy(&mut b.o_proj_w, flat, &mut off);
-        copy(&mut b.norm_mlp_gamma, flat, &mut off);
-        copy(&mut b.mlp_gate_w, flat, &mut off);
-        copy(&mut b.mlp_up_w, flat, &mut off);
-        copy(&mut b.mlp_down_w, flat, &mut off);
-    }
-    copy(&mut g.final_norm_gamma, flat, &mut off);
-    copy(&mut g.lm_head_w, flat, &mut off);
+        dst.copy_from_slice(&flat[off..off + n]);
+        off += n;
+    });
     debug_assert_eq!(off, flat.len());
     Ok(())
 }
@@ -594,6 +570,7 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 

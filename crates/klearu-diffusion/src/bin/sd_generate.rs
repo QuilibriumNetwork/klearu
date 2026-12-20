@@ -440,6 +440,17 @@ fn main() -> ExitCode {
     let mut motion_adapter_path: Option<PathBuf> = None;
     let mut num_frames: usize = 16;
     let mut fps: usize = 8;
+    // Compression, exotic attention, and acceleration flags (mapped to runtime
+    // env vars before model loading so every component picks them up).
+    let mut weight_quant: Option<String> = None;
+    let mut wy_rank: Option<String> = None;
+    let mut text_leech: Option<String> = None;
+    let mut text_e8: Option<String> = None;
+    let mut exotic_attn: Option<String> = None;
+    let mut amg_denoise: Option<String> = None;
+    let mut deepcache: Option<String> = None;
+    let mut tome: Option<String> = None;
+    let mut toca_keep: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -473,6 +484,15 @@ fn main() -> ExitCode {
             "--motion-adapter" => { i += 1; motion_adapter_path = Some(PathBuf::from(&args[i])); }
             "--num-frames" => { i += 1; num_frames = args[i].parse().expect("usize"); }
             "--fps" => { i += 1; fps = args[i].parse().expect("usize"); }
+            "--weight-quant" => { i += 1; weight_quant = Some(args[i].clone()); }
+            "--wy-rank" => { i += 1; wy_rank = Some(args[i].clone()); }
+            "--text-leech" => { i += 1; text_leech = Some(args[i].clone()); }
+            "--text-e8" => { i += 1; text_e8 = Some(args[i].clone()); }
+            "--exotic-attn" => { i += 1; exotic_attn = Some(args[i].clone()); }
+            "--amg-denoise" => { i += 1; amg_denoise = Some(args[i].clone()); }
+            "--deepcache" => { i += 1; deepcache = Some(args[i].clone()); }
+            "--tome" => { i += 1; tome = Some(args[i].clone()); }
+            "--toca-keep" => { i += 1; toca_keep = Some(args[i].clone()); }
             "--help" | "-h" => {
                 eprintln!("usage:");
                 eprintln!("  sd_generate --checkpoint DIR --prompt \"...\" --out OUT.png");
@@ -483,6 +503,18 @@ fn main() -> ExitCode {
                 eprintln!("    [--variant sd15|sdxl] [--tokenizer-2 tokenizer_2.json]");
                 eprintln!("    [--negative-prompt \"...\"] [--cfg-scale 7.5] [--steps] [--seed]");
                 eprintln!("    [--gpu-residence  (experimental: full GPU residence path)]");
+                eprintln!();
+                eprintln!("Quantization / Exotic Attention / Acceleration:");
+                eprintln!("  --weight-quant SPEC     Weight quantization (bf16|q8|q4|svdq4[:r]|e8|svde8[:r]|");
+                eprintln!("                          leech1.5|leech2.5|svdleech1.5[:r]|svdleech2.5[:r]).");
+                eprintln!("  --wy-rank K             Compact WY Householder outlier-alignment rank K.");
+                eprintln!("  --text-leech 1.5|2.5    Quantize text encoders with Leech lattice (1.5 or 2.5 bpw).");
+                eprintln!("  --text-e8 2|3           Quantize text encoders with E8 lattice (2 or 3 bpw).");
+                eprintln!("  --exotic-attn SPEC      Sub-quadratic self-attention (none|maxvol[:r]|fmm[:leaf]|hss).");
+                eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>]).");
+                eprintln!("  --deepcache N           DeepCache skip-branch cache interval (N >= 2).");
+                eprintln!("  --tome RATIO            ToMeSD 2D-strided token merging ratio in (0, 0.75].");
+                eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95].");
                 eprintln!();
                 eprintln!("REPL + batch:");
                 eprintln!("  --repl                  Interactive: read prompts from stdin until EOF/`exit`.");
@@ -533,6 +565,31 @@ fn main() -> ExitCode {
     let initial_out_path = out_path.unwrap_or_else(|| PathBuf::from("img.png"));
     let negative_prompt = negative_prompt.unwrap_or_default();
 
+    // Apply CLI optimization/quantization env vars before loading models.
+    if let Some(ref v) = weight_quant { std::env::set_var("KLEARU_WEIGHT_QUANT", v); }
+    if let Some(ref v) = wy_rank {
+        std::env::set_var("KLEARU_WEIGHT_QUANT_WY", v);
+        std::env::set_var("KLEARU_TEXT_ENCODER_WY", v);
+    }
+    if let Some(ref v) = text_leech { std::env::set_var("KLEARU_TEXT_ENCODER_LEECH", v); }
+    if let Some(ref v) = text_e8 { std::env::set_var("KLEARU_TEXT_ENCODER_E8", v); }
+    if let Some(ref v) = exotic_attn {
+        let lower = v.trim().to_ascii_lowercase();
+        if lower == "hss" {
+            std::env::set_var("KLEARU_HSS_ATTN", "1");
+            std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+        } else if let Some(rest) = lower.strip_prefix("hss:") {
+            std::env::set_var("KLEARU_HSS_ATTN", rest);
+            std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+        } else {
+            std::env::set_var("KLEARU_EXOTIC_ATTN", v.trim());
+        }
+    }
+    if let Some(ref v) = amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
+    if let Some(ref v) = deepcache { std::env::set_var("KLEARU_SD_DEEPCACHE", v); }
+    if let Some(ref v) = tome { std::env::set_var("KLEARU_TOME_RATIO", v); }
+    if let Some(ref v) = toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+
     // Load reference tensors for diffusers comparison, if --ref given. When
     // present we override our noise with the reference's so inputs match.
     let reference: Option<RefTensors> = match ref_path {
@@ -577,10 +634,10 @@ fn main() -> ExitCode {
         variant,
         cfg,
         weight_src: weight_src_,
-        mut text_l,
-        mut dual,
-        mut unet,
-        mut vae,
+        text_l,
+        dual,
+        unet,
+        vae,
         controlnet,
         tok_l,
         tok_g,
@@ -1072,7 +1129,7 @@ fn main() -> ExitCode {
             let force_cpu_encode = std::env::var_os("KLEARU_FORCE_CPU_VAE_ENCODE").is_some();
             let try_gpu = {
                 #[cfg(feature = "metal")] { gpu_residence && !force_cpu_encode }
-                #[cfg(not(feature = "metal"))] { false }
+                #[cfg(not(feature = "metal"))] { let _ = force_cpu_encode; false }
             };
             let unscaled = if try_gpu {
                 #[cfg(feature = "metal")]
@@ -1296,6 +1353,7 @@ fn main() -> ExitCode {
     // — always start from pure noise, full step count). The `start_step`
     // skip is only for the naive img2img blending path.
     let effective_start_step = if native_inpaint { 0 } else { start_step };
+    let amg_cfg = klearu_diffusion::exotic_attn::AmgDenoiseConfig::from_env();
 
     for (step_idx, &t) in scheduler.timesteps().to_vec().iter().enumerate() {
         // Inpainting / img2img: skip the high-noise steps (sigma > start σ).
@@ -1320,7 +1378,7 @@ fn main() -> ExitCode {
             // sub-tensors in order.
             let masked = masked_init_latent.as_ref().unwrap();
             let mask_l = mask_lat_for_unet.as_ref().unwrap();
-            let mut push_one = |latent_input: &mut Vec<f32>| {
+            let push_one = |latent_input: &mut Vec<f32>| {
                 latent_input.extend_from_slice(&latent);          // 4 ch
                 latent_input.extend_from_slice(masked);            // 4 ch
                 latent_input.extend_from_slice(&mask_l[..lat_pixel]); // 1 ch
@@ -1504,6 +1562,19 @@ fn main() -> ExitCode {
         }
 
         latent = scheduler.step(&eps, step_idx, &latent);
+
+        if let Some(ref amg) = amg_cfg {
+            if step_idx + 1 < total_steps || total_steps <= 1 {
+                klearu_diffusion::pipeline::apply_amg_denoise_chw(
+                    &mut latent,
+                    latent_c,
+                    latent_h,
+                    latent_w,
+                    amg,
+                    gpu_residence,
+                );
+            }
+        }
 
         // ===== Inpainting / img2img per-step blend =====
         // Native-inpaint UNets handle mask via the 9-channel input; no

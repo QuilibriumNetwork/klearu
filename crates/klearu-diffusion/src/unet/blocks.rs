@@ -79,6 +79,33 @@ impl DownBlock2D {
         (x, skips, skip_channels, h_cur, w_cur)
     }
 
+    /// Shallow DeepCache helper: run only the resnets + attentions of this
+    /// down block (skipping its trailing downsample), producing the exact 2
+    /// skip tensors consumed by the mirrored shallow up block.
+    pub fn forward_no_downsample(
+        &self,
+        input: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+    ) -> (Vec<f32>, Vec<Vec<f32>>, Vec<usize>, usize, usize) {
+        let mut x = input.to_vec();
+        let mut skips = Vec::with_capacity(self.resnets.len());
+        let mut skip_channels = Vec::with_capacity(self.resnets.len());
+        for (i, resnet) in self.resnets.iter().enumerate() {
+            x = resnet.forward(&x, n, h, w, time_emb);
+            if let Some(attns) = &self.attentions {
+                x = attns[i].forward(&x, n, h, w, text_emb, text_seq);
+            }
+            skips.push(x.clone());
+            skip_channels.push(self.channels_out);
+        }
+        (x, skips, skip_channels, h, w)
+    }
+
     /// GPU-resident forward. Same semantics as `forward` but with all data
     /// flowing through GpuTensors. Returns skip states as cloned GpuTensors.
     #[cfg(feature = "metal")]

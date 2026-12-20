@@ -49,6 +49,8 @@ struct Args {
     cfg_scale: f32,
     time_shift: f32,
     solver: OdeSolver,
+    wy_rank: Option<usize>,
+    tropical_topk: Option<usize>,
     seed: u64,
     out: Option<PathBuf>,
     latent_out: Option<PathBuf>,
@@ -70,6 +72,8 @@ fn parse_args() -> Result<Args, String> {
         cfg_scale: 4.0,
         time_shift: 1.0,
         solver: OdeSolver::Heun,
+        wy_rank: None,
+        tropical_topk: None,
         seed: 42,
         out: None,
         latent_out: None,
@@ -104,6 +108,8 @@ fn parse_args() -> Result<Args, String> {
                     other => return Err(format!("unknown solver {other:?} (expected euler|heun)")),
                 };
             }
+            "--wy-rank" => a.wy_rank = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
+            "--tropical-topk" => a.tropical_topk = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--seed" => a.seed = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--out" => a.out = Some(PathBuf::from(next(&mut i)?)),
             "--latent-out" => a.latent_out = Some(PathBuf::from(next(&mut i)?)),
@@ -143,6 +149,8 @@ fn print_help() {
     eprintln!("  --cfg-scale F           classifier-free guidance scale (default: 4.0)");
     eprintln!("  --time-shift F          SD3/Flux time shift (default: 1.0)");
     eprintln!("  --solver euler|heun     ODE solver (default: heun)");
+    eprintln!("  --wy-rank N             apply/override Compact WY preconditioner rank on load");
+    eprintln!("  --tropical-topk N       override tropical (max,+) attention candidate top-k");
     eprintln!("  --seed N                initial Gaussian noise seed (default: 42)");
     eprintln!("  --out FILE              output PNG path (requires --sd-checkpoint)");
     eprintln!("  --latent-out FILE       optional output .safetensors path for raw latent");
@@ -202,22 +210,33 @@ fn load_sd_vae(loader: &SingleFileLoader) -> ImgResult<AutoencoderKL> {
 fn run(args: Args) -> ImgResult<()> {
     eprintln!("[flow_sample] loading checkpoint {} …", args.checkpoint.display());
     let (raw_model, ema) = load_flow_model(&args.checkpoint)?;
-    let model = if args.use_ema {
-        if let Some(ref e) = ema {
+    let mut model = if args.use_ema {
+        if let Some(e) = ema {
             eprintln!("[flow_sample] using EMA shadow weights (updates={})", e.updates);
-            &e.shadow
+            e.shadow
         } else {
-            &raw_model
+            raw_model
         }
     } else {
-        &raw_model
+        raw_model
     };
+    if let Some(wy_k) = args.wy_rank {
+        model.apply_wy_preconditioning(wy_k);
+    }
+    if let Some(topk) = args.tropical_topk {
+        model.config.tropical_attn_topk = topk;
+    }
     let cfg = &model.config;
     eprintln!(
-        "[flow_sample] model: {:.2}M params | {}L x {}d | latent {}x{}x{}",
+        "[flow_sample] model: {:.2}M params | {}L x {}d | mlp={:?} cayley={} ldr={} wy={} tropical={} | latent {}x{}x{}",
         model.param_count() as f64 / 1e6,
         cfg.num_layers,
         cfg.hidden_size,
+        cfg.mlp_type,
+        cfg.cayley_rotor_rank,
+        cfg.ldr_proj_rank,
+        cfg.wy_precond_rank,
+        cfg.tropical_attn_topk,
         cfg.latent_channels,
         cfg.latent_h,
         cfg.latent_w,
@@ -307,7 +326,7 @@ fn run(args: Args) -> ImgResult<()> {
     );
     let t0 = Instant::now();
     let latent = sample_flow_latents(
-        model,
+        &model,
         &text_cond,
         &pooled_cond,
         l_text,

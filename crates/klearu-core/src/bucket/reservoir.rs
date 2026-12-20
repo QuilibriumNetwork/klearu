@@ -1,67 +1,77 @@
 use super::{Bucket, NeuronId};
 use serde::{Deserialize, Serialize};
 
-/// Reservoir-sampling bucket.
+/// Reservoir-sampling bucket using single-draw Algorithm R (Vitter, 1985) with
+/// lazy allocation, deduplication, and per-bucket salt.
 ///
-/// Uses Algorithm R (Vitter, 1985): the first `capacity` items are stored
-/// directly; each subsequent item replaces a uniformly random existing item
-/// with probability `capacity / count`.  This guarantees that at any point
-/// every item seen so far had an equal probability of being in the bucket.
-///
-/// The RNG is deterministic and derived solely from the running insertion
-/// count, so no RNG state needs to be serialised.
+/// The first `capacity` unique items are stored directly; each subsequent unique
+/// item draws a single uniform index `j` in `[0, count)` and, if `j < capacity`,
+/// directly replaces `data[j]`. Every unique item seen so far has equal
+/// probability `min(1, capacity / count)` of residing in the bucket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReservoirBucket {
     data: Vec<NeuronId>,
     capacity: usize,
-    /// Total number of insertions ever performed (including evicted items).
+    /// Effective number of unique items observed in the stream.
     count: u64,
+    /// Per-(table, bucket) salt to decorrelate sampling across tables/buckets.
+    #[serde(default)]
+    salt: u64,
 }
 
 impl ReservoirBucket {
-    /// Create a new reservoir bucket with the given maximum capacity.
+    /// Create a new lazily-allocated reservoir bucket with the given maximum capacity.
     pub fn new(capacity: usize) -> Self {
+        Self::new_with_salt(capacity, 0)
+    }
+
+    /// Create a new lazily-allocated reservoir bucket with a `(table, bucket)` salt.
+    pub fn new_with_salt(capacity: usize, salt: u64) -> Self {
         assert!(capacity > 0, "bucket capacity must be positive");
         Self {
-            data: Vec::with_capacity(capacity),
+            data: Vec::new(),
             capacity,
             count: 0,
+            salt,
         }
     }
 
-    /// Total number of items ever inserted (including those that were evicted
-    /// or rejected by the reservoir sampling step).
+    /// Total effective insertions observed (reconciled on `remove`).
     pub fn total_insertions(&self) -> u64 {
         self.count
     }
 
-    /// Simple deterministic hash used as a lightweight PRNG seeded by the
-    /// insertion counter.  Returns a value in `[0, bound)`.
+    /// Deterministic SplitMix64 + Lemire fast unbiased range reduction in `[0, bound)`.
+    #[inline]
     fn deterministic_rand(seed: u64, bound: u64) -> u64 {
-        // SplitMix64 -- a fast, well-distributed bijective mixer.
-        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z = z ^ (z >> 31);
-        z % bound
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z as u128 * bound as u128) >> 64) as u64
     }
 }
 
 impl Bucket for ReservoirBucket {
     fn insert(&mut self, id: NeuronId) {
+        // Deduplicate: ignore already-present IDs without corrupting `count`.
+        if self.data.contains(&id) {
+            return;
+        }
+
         self.count += 1;
 
         if self.data.len() < self.capacity {
             self.data.push(id);
         } else {
-            // With probability capacity / count, replace a random element.
-            // Mix the neuron id into the seed so that different ids inserted
-            // at the same count position yield different random outcomes.
-            let seed = self.count.wrapping_mul(0x517cc1b727220a95).wrapping_add(id as u64);
+            // Single-draw Algorithm R: draw j in [0, count); if j < capacity, replace data[j].
+            let seed = self
+                .salt
+                .wrapping_add(self.count.wrapping_mul(0x517C_C1B7_2722_0A95))
+                ^ (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let j = Self::deterministic_rand(seed, self.count);
-            if j < self.capacity as u64 {
-                let slot = Self::deterministic_rand(seed.wrapping_add(1), self.capacity as u64);
-                self.data[slot as usize] = id;
+            if (j as usize) < self.capacity {
+                self.data[j as usize] = id;
             }
         }
     }
@@ -69,6 +79,12 @@ impl Bucket for ReservoirBucket {
     fn remove(&mut self, id: NeuronId) -> bool {
         if let Some(pos) = self.data.iter().position(|&x| x == id) {
             self.data.swap_remove(pos);
+            // Reconcile stream count so subsequent inserts remain consistent.
+            self.count = if self.data.is_empty() {
+                0
+            } else {
+                self.count.saturating_sub(1).max(self.data.len() as u64)
+            };
             true
         } else {
             false
@@ -94,11 +110,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_new_bucket() {
-        let b = ReservoirBucket::new(4);
+    fn test_new_bucket_is_lazily_allocated() {
+        let b = ReservoirBucket::new(128);
         assert!(b.is_empty());
         assert_eq!(b.len(), 0);
         assert_eq!(b.total_insertions(), 0);
+        assert_eq!(b.data.capacity(), 0, "empty bucket must not eagerly allocate");
     }
 
     #[test]
@@ -115,10 +132,22 @@ mod tests {
         b.insert(3);
         assert_eq!(b.len(), 3);
         assert_eq!(b.total_insertions(), 3);
-        // All three must be present when under capacity.
         assert!(b.contents().contains(&1));
         assert!(b.contents().contains(&2));
         assert!(b.contents().contains(&3));
+    }
+
+    #[test]
+    fn test_insert_deduplicates() {
+        let mut b = ReservoirBucket::new(3);
+        b.insert(1);
+        b.insert(2);
+        b.insert(3);
+        b.insert(2);
+        b.insert(1);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.total_insertions(), 3);
+        assert_eq!(b.contents(), &[1, 2, 3]);
     }
 
     #[test]
@@ -133,10 +162,8 @@ mod tests {
 
     #[test]
     fn test_deterministic_behaviour() {
-        // Two buckets with the same capacity and same insertion sequence
-        // must produce identical contents.
-        let mut b1 = ReservoirBucket::new(4);
-        let mut b2 = ReservoirBucket::new(4);
+        let mut b1 = ReservoirBucket::new_with_salt(4, 12345);
+        let mut b2 = ReservoirBucket::new_with_salt(4, 12345);
         for i in 0..50 {
             b1.insert(i);
             b2.insert(i);
@@ -145,14 +172,31 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_existing() {
+    fn test_different_salts_decorrelate_evictions() {
+        let mut b1 = ReservoirBucket::new_with_salt(4, 1);
+        let mut b2 = ReservoirBucket::new_with_salt(4, 2);
+        for i in 0..100 {
+            b1.insert(i);
+            b2.insert(i);
+        }
+        assert_ne!(b1.contents(), b2.contents());
+    }
+
+    #[test]
+    fn test_remove_reconciles_count() {
         let mut b = ReservoirBucket::new(4);
         b.insert(10);
         b.insert(20);
         b.insert(30);
         assert!(b.remove(20));
         assert_eq!(b.len(), 2);
+        assert_eq!(b.total_insertions(), 2);
         assert!(!b.contents().contains(&20));
+
+        assert!(b.remove(10));
+        assert!(b.remove(30));
+        assert_eq!(b.len(), 0);
+        assert_eq!(b.total_insertions(), 0);
     }
 
     #[test]
@@ -185,7 +229,6 @@ mod tests {
         let mut b = ReservoirBucket::new(1);
         b.insert(10);
         assert_eq!(b.len(), 1);
-        // Insert many more -- bucket should never exceed capacity 1.
         for i in 11..100 {
             b.insert(i);
         }
@@ -194,40 +237,32 @@ mod tests {
 
     #[test]
     fn test_reservoir_sampling_fairness() {
-        // Statistical test: insert 0..=9 into capacity-5 bucket 10000 times,
-        // count how often each id appears.  Every id should appear roughly
-        // 50% of the time (5/10).  We allow a generous margin.
         let trials = 10_000;
         let mut counts = [0u32; 10];
 
         for trial in 0..trials {
-            let mut b = ReservoirBucket::new(5);
-            // Use a different "universe" offset per trial to avoid identical
-            // deterministic sequences.  We vary the IDs so the deterministic
-            // RNG gets exercised differently.
+            let mut b = ReservoirBucket::new_with_salt(5, trial as u64);
             for i in 0..10u32 {
-                // Inject trial number into the id so each trial is distinct.
-                b.insert(i + trial * 1000);
+                b.insert(i);
             }
             for &id in b.contents() {
-                let original = (id - trial * 1000) as usize;
-                counts[original] += 1;
+                counts[id as usize] += 1;
             }
         }
 
-        let expected = (trials * 5 / 10) as f64; // 5000
+        let expected = (trials * 5 / 10) as f64;
         for (id, &c) in counts.iter().enumerate() {
             let ratio = c as f64 / expected;
             assert!(
-                (0.5..=1.5).contains(&ratio),
-                "id {id} appeared {c} times, expected ~{expected} (ratio {ratio:.2})"
+                (0.9..=1.1).contains(&ratio),
+                "id {id} appeared {c} times, expected ~{expected} (ratio {ratio:.3})"
             );
         }
     }
 
     #[test]
     fn test_serde_roundtrip() {
-        let mut b = ReservoirBucket::new(4);
+        let mut b = ReservoirBucket::new_with_salt(4, 77);
         b.insert(1);
         b.insert(2);
         b.insert(3);

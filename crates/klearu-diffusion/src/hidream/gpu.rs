@@ -28,14 +28,16 @@ use crate::hidream::layers::Linear;
 use crate::hidream::model::{Attention, DecoderLayer, Mlp};
 use crate::hidream::mrope;
 use crate::metal_backend::{
-    add_shifted_f16_gpu, begin_batch, bias_add_f16_gpu, blit_copy_f16, concat_seq_hl_f16_gpu,
-    eadd_f16_gpu, flash_attention_best_f16_gpu, flash_attention_causal_metal,
-    flash_attention_gqa_f16_gpu, gqa_repeat_f16_gpu, permute_hl_to_lh_f16_gpu,
-    permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rms_norm_f16_gpu_out, rope_apply_f16_gpu,
-    scoped_f32_sgemm, sgemm_f16_a_btrans_buf, split_3_f16_gpu, swiglu_split_f16_gpu,
-    upload_bf16_bytes, upload_f32_as_f16_buffer, AttentionMask, GpuDtype, GpuTensor,
+    add_shifted_f16_gpu, begin_batch, blit_copy_f16, concat_seq_hl_f16_gpu, eadd_f16_gpu,
+    eadd_scaled_f16_gpu, flash_attention_best_f16_gpu, flash_attention_causal_metal,
+    flash_attention_gqa_f16_gpu, flash_attention_gqa_strided_d128_gpu, gqa_repeat_f16_gpu,
+    permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rms_norm_f16_gpu_out,
+    rope_apply_f16_gpu, scoped_f32_sgemm, sgemm_quant_epilogue_gpu, split_3_f16_gpu,
+    swiglu_split_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer, AttentionMask, GpuDtype,
+    GpuQuantWeight, GpuTensor,
 };
 use crate::weight::loader::ComponentTensors;
+use crate::weight::quant::WeightQuant;
 use crate::Result;
 use metal::Buffer;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -123,12 +125,66 @@ fn load_bf16_concat_buffer(comp: &ComponentTensors, tensors: &[(&str, usize)]) -
     Ok(upload_bf16_bytes(&bytes))
 }
 
-/// A linear layer whose weight is converted to a **persistent bf16 GPU buffer**
-/// once at construction (the f32 source is dropped). This keeps the resident
-/// footprint at bf16 (~16 GB for the 8B model) instead of holding 32 GB of f32
-/// masters. Weight is `[out_features, in_features]` row-major.
+/// Load one named tensor into a persistent GPU weight (`bf16`, `Q8_0`, or `Q4_0`),
+/// checking that its element count matches `out_f * in_f`.
+fn load_quant_weight(
+    comp: &ComponentTensors,
+    name: &str,
+    out_f: usize,
+    in_f: usize,
+    quant: WeightQuant,
+) -> Result<GpuQuantWeight> {
+    let expect_numel = out_f * in_f;
+    let numel = comp.numel(name)
+        .ok_or_else(|| crate::DiffusionError::MissingTensor(name.to_string()))?;
+    if numel != expect_numel {
+        return Err(crate::DiffusionError::ShapeMismatch {
+            expected: format!("{expect_numel} elements in {name}"),
+            got: format!("{numel}"),
+        });
+    }
+    if comp.bf16_fidelity_of(name).is_some_and(|f| f.loses_precision()) {
+        tracing::debug!(tensor = name, "f16 source stored as bf16: 3 mantissa bits dropped");
+    }
+    let bytes = comp.get_bf16(name)?;
+    Ok(GpuQuantWeight::from_bf16_bytes(&bytes, out_f, in_f, quant))
+}
+
+/// Load and concatenate multiple named bf16 tensors along their leading
+/// (`out_features`) row dimension into one persistent GPU weight (`bf16`, `Q8_0`, or `Q4_0`).
+fn load_quant_concat_weight(
+    comp: &ComponentTensors,
+    tensors: &[(&str, usize)],
+    out_f: usize,
+    in_f: usize,
+    quant: WeightQuant,
+) -> Result<GpuQuantWeight> {
+    let total_elems: usize = tensors.iter().map(|&(_, n)| n).sum();
+    debug_assert_eq!(total_elems, out_f * in_f);
+    let mut bytes = Vec::with_capacity(total_elems * 2);
+    for &(name, expect_numel) in tensors {
+        let numel = comp
+            .numel(name)
+            .ok_or_else(|| crate::DiffusionError::MissingTensor(name.to_string()))?;
+        if numel != expect_numel {
+            return Err(crate::DiffusionError::ShapeMismatch {
+                expected: format!("{expect_numel} elements in {name}"),
+                got: format!("{numel}"),
+            });
+        }
+        if comp.bf16_fidelity_of(name).is_some_and(|f| f.loses_precision()) {
+            tracing::debug!(tensor = name, "f16 source stored as bf16: 3 mantissa bits dropped");
+        }
+        let part = comp.get_bf16(name)?;
+        bytes.extend_from_slice(&part);
+    }
+    Ok(GpuQuantWeight::from_bf16_bytes(&bytes, out_f, in_f, quant))
+}
+
+/// A linear layer whose weight is stored in a persistent GPU buffer (`bf16`,
+/// `Q8_0`, or `Q4_0` via `KLEARU_WEIGHT_QUANT=q8|q4`), `[out_features, in_features]` row-major.
 pub struct GpuLinear {
-    pub weight_buf: Buffer,
+    pub weight: GpuQuantWeight,
     pub bias_buf: Option<Buffer>,
     pub in_features: usize,
     pub out_features: usize,
@@ -136,9 +192,19 @@ pub struct GpuLinear {
 
 impl GpuLinear {
     pub fn from_f32(weight: &[f32], bias: Option<&[f32]>, in_f: usize, out_f: usize) -> Self {
+        Self::from_f32_quant(weight, bias, in_f, out_f, WeightQuant::Bf16)
+    }
+
+    pub fn from_f32_quant(
+        weight: &[f32],
+        bias: Option<&[f32]>,
+        in_f: usize,
+        out_f: usize,
+        quant: WeightQuant,
+    ) -> Self {
         debug_assert_eq!(weight.len(), in_f * out_f);
         Self {
-            weight_buf: upload_f32_as_f16_buffer(weight),
+            weight: GpuQuantWeight::from_f32(weight, out_f, in_f, quant),
             bias_buf: bias.map(upload_f32_as_f16_buffer),
             in_features: in_f,
             out_features: out_f,
@@ -146,7 +212,7 @@ impl GpuLinear {
     }
 
     pub fn from_cpu(l: &super::layers::Linear) -> Self {
-        Self::from_f32(&l.weight, l.bias.as_deref(), l.in_features, l.out_features)
+        Self::from_f32_quant(&l.weight, l.bias.as_deref(), l.in_features, l.out_features, WeightQuant::from_env())
     }
 
     /// Fuse multiple row-major `[out_i, in_f]` CPU linear layers sharing `in_f`
@@ -178,43 +244,49 @@ impl GpuLinear {
         } else {
             None
         };
-        Self::from_f32(&weight, bias.as_deref(), in_f, out_f)
+        Self::from_f32_quant(&weight, bias.as_deref(), in_f, out_f, WeightQuant::from_env())
     }
 
-    /// Load `{prefix}.weight` (+ optional `{prefix}.bias`) straight into bf16
-    /// GPU buffers.
-    ///
-    /// Uses the direct bf16 path: for a bf16-native checkpoint (Qwen3-VL ships
-    /// bf16) the weight goes mmap → `MTLBuffer` as one `memcpy`, with no f32
-    /// temporary at any point. The older `get_f32` + `upload_f32_as_f16_buffer`
-    /// route produced identical bits — bf16 → f32 → bf16 is exact — but
-    /// materialised a 2x-sized f32 Vec per tensor on the way.
+    /// Load `{prefix}.weight` (+ optional `{prefix}.bias`) straight into GPU buffers
+    /// (respecting `KLEARU_WEIGHT_QUANT` when `allow_quant` is true).
     pub fn load(comp: &ComponentTensors, prefix: &str, in_f: usize, out_f: usize, bias: bool) -> Result<Self> {
+        Self::load_with_quant(comp, prefix, in_f, out_f, bias, WeightQuant::from_env())
+    }
+
+    pub fn load_with_quant(
+        comp: &ComponentTensors,
+        prefix: &str,
+        in_f: usize,
+        out_f: usize,
+        bias: bool,
+        quant: WeightQuant,
+    ) -> Result<Self> {
         let wname = format!("{prefix}.weight");
-        let weight_buf = load_bf16_buffer(comp, &wname, in_f * out_f)?;
+        let weight = load_quant_weight(comp, &wname, out_f, in_f, quant)?;
         let bias_buf = if bias {
             Some(load_bf16_buffer(comp, &format!("{prefix}.bias"), out_f)?)
         } else {
             None
         };
-        Ok(Self { weight_buf, bias_buf, in_features: in_f, out_features: out_f })
+        Ok(Self { weight, bias_buf, in_features: in_f, out_features: out_f })
     }
 
     /// Load and fuse multiple `{prefix_i}.weight` (+ optional `.bias`) tensors
-    /// sharing `in_f` into one persistent bf16 `GpuLinear` (zero duplicate weights).
+    /// sharing `in_f` into one persistent GPU `GpuLinear` (respecting `KLEARU_WEIGHT_QUANT`).
     pub fn load_concat(
         comp: &ComponentTensors,
         parts: &[(&str, usize)],
         in_f: usize,
         bias: bool,
     ) -> Result<Self> {
+        let quant = WeightQuant::from_env();
         let out_f: usize = parts.iter().map(|&(_, o)| o).sum();
         let w_names: Vec<(String, usize)> = parts
             .iter()
             .map(|&(p, o)| (format!("{p}.weight"), o * in_f))
             .collect();
         let w_refs: Vec<(&str, usize)> = w_names.iter().map(|(s, n)| (s.as_str(), *n)).collect();
-        let weight_buf = load_bf16_concat_buffer(comp, &w_refs)?;
+        let weight = load_quant_concat_weight(comp, &w_refs, out_f, in_f, quant)?;
         let bias_buf = if bias {
             let b_names: Vec<(String, usize)> = parts
                 .iter()
@@ -225,18 +297,40 @@ impl GpuLinear {
         } else {
             None
         };
-        Ok(Self { weight_buf, bias_buf, in_features: in_f, out_features: out_f })
+        Ok(Self { weight, bias_buf, in_features: in_f, out_features: out_f })
     }
 
-    /// `out[m, out_f] = x[m, in_f] · weightᵀ (+ bias)`, all GPU-resident.
+    /// `out[m, out_f] = x[m, in_f] · weightᵀ (+ bias)` with single-dispatch fused bias epilogue.
     pub fn forward(&self, x: &GpuTensor, m: usize) -> GpuTensor {
         debug_assert_eq!(x.elements(), m * self.in_features);
         let mut out = GpuTensor::new_f16(vec![m, self.out_features]);
-        sgemm_f16_a_btrans_buf(&out.buffer, &x.buffer, &self.weight_buf, m, self.out_features, self.in_features);
-        if let Some(b) = &self.bias_buf {
-            bias_add_f16_gpu(&mut out, b, 1, self.out_features);
-        }
+        sgemm_quant_epilogue_gpu(
+            &mut out,
+            x,
+            &self.weight,
+            self.bias_buf.as_ref(),
+            false,
+            m,
+            self.out_features,
+            self.in_features,
+        );
         out
+    }
+
+    /// Fused linear + residual accumulate: `acc[m, out_f] += x[m, in_f] · weightᵀ (+ bias)`.
+    pub fn forward_add(&self, x: &GpuTensor, acc: &mut GpuTensor, m: usize) {
+        debug_assert_eq!(x.elements(), m * self.in_features);
+        debug_assert_eq!(acc.elements(), m * self.out_features);
+        sgemm_quant_epilogue_gpu(
+            acc,
+            x,
+            &self.weight,
+            self.bias_buf.as_ref(),
+            true,
+            m,
+            self.out_features,
+            self.in_features,
+        );
     }
 }
 
@@ -255,6 +349,119 @@ pub struct HiDreamKvCache {
     pub layers: Vec<HiDreamLayerKv>,
 }
 
+/// Apply exact causal self-attention fixup for rows `0..n_text` on flat LH
+/// `(q, k, v, out)` buffers when a bidirectional kernel was used on the full
+/// sequence `[0..n]`.
+#[allow(clippy::too_many_arguments)]
+fn apply_causal_prefix_fixup(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    out: &GpuTensor,
+    n_text: usize,
+    nh: usize,
+    nkv: usize,
+    dh: usize,
+    scale: f32,
+) {
+    let n_rep = nh / nkv;
+    let qf = download_prefix(q, n_text * nh * dh);
+    let kf = download_prefix(k, n_text * nkv * dh);
+    let vf = download_prefix(v, n_text * nkv * dh);
+    let mut o_text = vec![0.0_f32; n_text * nh * dh];
+    let mut scores = vec![0.0_f32; n_text];
+    for qi in 0..n_text {
+        let last = qi + 1;
+        for h in 0..nh {
+            let kv_h = h / n_rep;
+            let q_off = (qi * nh + h) * dh;
+            let mut max = f32::NEG_INFINITY;
+            for (ki, sc) in scores[..last].iter_mut().enumerate() {
+                let k_off = (ki * nkv + kv_h) * dh;
+                let mut s = 0.0_f32;
+                for d in 0..dh {
+                    s += qf[q_off + d] * kf[k_off + d];
+                }
+                s *= scale;
+                *sc = s;
+                if s > max {
+                    max = s;
+                }
+            }
+            let mut sum = 0.0_f32;
+            for s in scores[..last].iter_mut() {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            let o_off = (qi * nh + h) * dh;
+            for (ki, &w) in scores[..last].iter().enumerate() {
+                let w = w * inv;
+                let v_off = (ki * nkv + kv_h) * dh;
+                for d in 0..dh {
+                    o_text[o_off + d] += w * vf[v_off + d];
+                }
+            }
+        }
+    }
+    write_prefix(out, &o_text);
+}
+
+/// Dispatch bidirectional flat-LH GQA exotic attention (`MaxVolAca` or `Fmm`).
+/// Assumes `q: [seq, nh*dh]`, `k,v: [seq, nkv*dh]` with `text_len` pinned prefix tokens
+/// (`[text | grid]`).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_exotic_attention_lh(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    seq: usize,
+    nh: usize,
+    nkv: usize,
+    dh: usize,
+    mode: crate::exotic_attn::ExoticAttnMode,
+    grid_hw: Option<(usize, usize)>,
+    text_len: usize,
+) -> GpuTensor {
+    match mode {
+        crate::exotic_attn::ExoticAttnMode::MaxVolAca(cfg) => {
+            crate::exotic_attn::maxvol_aca_attention_gpu(q, k, v, seq, nh, nkv, dh, &cfg)
+        }
+        crate::exotic_attn::ExoticAttnMode::Fmm(base_cfg) => {
+            let resolved = grid_hw
+                .filter(|&(gh, gw)| gh > 0 && gw > 0 && gh * gw <= seq)
+                .map(|(gh, gw)| (gh, gw, seq - gh * gw))
+                .or_else(|| {
+                    let img_len = seq.saturating_sub(text_len);
+                    if img_len > 0 {
+                        crate::layers::attention::infer_grid_2d(img_len)
+                            .map(|(gh, gw)| (gh, gw, text_len))
+                    } else {
+                        crate::layers::attention::infer_grid_2d(seq)
+                            .map(|(gh, gw)| (gh, gw, 0))
+                    }
+                });
+            if let Some((gh, gw, tlen)) = resolved {
+                let fmm_cfg = crate::exotic_attn::FmmConfig::image_2d(
+                    gh,
+                    gw,
+                    base_cfg.leaf_h,
+                    base_cfg.leaf_w,
+                )
+                .with_text(tlen, false);
+                let plan = crate::exotic_attn::FmmTreePlan::build(fmm_cfg);
+                crate::exotic_attn::fmm_attention_gpu(q, k, v, nh, nkv, dh, &plan)
+            } else {
+                let fallback = crate::exotic_attn::MaxVolAcaConfig::default();
+                crate::exotic_attn::maxvol_aca_attention_gpu(q, k, v, seq, nh, nkv, dh, &fallback)
+            }
+        }
+        crate::exotic_attn::ExoticAttnMode::None => {
+            unreachable!("dispatch_exotic_attention_lh requires active ExoticAttnMode")
+        }
+    }
+}
+
 /// Precomputed per-prompt GPU state for text-to-image denoising, reused across
 /// every denoise step.
 pub struct HiDreamPreparedT2i {
@@ -267,6 +474,10 @@ pub struct HiDreamPreparedT2i {
     pub suffix_len: usize,
     /// Number of image patch tokens (`h_patches * w_patches`).
     pub image_len: usize,
+    /// Patch grid height (`h_patches`).
+    pub img_h: usize,
+    /// Patch grid width (`w_patches`).
+    pub img_w: usize,
     /// Last text token id (`Some(text_ids[prefix_len])` when `txt_len > 0`).
     /// Normally `TMS_TOKEN_ID` (replaced with timestep embedding each step).
     pub last_txt_id: Option<u32>,
@@ -402,69 +613,85 @@ impl GpuAttention {
         let (q, k, v) = self.project_qkv_rope(normed, n, cos, sin);
         lap!("qkv+norm+rope");
 
-        // 3. Head-major permute + GPU hybrid-mask GQA FlashAttention.
-        //    For standard head dims (32, 64, 96, 128 — HiDream-O1 uses 128),
-        //    a single GPU kernel handles GQA and the hybrid causal/bidirectional
-        //    mask with zero gqa_repeat, zero O(L²) score matrix, and zero CPU syncs!
-        let q_hl = permute_lh_to_hl_f16_gpu(&q, 1, n, nh, dh); // [nh, n, dh]
-        let k_hl0 = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh); // [nkv, n, dh]
-        let v_hl0 = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
-        let mut o_hl = GpuTensor::new_f16(vec![nh * n * dh]);
+        // 3. Opt-in exotic sub-quadratic GPU attention (`KLEARU_EXOTIC_ATTN=maxvol|fmm`)
+        //    for bidirectional joint/image tokens, preserving exact causal prefix rows.
         let n_text = txt_len.saturating_sub(1);
+        let exotic_mode = if n >= 64 {
+            crate::exotic_attn::ExoticAttnMode::from_env()
+        } else {
+            crate::exotic_attn::ExoticAttnMode::None
+        };
+        if exotic_mode != crate::exotic_attn::ExoticAttnMode::None {
+            let out = dispatch_exotic_attention_lh(
+                &q,
+                &k,
+                &v,
+                n,
+                nh,
+                nkv,
+                dh,
+                exotic_mode,
+                None,
+                txt_len,
+            );
+            if n_text > 0 {
+                apply_causal_prefix_fixup(&q, &k, &v, &out, n_text, nh, nkv, dh, scale);
+            }
+            begin_batch();
+            lap!("attn");
+            let result = self.o_proj.forward(&out, n);
+            lap!("o_proj");
+            if prof {
+                PROF_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            return result;
+        }
+
+        // 4. Zero-permute strided GQA FlashAttention for dh == 128 (HiDream-O1 / Qwen3-VL),
+        //    falling back to permuted path for other head dims.
         let mask = if n_text > 0 {
             AttentionMask::HybridPrefixCausal(n_text)
         } else {
             AttentionMask::None
         };
-        let out = if flash_attention_gqa_f16_gpu(
-            &q_hl, &k_hl0, &v_hl0, &mut o_hl, 1, nh, nkv, n, n, n, dh, scale, mask,
-        ) {
-            lap!("attn");
-            permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh)
-        } else {
-            // Fallback for tiny test head_dims (e.g. dh = 16).
-            let mut k_hl = GpuTensor::new_f16(vec![nh * n * dh]);
-            let mut v_hl = GpuTensor::new_f16(vec![nh * n * dh]);
-            gqa_repeat_f16_gpu(&k_hl0, &mut k_hl, n_rep, n * dh);
-            gqa_repeat_f16_gpu(&v_hl0, &mut v_hl, n_rep, n * dh);
-            flash_attention_best_f16_gpu(&q_hl, &k_hl, &v_hl, &mut o_hl, 1, nh, n, n, dh, scale);
-            let out = permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh);
-            lap!("attn");
-            if n_text > 0 {
-                let qf = download_prefix(&q, n_text * nh * dh);
-                let kf = download_prefix(&k, n_text * nkv * dh);
-                let vf = download_prefix(&v, n_text * nkv * dh);
-                let mut o_text = vec![0.0_f32; n_text * nh * dh];
-                let mut scores = vec![0.0_f32; n_text];
-                for qi in 0..n_text {
-                    let last = qi + 1;
-                    for h in 0..nh {
-                        let kv_h = h / n_rep;
-                        let q_off = (qi * nh + h) * dh;
-                        let mut max = f32::NEG_INFINITY;
-                        for (ki, sc) in scores[..last].iter_mut().enumerate() {
-                            let k_off = (ki * nkv + kv_h) * dh;
-                            let mut s = 0.0_f32;
-                            for d in 0..dh { s += qf[q_off + d] * kf[k_off + d]; }
-                            s *= scale;
-                            *sc = s;
-                            if s > max { max = s; }
-                        }
-                        let mut sum = 0.0_f32;
-                        for s in scores[..last].iter_mut() { *s = (*s - max).exp(); sum += *s; }
-                        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-                        let o_off = (qi * nh + h) * dh;
-                        for (ki, &w) in scores[..last].iter().enumerate() {
-                            let w = w * inv;
-                            let v_off = (ki * nkv + kv_h) * dh;
-                            for d in 0..dh { o_text[o_off + d] += w * vf[v_off + d]; }
-                        }
-                    }
-                }
-                write_prefix(&out, &o_text);
-                begin_batch();
+        let out = if dh == 128 {
+            let mut ctx = GpuTensor::new_f16(vec![n, nh * dh]);
+            let q_s = (nh * dh, dh, n * nh * dh);
+            let kv_s = (nkv * dh, dh, n * nkv * dh);
+            if flash_attention_gqa_strided_d128_gpu(
+                &q, &k, &v, &mut ctx, 1, nh, nkv, n, scale, q_s, kv_s, kv_s, q_s,
+                &[n], None, (0, nh), mask,
+            ) {
+                lap!("attn");
+                ctx
+            } else {
+                unreachable!("strided d128 bf16 FA failed unexpectedly")
             }
-            out
+        } else {
+            let q_hl = permute_lh_to_hl_f16_gpu(&q, 1, n, nh, dh); // [nh, n, dh]
+            let k_hl0 = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh); // [nkv, n, dh]
+            let v_hl0 = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
+            let mut o_hl = GpuTensor::new_f16(vec![nh * n * dh]);
+            if flash_attention_gqa_f16_gpu(
+                &q_hl, &k_hl0, &v_hl0, &mut o_hl, 1, nh, nkv, n, n, n, dh, scale, mask,
+            ) {
+                lap!("attn");
+                permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh)
+            } else {
+                // Fallback for tiny test head_dims (e.g. dh = 16).
+                let mut k_hl = GpuTensor::new_f16(vec![nh * n * dh]);
+                let mut v_hl = GpuTensor::new_f16(vec![nh * n * dh]);
+                gqa_repeat_f16_gpu(&k_hl0, &mut k_hl, n_rep, n * dh);
+                gqa_repeat_f16_gpu(&v_hl0, &mut v_hl, n_rep, n * dh);
+                flash_attention_best_f16_gpu(&q_hl, &k_hl, &v_hl, &mut o_hl, 1, nh, n, n, dh, scale);
+                let out = permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh);
+                lap!("attn");
+                if n_text > 0 {
+                    apply_causal_prefix_fixup(&q, &k, &v, &out, n_text, nh, nkv, dh, scale);
+                    begin_batch();
+                }
+                out
+            }
         };
         lap!("text_attn");
 
@@ -477,19 +704,38 @@ impl GpuAttention {
         result
     }
 
-    /// Fully causal self-attention on GPU. Returns `(attn_out [n, hidden],
+    /// Fully causal self-attention on GPU. Returns `(ctx [n, nh*dh],
     /// k_hl [nkv, n, dh], v_hl [nkv, n, dh])`.
-    fn forward_causal_with_kv(
+    fn forward_causal_ctx_and_kv(
         &self,
         normed: &GpuTensor,
         n: usize,
         cos: &Buffer,
         sin: &Buffer,
-    ) -> (GpuTensor, GpuTensor, GpuTensor) {
+        want_kv: bool,
+    ) -> (GpuTensor, Option<(GpuTensor, GpuTensor)>) {
         let (nh, nkv, dh) = (self.num_heads, self.num_kv_heads, self.head_dim);
         let scale = 1.0_f32 / (dh as f32).sqrt();
 
         let (q, k, v) = self.project_qkv_rope(normed, n, cos, sin);
+        if dh == 128 {
+            let mut ctx = GpuTensor::new_f16(vec![n, nh * dh]);
+            let q_s = (nh * dh, dh, n * nh * dh);
+            let kv_s = (nkv * dh, dh, n * nkv * dh);
+            if flash_attention_gqa_strided_d128_gpu(
+                &q, &k, &v, &mut ctx, 1, nh, nkv, n, scale, q_s, kv_s, kv_s, q_s,
+                &[n], None, (0, nh), AttentionMask::Causal,
+            ) {
+                let kv = if want_kv {
+                    let k_hl = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh);
+                    let v_hl = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
+                    Some((k_hl, v_hl))
+                } else {
+                    None
+                };
+                return (ctx, kv);
+            }
+        }
         let q_hl = permute_lh_to_hl_f16_gpu(&q, 1, n, nh, dh);
         let k_hl = permute_lh_to_hl_f16_gpu(&k, 1, n, nkv, dh);
         let v_hl = permute_lh_to_hl_f16_gpu(&v, 1, n, nkv, dh);
@@ -510,8 +756,8 @@ impl GpuAttention {
             begin_batch();
         }
         let ctx = permute_hl_to_lh_f16_gpu(&o_hl, 1, n, nh, dh);
-        let attn = self.o_proj.forward(&ctx, n);
-        (attn, k_hl, v_hl)
+        let kv = if want_kv { Some((k_hl, v_hl)) } else { None };
+        (ctx, kv)
     }
 
     /// Fully causal self-attention on GPU (`[n, hidden]`).
@@ -522,11 +768,220 @@ impl GpuAttention {
         cos: &Buffer,
         sin: &Buffer,
     ) -> GpuTensor {
-        self.forward_causal_with_kv(normed, n, cos, sin).0
+        let (ctx, _) = self.forward_causal_ctx_and_kv(normed, n, cos, sin, false);
+        self.o_proj.forward(&ctx, n)
+    }
+
+    /// Bidirectional suffix self-attention over `groups` (`1` or `2` for batched CFG)
+    /// sequences of length `n_suf`, attending directly to cached HL prefix KV
+    /// (`prefix_kv`) + live LH suffix KV with ZERO KV-concat copies and ZERO permutes
+    /// when `dh == 128`, accumulating `o_proj` directly into `residual`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_kv_cache_grouped_add(
+        &self,
+        normed: &GpuTensor,
+        residual: &mut GpuTensor,
+        groups: usize,
+        n_suf: usize,
+        cos_suf: &Buffer,
+        sin_suf: &Buffer,
+        prefix_kv: Option<(&Buffer, &Buffer, &[usize], &[usize])>,
+    ) {
+        self.forward_with_kv_cache_grouped_add_with_grid(
+            normed, residual, groups, n_suf, cos_suf, sin_suf, prefix_kv, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_kv_cache_grouped_add_with_grid(
+        &self,
+        normed: &GpuTensor,
+        residual: &mut GpuTensor,
+        groups: usize,
+        n_suf: usize,
+        cos_suf: &Buffer,
+        sin_suf: &Buffer,
+        prefix_kv: Option<(&Buffer, &Buffer, &[usize], &[usize])>,
+        grid_hw: Option<(usize, usize)>,
+    ) {
+        let (nh, nkv, dh) = (self.num_heads, self.num_kv_heads, self.head_dim);
+        let scale = 1.0_f32 / (dh as f32).sqrt();
+        let total_rows = groups * n_suf;
+
+        let (q, k, v) = self.project_qkv_rope(normed, total_rows, cos_suf, sin_suf);
+
+        // Opt-in sub-quadratic GPU attention (`KLEARU_EXOTIC_ATTN=maxvol|fmm`) for the
+        // bidirectional suffix block (causal prefix prefill remains untouched).
+        let exotic_mode = if n_suf >= 64 {
+            crate::exotic_attn::ExoticAttnMode::from_env()
+        } else {
+            crate::exotic_attn::ExoticAttnMode::None
+        };
+        if exotic_mode != crate::exotic_attn::ExoticAttnMode::None {
+            let q_dim = nh * dh;
+            let kv_dim = nkv * dh;
+            let suffix_txt_len = grid_hw
+                .filter(|&(gh, gw)| gh > 0 && gw > 0 && gh * gw <= n_suf)
+                .map(|(gh, gw)| n_suf - gh * gw)
+                .unwrap_or(0);
+            let ctx = GpuTensor::new_f16(vec![total_rows, q_dim]);
+            for g in 0..groups {
+                let (qg_owned, kg_owned, vg_owned);
+                let (qg, kg, vg): (&GpuTensor, &GpuTensor, &GpuTensor) = if groups == 1 {
+                    (&q, &k, &v)
+                } else {
+                    qg_owned = GpuTensor::new_f16(vec![n_suf, q_dim]);
+                    kg_owned = GpuTensor::new_f16(vec![n_suf, kv_dim]);
+                    vg_owned = GpuTensor::new_f16(vec![n_suf, kv_dim]);
+                    blit_copy_f16(&q.buffer, g * n_suf * q_dim, &qg_owned.buffer, 0, n_suf * q_dim);
+                    blit_copy_f16(&k.buffer, g * n_suf * kv_dim, &kg_owned.buffer, 0, n_suf * kv_dim);
+                    blit_copy_f16(&v.buffer, g * n_suf * kv_dim, &vg_owned.buffer, 0, n_suf * kv_dim);
+                    (&qg_owned, &kg_owned, &vg_owned)
+                };
+                let pre_len = prefix_kv.map_or(0, |(_, _, pre_lens, _)| pre_lens[g]);
+                if pre_len == 0 {
+                    let og = dispatch_exotic_attention_lh(
+                        qg,
+                        kg,
+                        vg,
+                        n_suf,
+                        nh,
+                        nkv,
+                        dh,
+                        exotic_mode,
+                        grid_hw,
+                        suffix_txt_len,
+                    );
+                    blit_copy_f16(&og.buffer, 0, &ctx.buffer, g * n_suf * q_dim, n_suf * q_dim);
+                } else {
+                    let (kp_buf, vp_buf, _, pre_offs) = prefix_kv.unwrap();
+                    let kp_hl = GpuTensor::new_f16(vec![1, nkv, pre_len, dh]);
+                    let vp_hl = GpuTensor::new_f16(vec![1, nkv, pre_len, dh]);
+                    blit_copy_f16(kp_buf, pre_offs[g], &kp_hl.buffer, 0, nkv * pre_len * dh);
+                    blit_copy_f16(vp_buf, pre_offs[g], &vp_hl.buffer, 0, nkv * pre_len * dh);
+                    let kp_lh = permute_hl_to_lh_f16_gpu(&kp_hl, 1, pre_len, nkv, dh);
+                    let vp_lh = permute_hl_to_lh_f16_gpu(&vp_hl, 1, pre_len, nkv, dh);
+
+                    let l_full = pre_len + n_suf;
+                    let q_full = GpuTensor::new_f16(vec![l_full, q_dim]);
+                    let k_full = GpuTensor::new_f16(vec![l_full, kv_dim]);
+                    let v_full = GpuTensor::new_f16(vec![l_full, kv_dim]);
+                    // Fill dummy prefix query slots with rows already in `qg` so they add
+                    // zero extra rank to MaxVol/ACA and are discarded when slicing the suffix.
+                    let mut filled = 0usize;
+                    while filled < pre_len {
+                        let chunk = (pre_len - filled).min(n_suf);
+                        blit_copy_f16(
+                            &qg.buffer,
+                            0,
+                            &q_full.buffer,
+                            filled * q_dim,
+                            chunk * q_dim,
+                        );
+                        filled += chunk;
+                    }
+                    blit_copy_f16(&qg.buffer, 0, &q_full.buffer, pre_len * q_dim, n_suf * q_dim);
+                    blit_copy_f16(&kp_lh.buffer, 0, &k_full.buffer, 0, pre_len * kv_dim);
+                    blit_copy_f16(&kg.buffer, 0, &k_full.buffer, pre_len * kv_dim, n_suf * kv_dim);
+                    blit_copy_f16(&vp_lh.buffer, 0, &v_full.buffer, 0, pre_len * kv_dim);
+                    blit_copy_f16(&vg.buffer, 0, &v_full.buffer, pre_len * kv_dim, n_suf * kv_dim);
+
+                    let o_full = dispatch_exotic_attention_lh(
+                        &q_full,
+                        &k_full,
+                        &v_full,
+                        l_full,
+                        nh,
+                        nkv,
+                        dh,
+                        exotic_mode,
+                        grid_hw,
+                        pre_len + suffix_txt_len,
+                    );
+                    blit_copy_f16(
+                        &o_full.buffer,
+                        pre_len * q_dim,
+                        &ctx.buffer,
+                        g * n_suf * q_dim,
+                        n_suf * q_dim,
+                    );
+                }
+            }
+            begin_batch();
+            self.o_proj.forward_add(&ctx, residual, total_rows);
+            return;
+        }
+
+        if dh == 128 {
+            let mut ctx = GpuTensor::new_f16(vec![total_rows, nh * dh]);
+            let q_s = (nh * dh, dh, n_suf * nh * dh);
+            let kv_s = (nkv * dh, dh, n_suf * nkv * dh);
+            let suf_valids = [n_suf; 4];
+            if flash_attention_gqa_strided_d128_gpu(
+                &q,
+                &k,
+                &v,
+                &mut ctx,
+                groups,
+                nh,
+                nkv,
+                n_suf,
+                scale,
+                q_s,
+                kv_s,
+                kv_s,
+                q_s,
+                &suf_valids[..groups],
+                prefix_kv,
+                (0, nh),
+                AttentionMask::None,
+            ) {
+                self.o_proj.forward_add(&ctx, residual, total_rows);
+                return;
+            }
+        }
+
+        // Fallback for non-128 test head dims (single group only).
+        assert_eq!(groups, 1, "batched HiDream CFG fallback only supports dh == 128");
+        let q_hl = permute_lh_to_hl_f16_gpu(&q, 1, n_suf, nh, dh);
+        let k_suf_hl = permute_lh_to_hl_f16_gpu(&k, 1, n_suf, nkv, dh);
+        let v_suf_hl = permute_lh_to_hl_f16_gpu(&v, 1, n_suf, nkv, dh);
+
+        let (k_full, v_full, l_kv) = if let Some((kp, vp, pre_lens, _)) = prefix_kv {
+            let prefix_len = pre_lens[0];
+            if prefix_len > 0 {
+                let kp_t = GpuTensor::from_buffer(kp.clone(), vec![nkv, prefix_len, dh], GpuDtype::F16);
+                let vp_t = GpuTensor::from_buffer(vp.clone(), vec![nkv, prefix_len, dh], GpuDtype::F16);
+                let kf = concat_seq_hl_f16_gpu(&kp_t, &k_suf_hl, nkv, prefix_len, n_suf, dh);
+                let vf = concat_seq_hl_f16_gpu(&vp_t, &v_suf_hl, nkv, prefix_len, n_suf, dh);
+                // Detach borrowed buffers so Drop does not return persistent cache to BUF_POOL.
+                let _ = kp_t.into_buffer();
+                let _ = vp_t.into_buffer();
+                (kf, vf, prefix_len + n_suf)
+            } else {
+                (k_suf_hl, v_suf_hl, n_suf)
+            }
+        } else {
+            (k_suf_hl, v_suf_hl, n_suf)
+        };
+
+        let mut o_hl = GpuTensor::new_f16(vec![nh * n_suf * dh]);
+        if !flash_attention_gqa_f16_gpu(
+            &q_hl, &k_full, &v_full, &mut o_hl, 1, nh, nkv, n_suf, l_kv, l_kv, dh, scale,
+            AttentionMask::None,
+        ) {
+            let mut k_rep = GpuTensor::new_f16(vec![nh * l_kv * dh]);
+            let mut v_rep = GpuTensor::new_f16(vec![nh * l_kv * dh]);
+            gqa_repeat_f16_gpu(&k_full, &mut k_rep, nh / nkv, l_kv * dh);
+            gqa_repeat_f16_gpu(&v_full, &mut v_rep, nh / nkv, l_kv * dh);
+            flash_attention_best_f16_gpu(&q_hl, &k_rep, &v_rep, &mut o_hl, 1, nh, n_suf, l_kv, dh, scale);
+        }
+        let ctx = permute_hl_to_lh_f16_gpu(&o_hl, 1, n_suf, nh, dh);
+        self.o_proj.forward_add(&ctx, residual, n_suf);
     }
 
     /// Bidirectional suffix self-attention attending to cached prefix K/V
-    /// (`[nkv, prefix_len, dh]`) concatenated with suffix K/V (`[nkv, n_suf, dh]`).
+    /// (`[nkv, prefix_len, dh]`) + live suffix K/V (`[n_suf, nkv*dh]`).
     pub fn forward_with_kv_cache(
         &self,
         normed: &GpuTensor,
@@ -535,47 +990,13 @@ impl GpuAttention {
         sin_suf: &Buffer,
         prefix_kv: Option<(&HiDreamLayerKv, usize)>,
     ) -> GpuTensor {
-        let (nh, nkv, dh) = (self.num_heads, self.num_kv_heads, self.head_dim);
-        let scale = 1.0_f32 / (dh as f32).sqrt();
-
-        let (q, k, v) = self.project_qkv_rope(normed, n_suf, cos_suf, sin_suf);
-        let q_hl = permute_lh_to_hl_f16_gpu(&q, 1, n_suf, nh, dh);
-        let k_suf_hl = permute_lh_to_hl_f16_gpu(&k, 1, n_suf, nkv, dh);
-        let v_suf_hl = permute_lh_to_hl_f16_gpu(&v, 1, n_suf, nkv, dh);
-
-        let (k_full, v_full, l_kv) = if let Some((kv, prefix_len)) = prefix_kv {
-            let kf = concat_seq_hl_f16_gpu(&kv.k_hl, &k_suf_hl, nkv, prefix_len, n_suf, dh);
-            let vf = concat_seq_hl_f16_gpu(&kv.v_hl, &v_suf_hl, nkv, prefix_len, n_suf, dh);
-            (kf, vf, prefix_len + n_suf)
-        } else {
-            (k_suf_hl, v_suf_hl, n_suf)
-        };
-
-        let mut o_hl = GpuTensor::new_f16(vec![nh * n_suf * dh]);
-        if !flash_attention_gqa_f16_gpu(
-            &q_hl,
-            &k_full,
-            &v_full,
-            &mut o_hl,
-            1,
-            nh,
-            nkv,
-            n_suf,
-            l_kv,
-            l_kv,
-            dh,
-            scale,
-            AttentionMask::None,
-        ) {
-            // Fallback for tiny test head_dims (e.g. dh = 16).
-            let mut k_rep = GpuTensor::new_f16(vec![nh * l_kv * dh]);
-            let mut v_rep = GpuTensor::new_f16(vec![nh * l_kv * dh]);
-            gqa_repeat_f16_gpu(&k_full, &mut k_rep, nh / nkv, l_kv * dh);
-            gqa_repeat_f16_gpu(&v_full, &mut v_rep, nh / nkv, l_kv * dh);
-            flash_attention_best_f16_gpu(&q_hl, &k_rep, &v_rep, &mut o_hl, 1, nh, n_suf, l_kv, dh, scale);
-        }
-        let ctx = permute_hl_to_lh_f16_gpu(&o_hl, 1, n_suf, nh, dh);
-        self.o_proj.forward(&ctx, n_suf)
+        let mut out = GpuTensor::new_f16(vec![n_suf, self.o_proj.out_features]);
+        crate::metal_backend::zero_range_gpu(&out.buffer, 0, out.elements() * 2);
+        let pre_lens = [prefix_kv.map_or(0, |(_, p)| p)];
+        let pre_offs = [0usize];
+        let pkv = prefix_kv.map(|(kv, _)| (&kv.k_hl.buffer, &kv.v_hl.buffer, &pre_lens[..], &pre_offs[..]));
+        self.forward_with_kv_cache_grouped_add(normed, &mut out, 1, n_suf, cos_suf, sin_suf, pkv);
+        out
     }
 }
 
@@ -617,10 +1038,16 @@ impl GpuMlp {
     pub fn forward(&self, x: &GpuTensor, n: usize) -> GpuTensor {
         let gu = self.gate_up_proj.forward(x, n); // [n, 2 * inter]
         let act = swiglu_split_f16_gpu(&gu, n, self.intermediate); // [n, inter]
-        // Qwen3-VL's SwiGLU activations can exceed IEEE-f16 max (65504); use
-        // full-range f32-MMA GEMM for down_proj only.
         let _f32 = scoped_f32_sgemm(true);
         self.down_proj.forward(&act, n) // [n, hidden]
+    }
+
+    /// Fused SwiGLU + residual accumulate: `residual += down(silu(gate(x)) * up(x))`.
+    pub fn forward_add(&self, x: &GpuTensor, residual: &mut GpuTensor, n: usize) {
+        let gu = self.gate_up_proj.forward(x, n); // [n, 2 * inter]
+        let act = swiglu_split_f16_gpu(&gu, n, self.intermediate); // [n, inter]
+        let _f32 = scoped_f32_sgemm(true);
+        self.down_proj.forward_add(&act, residual, n);
     }
 }
 
@@ -667,8 +1094,7 @@ impl GpuDecoderLayer {
         let attn = self.self_attn.forward(&normed, n, cos, sin, txt_len);
         eadd_f16_gpu(hidden, &attn);
         let normed2 = rms_norm_f16_gpu_out(hidden, &self.post_ln_buf, n, self.hidden, self.rms_eps);
-        let mlp = self.mlp.forward(&normed2, n);
-        eadd_f16_gpu(hidden, &mlp);
+        self.mlp.forward_add(&normed2, hidden, n);
     }
 
     /// Fully causal decoder layer (`hidden`: `[n, hidden]` updated in place).
@@ -676,11 +1102,10 @@ impl GpuDecoderLayer {
     pub fn forward_causal(&self, hidden: &mut GpuTensor, n: usize, cos: &Buffer, sin: &Buffer) {
         begin_batch();
         let normed = rms_norm_f16_gpu_out(hidden, &self.input_ln_buf, n, self.hidden, self.rms_eps);
-        let attn = self.self_attn.forward_causal(&normed, n, cos, sin);
-        eadd_f16_gpu(hidden, &attn);
+        let (ctx, _) = self.self_attn.forward_causal_ctx_and_kv(&normed, n, cos, sin, false);
+        self.self_attn.o_proj.forward_add(&ctx, hidden, n);
         let normed2 = rms_norm_f16_gpu_out(hidden, &self.post_ln_buf, n, self.hidden, self.rms_eps);
-        let mlp = self.mlp.forward(&normed2, n);
-        eadd_f16_gpu(hidden, &mlp);
+        self.mlp.forward_add(&normed2, hidden, n);
     }
 
     /// Causal prefix prefill: updates `hidden` `[n, hidden]` in place and
@@ -694,11 +1119,11 @@ impl GpuDecoderLayer {
     ) -> HiDreamLayerKv {
         begin_batch();
         let normed = rms_norm_f16_gpu_out(hidden, &self.input_ln_buf, n, self.hidden, self.rms_eps);
-        let (attn, k_hl, v_hl) = self.self_attn.forward_causal_with_kv(&normed, n, cos, sin);
-        eadd_f16_gpu(hidden, &attn);
+        let (ctx, kv) = self.self_attn.forward_causal_ctx_and_kv(&normed, n, cos, sin, true);
+        self.self_attn.o_proj.forward_add(&ctx, hidden, n);
         let normed2 = rms_norm_f16_gpu_out(hidden, &self.post_ln_buf, n, self.hidden, self.rms_eps);
-        let mlp = self.mlp.forward(&normed2, n);
-        eadd_f16_gpu(hidden, &mlp);
+        self.mlp.forward_add(&normed2, hidden, n);
+        let (k_hl, v_hl) = kv.expect("want_kv = true");
         let shape = k_hl.shape.clone();
         let dtype = k_hl.dtype;
         HiDreamLayerKv {
@@ -707,8 +1132,45 @@ impl GpuDecoderLayer {
         }
     }
 
-    /// Suffix decode step with cached prefix K/V (`hidden`: `[n_suf, hidden]`
-    /// updated in place).
+    /// Suffix decode step with cached prefix K/V (`hidden`: `[groups * n_suf, hidden]`
+    /// updated in place via fused GEMM+residual epilogues).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_kv_cache_grouped(
+        &self,
+        hidden: &mut GpuTensor,
+        groups: usize,
+        n_suf: usize,
+        cos_suf: &Buffer,
+        sin_suf: &Buffer,
+        prefix_kv: Option<(&Buffer, &Buffer, &[usize], &[usize])>,
+    ) {
+        self.forward_with_kv_cache_grouped_with_grid(
+            hidden, groups, n_suf, cos_suf, sin_suf, prefix_kv, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_kv_cache_grouped_with_grid(
+        &self,
+        hidden: &mut GpuTensor,
+        groups: usize,
+        n_suf: usize,
+        cos_suf: &Buffer,
+        sin_suf: &Buffer,
+        prefix_kv: Option<(&Buffer, &Buffer, &[usize], &[usize])>,
+        grid_hw: Option<(usize, usize)>,
+    ) {
+        let total_rows = groups * n_suf;
+        begin_batch();
+        let normed = rms_norm_f16_gpu_out(hidden, &self.input_ln_buf, total_rows, self.hidden, self.rms_eps);
+        self.self_attn.forward_with_kv_cache_grouped_add_with_grid(
+            &normed, hidden, groups, n_suf, cos_suf, sin_suf, prefix_kv, grid_hw,
+        );
+        let normed2 = rms_norm_f16_gpu_out(hidden, &self.post_ln_buf, total_rows, self.hidden, self.rms_eps);
+        self.mlp.forward_add(&normed2, hidden, total_rows);
+    }
+
+    /// Single-branch suffix decode step with cached prefix K/V (`hidden`: `[n_suf, hidden]`).
     pub fn forward_with_kv_cache(
         &self,
         hidden: &mut GpuTensor,
@@ -717,13 +1179,24 @@ impl GpuDecoderLayer {
         sin_suf: &Buffer,
         prefix_kv: Option<(&HiDreamLayerKv, usize)>,
     ) {
-        begin_batch();
-        let normed = rms_norm_f16_gpu_out(hidden, &self.input_ln_buf, n_suf, self.hidden, self.rms_eps);
-        let attn = self.self_attn.forward_with_kv_cache(&normed, n_suf, cos_suf, sin_suf, prefix_kv);
-        eadd_f16_gpu(hidden, &attn);
-        let normed2 = rms_norm_f16_gpu_out(hidden, &self.post_ln_buf, n_suf, self.hidden, self.rms_eps);
-        let mlp = self.mlp.forward(&normed2, n_suf);
-        eadd_f16_gpu(hidden, &mlp);
+        self.forward_with_kv_cache_with_grid(hidden, n_suf, cos_suf, sin_suf, prefix_kv, None);
+    }
+
+    fn forward_with_kv_cache_with_grid(
+        &self,
+        hidden: &mut GpuTensor,
+        n_suf: usize,
+        cos_suf: &Buffer,
+        sin_suf: &Buffer,
+        prefix_kv: Option<(&HiDreamLayerKv, usize)>,
+        grid_hw: Option<(usize, usize)>,
+    ) {
+        let pre_lens = [prefix_kv.map_or(0, |(_, p)| p)];
+        let pre_offs = [0usize];
+        let pkv = prefix_kv.map(|(kv, _)| (&kv.k_hl.buffer, &kv.v_hl.buffer, &pre_lens[..], &pre_offs[..]));
+        self.forward_with_kv_cache_grouped_with_grid(
+            hidden, 1, n_suf, cos_suf, sin_suf, pkv, grid_hw,
+        );
     }
 }
 
@@ -742,6 +1215,13 @@ impl GpuPatchEmbed {
         Ok(Self {
             proj1: GpuLinear::load(comp, &format!("{prefix}.proj1"), patch_dim, bottleneck, false)?,
             proj2: GpuLinear::load(comp, &format!("{prefix}.proj2"), bottleneck, hidden, true)?,
+        })
+    }
+
+    pub fn load_bf16(comp: &ComponentTensors, prefix: &str, patch_dim: usize, bottleneck: usize, hidden: usize) -> Result<Self> {
+        Ok(Self {
+            proj1: GpuLinear::load_with_quant(comp, &format!("{prefix}.proj1"), patch_dim, bottleneck, false, WeightQuant::Bf16)?,
+            proj2: GpuLinear::load_with_quant(comp, &format!("{prefix}.proj2"), bottleneck, hidden, true, WeightQuant::Bf16)?,
         })
     }
 
@@ -817,8 +1297,11 @@ impl GpuHiDreamModel {
         t_embedder1.lin2.load(comp, "model.t_embedder1.mlp.2")?;
 
         let bottleneck = hidden / 4;
-        let x_embedder = GpuPatchEmbed::load(comp, "model.x_embedder", PATCH_DIM, bottleneck, hidden)?;
-        let final_layer2 = GpuLinear::load(comp, "model.final_layer2.linear", hidden, PATCH_DIM, true)?;
+        // Keep tiny patch embedder and final unembedder lossless bf16.
+        let x_embedder = GpuPatchEmbed::load_bf16(comp, "model.x_embedder", PATCH_DIM, bottleneck, hidden)?;
+        let final_layer2 = GpuLinear::load_with_quant(
+            comp, "model.final_layer2.linear", hidden, PATCH_DIM, true, WeightQuant::Bf16,
+        )?;
 
         Ok(Self {
             norm_buf: upload_f32_as_f16_buffer(&norm_w),
@@ -895,12 +1378,219 @@ impl GpuHiDreamModel {
             suffix_txt_len,
             suffix_len,
             image_len,
+            img_h,
+            img_w,
             last_txt_id,
             suffix_cos_buf,
             suffix_sin_buf,
         }
     }
+}
 
+/// Opt-in TeaCache / TaylorSeer temporal cache across denoising steps for
+/// [`GpuHiDreamModel`].
+///
+/// Off by default (100% lossless). Enable via:
+/// - `KLEARU_HIDREAM_TAYLOR=<f32>` (default 2nd-order TaylorSeer extrapolation;
+///   override with `KLEARU_HIDREAM_TAYLOR_ORDER=0|1|2` or `KLEARU_TAYLOR_ORDER`), or
+/// - legacy `KLEARU_HIDREAM_TEACACHE=<f32>` (default 0th-order hold; optionally
+///   upgrade with `KLEARU_HIDREAM_TAYLOR_ORDER` / `KLEARU_TAYLOR_ORDER`).
+///
+/// Tracks accumulated relative L1 change in `t_emb`; when below `threshold` on
+/// interior steps, skips all 36 decoder layers and reuses or extrapolates the
+/// cached `(img_after_layers - img_emb_in)` residual before running
+/// `final_norm + final_layer2`.
+pub struct HiDreamTeaCache {
+    pub threshold: f32,
+    pub order: crate::temporal_cache::TaylorOrder,
+    prev_temb: Option<Vec<f32>>,
+    accum_delta: f32,
+    step_idx: usize,
+    /// Newest-first ring of `(detached_residual, step_idx)` (up to 3 entries).
+    history: Vec<(GpuTensor, usize)>,
+    pub hits: usize,
+    pub total: usize,
+}
+
+impl HiDreamTeaCache {
+    pub fn new(threshold: f32) -> Self {
+        Self::with_order(threshold, crate::temporal_cache::TaylorOrder::Zero)
+    }
+
+    pub fn with_order(threshold: f32, order: crate::temporal_cache::TaylorOrder) -> Self {
+        Self {
+            threshold,
+            order,
+            prev_temb: None,
+            accum_delta: 0.0,
+            step_idx: 0,
+            history: Vec::with_capacity(order.max_history()),
+            hits: 0,
+            total: 0,
+        }
+    }
+
+    pub fn from_env() -> Option<Self> {
+        use crate::temporal_cache::TaylorOrder;
+        let parse_pos = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        if let Some(thresh) = parse_pos("KLEARU_HIDREAM_TAYLOR") {
+            let order =
+                TaylorOrder::from_env_keys("KLEARU_HIDREAM_TAYLOR_ORDER", TaylorOrder::Second);
+            return Some(Self::with_order(thresh, order));
+        }
+        parse_pos("KLEARU_HIDREAM_TEACACHE").map(|thresh| {
+            let order =
+                TaylorOrder::from_env_keys("KLEARU_HIDREAM_TAYLOR_ORDER", TaylorOrder::Zero);
+            Self::with_order(thresh, order)
+        })
+    }
+
+    fn rel_l1(a: &[f32], b: &[f32]) -> f32 {
+        let (mut num, mut den) = (0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b) {
+            num += (x - y).abs() as f64;
+            den += y.abs() as f64;
+        }
+        if den > 1e-12 { (num / den) as f32 } else { f32::INFINITY }
+    }
+
+    fn should_skip(&mut self, temb: &[f32], can_skip: bool, expected_elems: usize) -> bool {
+        self.step_idx = self.total;
+        self.total += 1;
+        let delta = match &self.prev_temb {
+            Some(prev) if prev.len() == temb.len() => Self::rel_l1(temb, prev),
+            _ => f32::INFINITY,
+        };
+        self.prev_temb = Some(temb.to_vec());
+        if self.history.first().is_some_and(|(r, _)| r.elements() != expected_elems) {
+            self.history.clear();
+        }
+        let has_cache = !self.history.is_empty();
+        if can_skip && has_cache && (self.accum_delta + delta) < self.threshold {
+            self.accum_delta += delta;
+            self.hits += 1;
+            true
+        } else {
+            self.accum_delta = 0.0;
+            false
+        }
+    }
+
+    fn apply_cached_residual(&self, dst: &mut GpuTensor) {
+        use crate::temporal_cache::{extrapolate_gpu, TaylorOrder};
+        if self.order != TaylorOrder::Zero && self.history.len() >= 2 {
+            let refs: Vec<(&GpuTensor, usize)> =
+                self.history.iter().map(|(t, s)| (t, *s)).collect();
+            let extrap = extrapolate_gpu(&refs, self.step_idx, self.order);
+            eadd_f16_gpu(dst, &extrap);
+        } else {
+            let (latest, _) = self.history.first().expect("cache hit requires non-empty history");
+            eadd_f16_gpu(dst, latest);
+        }
+    }
+
+    fn store_residual(&mut self, res: GpuTensor) {
+        let shape = res.shape.clone();
+        let dtype = res.dtype;
+        let detached = GpuTensor::from_buffer(res.into_buffer(), shape, dtype);
+        if self.history.first().is_some_and(|(r, _)| r.elements() != detached.elements()) {
+            self.history.clear();
+        }
+        self.history.insert(0, (detached, self.step_idx));
+        self.history.truncate(self.order.max_history());
+    }
+}
+
+/// Packed two-branch (`groups = 2`) prefix KV cache for batched CFG in HiDream.
+pub struct HiDreamCfgLayerKv {
+    pub k_both: Buffer,
+    pub v_both: Buffer,
+}
+
+/// Prepared batched CFG (`groups = 2`) state for HiDream T2I denoising.
+pub struct HiDreamPreparedT2iCfg {
+    pub layers_kv: Vec<HiDreamCfgLayerKv>,
+    pub pre_lens: [usize; 2],
+    pub pre_batch_offs: [usize; 2],
+    pub suffix_txt_len: usize,
+    pub suffix_len: usize,
+    pub image_len: usize,
+    pub img_h: usize,
+    pub img_w: usize,
+    pub last_txt_ids: [Option<u32>; 2],
+    pub suffix_cos_both: Buffer,
+    pub suffix_sin_both: Buffer,
+    /// Fallback separate states if `dh != 128` or suffix lengths differ.
+    pub fallback: Option<(HiDreamPreparedT2i, HiDreamPreparedT2i)>,
+}
+
+/// Prepared batched CFG (`groups = 2`) state for HiDream reference editing.
+pub struct HiDreamPreparedRefCfg {
+    pub layers_kv: Vec<HiDreamCfgLayerKv>,
+    pub pre_lens: [usize; 2],
+    pub pre_batch_offs: [usize; 2],
+    pub suffix_txt_len: usize,
+    pub suffix_len: usize,
+    pub tgt_len: usize,
+    pub ref_len: usize,
+    pub last_txt_ids: [Option<u32>; 2],
+    pub tms_token_id: u32,
+    pub ref_emb_c: Option<GpuTensor>,
+    pub ref_emb_u: Option<GpuTensor>,
+    pub suffix_cos_both: Buffer,
+    pub suffix_sin_both: Buffer,
+    /// Fallback separate states when uncond drops ref_patches (different suffix_len) or `dh != 128`.
+    pub fallback: Option<(HiDreamPreparedRef, HiDreamPreparedRef)>,
+}
+
+/// Pack two per-layer HL prefix KV caches `[nkv, pre_c, dh]` and `[nkv, pre_u, dh]`
+/// into one contiguous GPU buffer per layer for single-dispatch batched CFG attention.
+fn pack_cfg_kv_layers(
+    kv_c: &HiDreamKvCache,
+    kv_u: &HiDreamKvCache,
+    nkv: usize,
+    dh: usize,
+) -> (Vec<HiDreamCfgLayerKv>, [usize; 2], [usize; 2]) {
+    let pre_c = kv_c.prefix_len;
+    let pre_u = kv_u.prefix_len;
+    let elems_c = nkv * pre_c * dh;
+    let elems_u = nkv * pre_u * dh;
+    let total = (elems_c + elems_u).max(1);
+    let n_layers = kv_c.layers.len().max(kv_u.layers.len());
+    let mut out = Vec::with_capacity(n_layers);
+    begin_batch();
+    for li in 0..n_layers {
+        let kb = GpuTensor::new_f16(vec![total]).into_buffer();
+        let vb = GpuTensor::new_f16(vec![total]).into_buffer();
+        if pre_c > 0 {
+            blit_copy_f16(&kv_c.layers[li].k_hl.buffer, 0, &kb, 0, elems_c);
+            blit_copy_f16(&kv_c.layers[li].v_hl.buffer, 0, &vb, 0, elems_c);
+        }
+        if pre_u > 0 {
+            blit_copy_f16(&kv_u.layers[li].k_hl.buffer, 0, &kb, elems_c, elems_u);
+            blit_copy_f16(&kv_u.layers[li].v_hl.buffer, 0, &vb, elems_c, elems_u);
+        }
+        out.push(HiDreamCfgLayerKv { k_both: kb, v_both: vb });
+    }
+    crate::metal_backend::flush();
+    (out, [pre_c, pre_u], [0, elems_c])
+}
+
+fn concat_two_buffers(a: &Buffer, b: &Buffer, elems_each: usize) -> Buffer {
+    begin_batch();
+    let dst = GpuTensor::new_f16(vec![2 * elems_each]).into_buffer();
+    blit_copy_f16(a, 0, &dst, 0, elems_each);
+    blit_copy_f16(b, 0, &dst, elems_each, elems_each);
+    crate::metal_backend::flush();
+    dst
+}
+
+impl GpuHiDreamModel {
     /// GPU text-to-image forward using precomputed [`HiDreamPreparedT2i`] state.
     /// Returns predicted x₀ patches `[image_len, PATCH_DIM]`.
     pub fn forward_t2i_prepared(
@@ -909,13 +1599,29 @@ impl GpuHiDreamModel {
         img_patches: &[f32],
         t: f32,
     ) -> Vec<f32> {
+        self.forward_t2i_prepared_with_cache(prep, img_patches, t, None, false)
+    }
+
+    /// GPU text-to-image forward with precomputed KV cache and optional [`HiDreamTeaCache`].
+    pub fn forward_t2i_prepared_with_cache(
+        &self,
+        prep: &HiDreamPreparedT2i,
+        img_patches: &[f32],
+        t: f32,
+        mut cache: Option<&mut HiDreamTeaCache>,
+        can_skip: bool,
+    ) -> Vec<f32> {
         use super::config::{PATCH_DIM, TMS_TOKEN_ID};
         let hidden = self.hidden();
         debug_assert_eq!(img_patches.len(), prep.image_len * PATCH_DIM);
 
+        let t_emb = self.t_embedder1.forward(t);
+        let skip = cache
+            .as_deref_mut()
+            .is_some_and(|tc| tc.should_skip(&t_emb, can_skip, prep.image_len * hidden));
+
         let tms_gpu = prep.last_txt_id.map(|last_id| {
             if last_id == TMS_TOKEN_ID {
-                let t_emb = self.t_embedder1.forward(t);
                 GpuTensor::upload_f32_as_f16(vec![1, hidden], &t_emb)
             } else {
                 let off = last_id as usize * hidden;
@@ -925,7 +1631,14 @@ impl GpuHiDreamModel {
         let z_gpu = GpuTensor::upload_f32_as_f16(vec![prep.image_len, PATCH_DIM], img_patches);
 
         begin_batch();
-        let v_emb_gpu = self.x_embedder.forward_gpu_tensor(&z_gpu, prep.image_len);
+        let mut v_emb_gpu = self.x_embedder.forward_gpu_tensor(&z_gpu, prep.image_len);
+        if skip {
+            cache.as_ref().unwrap().apply_cached_residual(&mut v_emb_gpu);
+            rms_norm_f16_gpu(&mut v_emb_gpu, &self.norm_buf, prep.image_len, hidden, self.rms_eps);
+            let _f32 = scoped_f32_sgemm(true);
+            return self.final_layer2.forward(&v_emb_gpu, prep.image_len).download_to_f32();
+        }
+
         let mut hg = GpuTensor::new_f16(vec![prep.suffix_len, hidden]);
         if let Some(ref tg) = tms_gpu {
             blit_copy_f16(&tg.buffer, 0, &hg.buffer, 0, hidden);
@@ -937,6 +1650,7 @@ impl GpuHiDreamModel {
             prep.suffix_txt_len * hidden,
             prep.image_len * hidden,
         );
+        let img_in_saved = if cache.is_some() { Some(v_emb_gpu) } else { drop(v_emb_gpu); None };
 
         for (li, layer) in self.layers.iter().enumerate() {
             let prefix_kv = if prep.prefix_len > 0 {
@@ -944,23 +1658,197 @@ impl GpuHiDreamModel {
             } else {
                 None
             };
-            layer.forward_with_kv_cache(
+            layer.forward_with_kv_cache_with_grid(
                 &mut hg,
                 prep.suffix_len,
                 &prep.suffix_cos_buf,
                 &prep.suffix_sin_buf,
                 prefix_kv,
+                Some((prep.img_h, prep.img_w)),
             );
         }
 
-        // Slice image positions directly on GPU → final RMSNorm → final_layer2 → download once.
+        // Slice image positions directly on GPU → optional TeaCache store → final RMSNorm → final_layer2.
         let mut ig = GpuTensor::new_f16(vec![prep.image_len, hidden]);
         blit_copy_f16(&hg.buffer, prep.suffix_txt_len * hidden, &ig.buffer, 0, prep.image_len * hidden);
+        drop(hg);
+        if let (Some(tc), Some(img_in_tok)) = (cache, img_in_saved) {
+            let mut res = ig.clone_data();
+            eadd_scaled_f16_gpu(&mut res, &img_in_tok, -1.0);
+            tc.store_residual(res);
+        }
         rms_norm_f16_gpu(&mut ig, &self.norm_buf, prep.image_len, hidden, self.rms_eps);
         let _f32 = scoped_f32_sgemm(true);
         let out = self.final_layer2.forward(&ig, prep.image_len).download_to_f32();
         debug_assert_eq!(out.len(), prep.image_len * PATCH_DIM);
         out
+    }
+
+    /// Precompute batched CFG (`groups = 2`) T2I state so both cond and uncond
+    /// branches sweep all 36 layers' weights ONCE per step instead of twice.
+    pub fn prepare_t2i_cfg(
+        &self,
+        cond_ids: &[u32],
+        uncond_ids: &[u32],
+        img_h: usize,
+        img_w: usize,
+    ) -> HiDreamPreparedT2iCfg {
+        let prep_c = self.prepare_t2i(cond_ids, img_h, img_w);
+        let prep_u = self.prepare_t2i(uncond_ids, img_h, img_w);
+        let tc = &self.cfg.text_config;
+        let dh = tc.head_dim();
+        let nkv = tc.num_key_value_heads;
+        if dh == 128 && prep_c.suffix_len == prep_u.suffix_len && prep_c.suffix_txt_len == prep_u.suffix_txt_len {
+            let (layers_kv, pre_lens, pre_batch_offs) =
+                pack_cfg_kv_layers(&prep_c.kv_cache, &prep_u.kv_cache, nkv, dh);
+            let suffix_cos_both =
+                concat_two_buffers(&prep_c.suffix_cos_buf, &prep_u.suffix_cos_buf, prep_c.suffix_len * dh);
+            let suffix_sin_both =
+                concat_two_buffers(&prep_c.suffix_sin_buf, &prep_u.suffix_sin_buf, prep_c.suffix_len * dh);
+            HiDreamPreparedT2iCfg {
+                layers_kv,
+                pre_lens,
+                pre_batch_offs,
+                suffix_txt_len: prep_c.suffix_txt_len,
+                suffix_len: prep_c.suffix_len,
+                image_len: prep_c.image_len,
+                img_h,
+                img_w,
+                last_txt_ids: [prep_c.last_txt_id, prep_u.last_txt_id],
+                suffix_cos_both,
+                suffix_sin_both,
+                fallback: None,
+            }
+        } else {
+            let dummy = upload_f32_as_f16_buffer(&[0.0_f32; 4]);
+            HiDreamPreparedT2iCfg {
+                layers_kv: Vec::new(),
+                pre_lens: [0, 0],
+                pre_batch_offs: [0, 0],
+                suffix_txt_len: prep_c.suffix_txt_len,
+                suffix_len: prep_c.suffix_len,
+                image_len: prep_c.image_len,
+                img_h,
+                img_w,
+                last_txt_ids: [prep_c.last_txt_id, prep_u.last_txt_id],
+                suffix_cos_both: dummy.clone(),
+                suffix_sin_both: dummy,
+                fallback: Some((prep_c, prep_u)),
+            }
+        }
+    }
+
+    /// Batched CFG (`groups = 2`) T2I forward returning `(x0_cond, x0_uncond)` in ONE weight sweep!
+    pub fn forward_t2i_cfg_prepared_with_cache(
+        &self,
+        prep: &HiDreamPreparedT2iCfg,
+        img_patches: &[f32],
+        t: f32,
+        mut cache: Option<&mut HiDreamTeaCache>,
+        can_skip: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if let Some((ref pc, ref pu)) = prep.fallback {
+            let vc = self.forward_t2i_prepared(pc, img_patches, t);
+            let vu = self.forward_t2i_prepared(pu, img_patches, t);
+            return (vc, vu);
+        }
+        use super::config::{PATCH_DIM, TMS_TOKEN_ID};
+        let hidden = self.hidden();
+        let img_len = prep.image_len;
+        let suf_len = prep.suffix_len;
+        debug_assert_eq!(img_patches.len(), img_len * PATCH_DIM);
+
+        let t_emb = self.t_embedder1.forward(t);
+        let skip = cache
+            .as_deref_mut()
+            .is_some_and(|tc| tc.should_skip(&t_emb, can_skip, 2 * img_len * hidden));
+
+        let make_tms = |id_opt: Option<u32>| -> Option<GpuTensor> {
+            id_opt.map(|last_id| {
+                if last_id == TMS_TOKEN_ID {
+                    GpuTensor::upload_f32_as_f16(vec![1, hidden], &t_emb)
+                } else {
+                    let off = last_id as usize * hidden;
+                    GpuTensor::upload_f32_as_f16(vec![1, hidden], &self.embed_tokens[off..off + hidden])
+                }
+            })
+        };
+        let tms_c = make_tms(prep.last_txt_ids[0]);
+        let tms_u = make_tms(prep.last_txt_ids[1]);
+        let z_gpu = GpuTensor::upload_f32_as_f16(vec![img_len, PATCH_DIM], img_patches);
+
+        begin_batch();
+        let v_emb_gpu = self.x_embedder.forward_gpu_tensor(&z_gpu, img_len);
+        if skip {
+            let mut ig = GpuTensor::new_f16(vec![2 * img_len, hidden]);
+            blit_copy_f16(&v_emb_gpu.buffer, 0, &ig.buffer, 0, img_len * hidden);
+            blit_copy_f16(&v_emb_gpu.buffer, 0, &ig.buffer, img_len * hidden, img_len * hidden);
+            cache.as_ref().unwrap().apply_cached_residual(&mut ig);
+            rms_norm_f16_gpu(&mut ig, &self.norm_buf, 2 * img_len, hidden, self.rms_eps);
+            let _f32 = scoped_f32_sgemm(true);
+            let both = self.final_layer2.forward(&ig, 2 * img_len).download_to_f32();
+            let split = img_len * PATCH_DIM;
+            let vu = both[split..].to_vec();
+            let mut vc = both;
+            vc.truncate(split);
+            return (vc, vu);
+        }
+
+        let mut hg = GpuTensor::new_f16(vec![2 * suf_len, hidden]);
+        // Branch 0 (cond)
+        if let Some(ref tg) = tms_c {
+            blit_copy_f16(&tg.buffer, 0, &hg.buffer, 0, hidden);
+        }
+        blit_copy_f16(&v_emb_gpu.buffer, 0, &hg.buffer, prep.suffix_txt_len * hidden, img_len * hidden);
+        // Branch 1 (uncond)
+        let b1 = suf_len * hidden;
+        if let Some(ref tg) = tms_u {
+            blit_copy_f16(&tg.buffer, 0, &hg.buffer, b1, hidden);
+        }
+        blit_copy_f16(&v_emb_gpu.buffer, 0, &hg.buffer, b1 + prep.suffix_txt_len * hidden, img_len * hidden);
+        let img_in_saved = if cache.is_some() { Some(v_emb_gpu) } else { drop(v_emb_gpu); None };
+
+        let has_pre = prep.pre_lens[0] > 0 || prep.pre_lens[1] > 0;
+        for (li, layer) in self.layers.iter().enumerate() {
+            let pkv = if has_pre {
+                let lkv = &prep.layers_kv[li];
+                Some((&lkv.k_both, &lkv.v_both, &prep.pre_lens[..], &prep.pre_batch_offs[..]))
+            } else {
+                None
+            };
+            layer.forward_with_kv_cache_grouped_with_grid(
+                &mut hg,
+                2,
+                suf_len,
+                &prep.suffix_cos_both,
+                &prep.suffix_sin_both,
+                pkv,
+                Some((prep.img_h, prep.img_w)),
+            );
+        }
+
+        let mut ig = GpuTensor::new_f16(vec![2 * img_len, hidden]);
+        blit_copy_f16(&hg.buffer, prep.suffix_txt_len * hidden, &ig.buffer, 0, img_len * hidden);
+        blit_copy_f16(&hg.buffer, b1 + prep.suffix_txt_len * hidden, &ig.buffer, img_len * hidden, img_len * hidden);
+        drop(hg);
+
+        if let (Some(tc), Some(img_in_tok)) = (cache, img_in_saved) {
+            let mut res = ig.clone_data();
+            let img_in_both = GpuTensor::new_f16(vec![2 * img_len, hidden]);
+            blit_copy_f16(&img_in_tok.buffer, 0, &img_in_both.buffer, 0, img_len * hidden);
+            blit_copy_f16(&img_in_tok.buffer, 0, &img_in_both.buffer, img_len * hidden, img_len * hidden);
+            eadd_scaled_f16_gpu(&mut res, &img_in_both, -1.0);
+            tc.store_residual(res);
+        }
+
+        rms_norm_f16_gpu(&mut ig, &self.norm_buf, 2 * img_len, hidden, self.rms_eps);
+        let _f32 = scoped_f32_sgemm(true);
+        let both = self.final_layer2.forward(&ig, 2 * img_len).download_to_f32();
+        let split = img_len * PATCH_DIM;
+        let vu = both[split..].to_vec();
+        let mut vc = both;
+        vc.truncate(split);
+        (vc, vu)
     }
 
     /// GPU text-to-image forward. Returns predicted x₀ patches [image_len, PATCH_DIM].
@@ -1146,22 +2034,35 @@ impl GpuHiDreamModel {
     }
 
     /// Reference-editing forward using precomputed [`HiDreamPreparedRef`] state.
-    /// Only embeds the noisy target patches `z_target` `[tgt_len, PATCH_DIM]`
-    /// and runs the decoder over the suffix (`<tms> + target + ref`) attending
-    /// to the cached prefix KV.
     pub fn forward_ref_prepared(
         &self,
         prep: &HiDreamPreparedRef,
         z_target: &[f32],
         timestep: f32,
     ) -> Vec<f32> {
+        self.forward_ref_prepared_with_cache(prep, z_target, timestep, None, false)
+    }
+
+    /// Reference-editing forward using precomputed [`HiDreamPreparedRef`] state and optional [`HiDreamTeaCache`].
+    pub fn forward_ref_prepared_with_cache(
+        &self,
+        prep: &HiDreamPreparedRef,
+        z_target: &[f32],
+        timestep: f32,
+        mut cache: Option<&mut HiDreamTeaCache>,
+        can_skip: bool,
+    ) -> Vec<f32> {
         use super::config::PATCH_DIM;
         let hidden = self.hidden();
         debug_assert_eq!(z_target.len(), prep.tgt_len * PATCH_DIM);
 
+        let t_emb = self.t_embedder1.forward(timestep);
+        let skip = cache
+            .as_deref_mut()
+            .is_some_and(|tc| tc.should_skip(&t_emb, can_skip, prep.tgt_len * hidden));
+
         let tms_gpu = prep.last_txt_id.map(|last_id| {
             if last_id == prep.tms_token_id {
-                let t_emb = self.t_embedder1.forward(timestep);
                 GpuTensor::upload_f32_as_f16(vec![1, hidden], &t_emb)
             } else {
                 let off = last_id as usize * hidden;
@@ -1171,7 +2072,14 @@ impl GpuHiDreamModel {
         let z_gpu = GpuTensor::upload_f32_as_f16(vec![prep.tgt_len, PATCH_DIM], z_target);
 
         begin_batch();
-        let tgt_emb_gpu = self.x_embedder.forward_gpu_tensor(&z_gpu, prep.tgt_len);
+        let mut tgt_emb_gpu = self.x_embedder.forward_gpu_tensor(&z_gpu, prep.tgt_len);
+        if skip {
+            cache.as_ref().unwrap().apply_cached_residual(&mut tgt_emb_gpu);
+            rms_norm_f16_gpu(&mut tgt_emb_gpu, &self.norm_buf, prep.tgt_len, hidden, self.rms_eps);
+            let _f32 = scoped_f32_sgemm(true);
+            return self.final_layer2.forward(&tgt_emb_gpu, prep.tgt_len).download_to_f32();
+        }
+
         let mut hg = GpuTensor::new_f16(vec![prep.suffix_len, hidden]);
         if let Some(ref tg) = tms_gpu {
             blit_copy_f16(&tg.buffer, 0, &hg.buffer, 0, hidden);
@@ -1192,6 +2100,7 @@ impl GpuHiDreamModel {
                 prep.ref_len * hidden,
             );
         }
+        let img_in_saved = if cache.is_some() { Some(tgt_emb_gpu) } else { drop(tgt_emb_gpu); None };
 
         for (li, layer) in self.layers.iter().enumerate() {
             let prefix_kv = if prep.prefix_len > 0 {
@@ -1211,11 +2120,201 @@ impl GpuHiDreamModel {
         // Unembed at target positions on GPU → single download.
         let mut ig = GpuTensor::new_f16(vec![prep.tgt_len, hidden]);
         blit_copy_f16(&hg.buffer, prep.suffix_txt_len * hidden, &ig.buffer, 0, prep.tgt_len * hidden);
+        drop(hg);
+        if let (Some(tc), Some(img_in_tok)) = (cache, img_in_saved) {
+            let mut res = ig.clone_data();
+            eadd_scaled_f16_gpu(&mut res, &img_in_tok, -1.0);
+            tc.store_residual(res);
+        }
         rms_norm_f16_gpu(&mut ig, &self.norm_buf, prep.tgt_len, hidden, self.rms_eps);
         let _f32 = scoped_f32_sgemm(true);
         let out = self.final_layer2.forward(&ig, prep.tgt_len).download_to_f32();
         debug_assert_eq!(out.len(), prep.tgt_len * PATCH_DIM);
         out
+    }
+
+    /// Precompute batched CFG (`groups = 2`) reference-editing state.
+    pub fn prepare_ref_cfg(
+        &self,
+        cond: &super::pipeline::RefContext,
+        uncond: &super::pipeline::RefContext,
+    ) -> HiDreamPreparedRefCfg {
+        let prep_c = self.prepare_ref(
+            &cond.text_ids, &cond.vision_embeds, &cond.deepstack, &cond.ref_patches,
+            cond.tgt_len, &cond.positions, cond.image_token_id, cond.tms_token_id,
+        );
+        let prep_u = self.prepare_ref(
+            &uncond.text_ids, &uncond.vision_embeds, &uncond.deepstack, &uncond.ref_patches,
+            uncond.tgt_len, &uncond.positions, uncond.image_token_id, uncond.tms_token_id,
+        );
+        let tc = &self.cfg.text_config;
+        let dh = tc.head_dim();
+        let nkv = tc.num_key_value_heads;
+        if dh == 128
+            && prep_c.suffix_len == prep_u.suffix_len
+            && prep_c.suffix_txt_len == prep_u.suffix_txt_len
+            && prep_c.tgt_len == prep_u.tgt_len
+            && prep_c.ref_len == prep_u.ref_len
+        {
+            let (layers_kv, pre_lens, pre_batch_offs) =
+                pack_cfg_kv_layers(&prep_c.kv_cache, &prep_u.kv_cache, nkv, dh);
+            let suffix_cos_both =
+                concat_two_buffers(&prep_c.suffix_cos_buf, &prep_u.suffix_cos_buf, prep_c.suffix_len * dh);
+            let suffix_sin_both =
+                concat_two_buffers(&prep_c.suffix_sin_buf, &prep_u.suffix_sin_buf, prep_c.suffix_len * dh);
+            HiDreamPreparedRefCfg {
+                layers_kv,
+                pre_lens,
+                pre_batch_offs,
+                suffix_txt_len: prep_c.suffix_txt_len,
+                suffix_len: prep_c.suffix_len,
+                tgt_len: prep_c.tgt_len,
+                ref_len: prep_c.ref_len,
+                last_txt_ids: [prep_c.last_txt_id, prep_u.last_txt_id],
+                tms_token_id: prep_c.tms_token_id,
+                ref_emb_c: prep_c.ref_emb_gpu,
+                ref_emb_u: prep_u.ref_emb_gpu,
+                suffix_cos_both,
+                suffix_sin_both,
+                fallback: None,
+            }
+        } else {
+            let dummy = upload_f32_as_f16_buffer(&[0.0_f32; 4]);
+            HiDreamPreparedRefCfg {
+                layers_kv: Vec::new(),
+                pre_lens: [0, 0],
+                pre_batch_offs: [0, 0],
+                suffix_txt_len: prep_c.suffix_txt_len,
+                suffix_len: prep_c.suffix_len,
+                tgt_len: prep_c.tgt_len,
+                ref_len: prep_c.ref_len,
+                last_txt_ids: [prep_c.last_txt_id, prep_u.last_txt_id],
+                tms_token_id: prep_c.tms_token_id,
+                ref_emb_c: None,
+                ref_emb_u: None,
+                suffix_cos_both: dummy.clone(),
+                suffix_sin_both: dummy,
+                fallback: Some((prep_c, prep_u)),
+            }
+        }
+    }
+
+    /// Batched CFG (`groups = 2`) reference-editing forward returning `(x0_cond, x0_uncond)`.
+    pub fn forward_ref_cfg_prepared_with_cache(
+        &self,
+        prep: &HiDreamPreparedRefCfg,
+        z_target: &[f32],
+        timestep: f32,
+        mut cache: Option<&mut HiDreamTeaCache>,
+        can_skip: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        if let Some((ref pc, ref pu)) = prep.fallback {
+            let vc = self.forward_ref_prepared(pc, z_target, timestep);
+            let vu = self.forward_ref_prepared(pu, z_target, timestep);
+            return (vc, vu);
+        }
+        use super::config::PATCH_DIM;
+        let hidden = self.hidden();
+        let tgt_len = prep.tgt_len;
+        let suf_len = prep.suffix_len;
+        debug_assert_eq!(z_target.len(), tgt_len * PATCH_DIM);
+
+        let t_emb = self.t_embedder1.forward(timestep);
+        let skip = cache
+            .as_deref_mut()
+            .is_some_and(|tc| tc.should_skip(&t_emb, can_skip, 2 * tgt_len * hidden));
+
+        let make_tms = |id_opt: Option<u32>| -> Option<GpuTensor> {
+            id_opt.map(|last_id| {
+                if last_id == prep.tms_token_id {
+                    GpuTensor::upload_f32_as_f16(vec![1, hidden], &t_emb)
+                } else {
+                    let off = last_id as usize * hidden;
+                    GpuTensor::upload_f32_as_f16(vec![1, hidden], &self.embed_tokens[off..off + hidden])
+                }
+            })
+        };
+        let tms_c = make_tms(prep.last_txt_ids[0]);
+        let tms_u = make_tms(prep.last_txt_ids[1]);
+        let z_gpu = GpuTensor::upload_f32_as_f16(vec![tgt_len, PATCH_DIM], z_target);
+
+        begin_batch();
+        let tgt_emb_gpu = self.x_embedder.forward_gpu_tensor(&z_gpu, tgt_len);
+        if skip {
+            let mut ig = GpuTensor::new_f16(vec![2 * tgt_len, hidden]);
+            blit_copy_f16(&tgt_emb_gpu.buffer, 0, &ig.buffer, 0, tgt_len * hidden);
+            blit_copy_f16(&tgt_emb_gpu.buffer, 0, &ig.buffer, tgt_len * hidden, tgt_len * hidden);
+            cache.as_ref().unwrap().apply_cached_residual(&mut ig);
+            rms_norm_f16_gpu(&mut ig, &self.norm_buf, 2 * tgt_len, hidden, self.rms_eps);
+            let _f32 = scoped_f32_sgemm(true);
+            let both = self.final_layer2.forward(&ig, 2 * tgt_len).download_to_f32();
+            let split = tgt_len * PATCH_DIM;
+            let vu = both[split..].to_vec();
+            let mut vc = both;
+            vc.truncate(split);
+            return (vc, vu);
+        }
+
+        let mut hg = GpuTensor::new_f16(vec![2 * suf_len, hidden]);
+        // Branch 0 (cond)
+        if let Some(ref tg) = tms_c {
+            blit_copy_f16(&tg.buffer, 0, &hg.buffer, 0, hidden);
+        }
+        blit_copy_f16(&tgt_emb_gpu.buffer, 0, &hg.buffer, prep.suffix_txt_len * hidden, tgt_len * hidden);
+        if let Some(ref ref_emb) = prep.ref_emb_c {
+            blit_copy_f16(&ref_emb.buffer, 0, &hg.buffer, (prep.suffix_txt_len + tgt_len) * hidden, prep.ref_len * hidden);
+        }
+        // Branch 1 (uncond)
+        let b1 = suf_len * hidden;
+        if let Some(ref tg) = tms_u {
+            blit_copy_f16(&tg.buffer, 0, &hg.buffer, b1, hidden);
+        }
+        blit_copy_f16(&tgt_emb_gpu.buffer, 0, &hg.buffer, b1 + prep.suffix_txt_len * hidden, tgt_len * hidden);
+        if let Some(ref ref_emb) = prep.ref_emb_u {
+            blit_copy_f16(&ref_emb.buffer, 0, &hg.buffer, b1 + (prep.suffix_txt_len + tgt_len) * hidden, prep.ref_len * hidden);
+        }
+        let img_in_saved = if cache.is_some() { Some(tgt_emb_gpu) } else { drop(tgt_emb_gpu); None };
+
+        let has_pre = prep.pre_lens[0] > 0 || prep.pre_lens[1] > 0;
+        for (li, layer) in self.layers.iter().enumerate() {
+            let pkv = if has_pre {
+                let lkv = &prep.layers_kv[li];
+                Some((&lkv.k_both, &lkv.v_both, &prep.pre_lens[..], &prep.pre_batch_offs[..]))
+            } else {
+                None
+            };
+            layer.forward_with_kv_cache_grouped(
+                &mut hg,
+                2,
+                suf_len,
+                &prep.suffix_cos_both,
+                &prep.suffix_sin_both,
+                pkv,
+            );
+        }
+
+        let mut ig = GpuTensor::new_f16(vec![2 * tgt_len, hidden]);
+        blit_copy_f16(&hg.buffer, prep.suffix_txt_len * hidden, &ig.buffer, 0, tgt_len * hidden);
+        blit_copy_f16(&hg.buffer, b1 + prep.suffix_txt_len * hidden, &ig.buffer, tgt_len * hidden, tgt_len * hidden);
+        drop(hg);
+
+        if let (Some(tc), Some(img_in_tok)) = (cache, img_in_saved) {
+            let mut res = ig.clone_data();
+            let img_in_both = GpuTensor::new_f16(vec![2 * tgt_len, hidden]);
+            blit_copy_f16(&img_in_tok.buffer, 0, &img_in_both.buffer, 0, tgt_len * hidden);
+            blit_copy_f16(&img_in_tok.buffer, 0, &img_in_both.buffer, tgt_len * hidden, tgt_len * hidden);
+            eadd_scaled_f16_gpu(&mut res, &img_in_both, -1.0);
+            tc.store_residual(res);
+        }
+
+        rms_norm_f16_gpu(&mut ig, &self.norm_buf, 2 * tgt_len, hidden, self.rms_eps);
+        let _f32 = scoped_f32_sgemm(true);
+        let both = self.final_layer2.forward(&ig, 2 * tgt_len).download_to_f32();
+        let split = tgt_len * PATCH_DIM;
+        let vu = both[split..].to_vec();
+        let mut vc = both;
+        vc.truncate(split);
+        (vc, vu)
     }
 
     /// Reference-editing forward (GPU-resident). Mirrors [`super::model::HiDreamModel::forward_ref`]

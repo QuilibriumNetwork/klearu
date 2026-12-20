@@ -423,6 +423,7 @@ impl Krea2Runner {
         // ---- Euler on the flow ODE ----
         // Opt-in TeaCache (`KLEARU_KREA2_TEACACHE=<f32>`, off by default).
         let mut teacache = Krea2TeaCache::from_env();
+        let amg_cfg = crate::exotic_attn::AmgDenoiseConfig::from_env();
         let total_denoise = steps.saturating_sub(start);
         let t_loop = std::time::Instant::now();
         for i in start..steps {
@@ -445,6 +446,14 @@ impl Krea2Runner {
                 vc
             };
             x.iter_mut().zip(&v).for_each(|(a, b)| *a += (s_next - s) * b);
+
+            if let Some(ref amg) = amg_cfg {
+                if i + 1 < steps || steps <= 1 {
+                    let mut z_chw = unpack_latents(&x, c, lat_h, lat_w, p);
+                    crate::pipeline::apply_amg_denoise_chw(&mut z_chw, c, lat_h, lat_w, amg, true);
+                    x = pack_latents(&z_chw, c, lat_h, lat_w, p);
+                }
+            }
 
             if let (Some(x0), Some(m)) = (&x0, &mask) {
                 // Keep the unmasked region on the input's own noisy trajectory.

@@ -149,6 +149,10 @@ pub struct Conv2d {
     pub kernel_w: usize,
     pub stride: usize,
     pub padding: usize,
+    /// Optional Activation-Whitened Tucker-2 factorization (`1×1 → k×k → 1×1`).
+    /// When `Some`, both CPU `forward` and GPU `forward_gpu_fused` execute the
+    /// compact 3-stage factored convolution instead of the full dense kernel.
+    pub tucker2: Option<Box<crate::factorize::Tucker2Conv2d>>,
 }
 
 impl Conv2d {
@@ -169,7 +173,40 @@ impl Conv2d {
             kernel_w: kernel_size,
             stride,
             padding,
+            tucker2: None,
         }
+    }
+
+    /// Factorize this `Conv2d` into an Activation-Whitened Tucker-2 decomposition
+    /// (`1×1 proj_in → compact k×k core → 1×1 proj_out`) if it is a spatial conv
+    /// (`kernel_h > 1 || kernel_w > 1`) and `rank_ratio` yields a genuine FLOP reduction.
+    ///
+    /// Returns `true` if factorization was applied.
+    pub fn factorize_tucker2(&mut self, rank_ratio: f32, act_channel_rms: Option<&[f32]>) -> bool {
+        if (self.kernel_h <= 1 && self.kernel_w <= 1)
+            || self.in_channels < 32
+            || self.out_channels < 32
+            || self.weight.len() != self.out_channels * self.in_channels * self.kernel_h * self.kernel_w
+        {
+            return false;
+        }
+        let tk = crate::factorize::Tucker2Conv2d::from_conv2d_weight(
+            &self.weight,
+            self.bias.as_deref(),
+            self.out_channels,
+            self.in_channels,
+            self.kernel_h,
+            self.kernel_w,
+            self.stride,
+            self.padding,
+            rank_ratio,
+            act_channel_rms,
+        );
+        if tk.flop_reduction() <= 1.05 {
+            return false;
+        }
+        self.tucker2 = Some(Box::new(tk));
+        true
     }
 
     /// Compute output spatial dimensions.
@@ -197,6 +234,11 @@ impl Conv2d {
         w_in: usize,
         output: &mut Vec<f32>,
     ) -> (usize, usize) {
+        if let Some(ref tk) = self.tucker2 {
+            let (out, h_out, w_out) = tk.forward_nchw(input, n, h_in, w_in);
+            *output = out;
+            return (h_out, w_out);
+        }
         let (h_out, w_out) = self.output_dims(h_in, w_in);
         output.clear();
         output.resize(n * self.out_channels * h_out * w_out, 0.0);
@@ -345,6 +387,63 @@ impl Conv2d {
     ) -> (crate::metal_backend::GpuTensor, usize, usize) {
         use crate::metal_backend::*;
         debug_assert_eq!(input.dtype, GpuDtype::F16);
+
+        // Tucker-2 factored GPU path: 1×1 proj_in -> compact k×k core -> 1×1 proj_out (+ bias/temb/residual).
+        if let Some(ref tk) = self.tucker2 {
+            let hw_in = h_in * w_in;
+            let (h_out, w_out) = self.output_dims(h_in, w_in);
+            let hw_out = h_out * w_out;
+
+            // 1. 1×1 channel compression [in_c -> r_in]
+            let h1 = GpuTensor::new_f16(vec![n, tk.r_in, h_in, w_in]);
+            let w_in_buf = weight_f16_buffer(&tk.proj_in);
+            for ni in 0..n {
+                sgemm_f16_buf_with_offsets(
+                    &h1.buffer, ni * tk.r_in * hw_in,
+                    &w_in_buf, 0,
+                    &input.buffer, ni * tk.in_c * hw_in,
+                    tk.r_in, hw_in, tk.in_c,
+                );
+            }
+
+            // 2. Compact k×k core convolution [r_in -> r_out] (reuses Winograd F(2×2,3×3) / im2col!)
+            let core_conv = Conv2d {
+                weight: tk.core.clone(),
+                bias: None,
+                in_channels: tk.r_in,
+                out_channels: tk.r_out,
+                kernel_h: tk.kh,
+                kernel_w: tk.kw,
+                stride: tk.stride,
+                padding: tk.pad,
+                tucker2: None,
+            };
+            let (h2, h2_h, h2_w) = core_conv.forward_gpu(&h1, n, h_in, w_in);
+            debug_assert_eq!((h2_h, h2_w), (h_out, w_out));
+
+            // 3. 1×1 channel expansion [r_out -> out_c] + fused epilogues
+            let mut out = GpuTensor::new_f16(vec![n, tk.out_c, h_out, w_out]);
+            let w_out_buf = weight_f16_buffer(&tk.proj_out);
+            for ni in 0..n {
+                sgemm_f16_buf_with_offsets(
+                    &out.buffer, ni * tk.out_c * hw_out,
+                    &w_out_buf, 0,
+                    &h2.buffer, ni * tk.r_out * hw_out,
+                    tk.out_c, hw_out, tk.r_out,
+                );
+            }
+            if let Some(bias) = tk.bias.as_ref().or(self.bias.as_ref()) {
+                let b_buf = weight_f16_buffer(bias);
+                bias_add_f16_gpu(&mut out, &b_buf, hw_out, tk.out_c);
+            }
+            if let Some(t) = temb_nc {
+                bias_add_nc_to_nchw_f16_gpu(&mut out, t, tk.out_c, hw_out);
+            }
+            if let Some(res) = residual {
+                eadd_f16_gpu(&mut out, res);
+            }
+            return (out, h_out, w_out);
+        }
 
         let h_out = (h_in + 2 * self.padding - self.kernel_h) / self.stride + 1;
         let w_out = (w_in + 2 * self.padding - self.kernel_w) / self.stride + 1;

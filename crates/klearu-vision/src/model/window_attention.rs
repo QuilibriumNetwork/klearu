@@ -1,3 +1,6 @@
+use klearu_accel::blas::sgemm_nt;
+use klearu_accel::simd::axpy_simd;
+
 use crate::layers::LinearBias;
 
 /// Spatial windowed multi-head self-attention with optional Swin-style features.
@@ -173,37 +176,37 @@ impl WindowAttention {
         attn_mask: Option<&[f32]>,
     ) -> Vec<f32> {
         let dim = self.num_heads * self.head_dim;
-
-        // QKV projection: [seq_len, dim] → [seq_len, 3*dim]
-        let mut qkv_buf = vec![0.0f32; seq_len * dim * 3];
-        for t in 0..seq_len {
-            self.qkv.forward(
-                &input[t * dim..(t + 1) * dim],
-                &mut qkv_buf[t * dim * 3..(t + 1) * dim * 3],
-            );
+        if seq_len == 0 || dim == 0 {
+            return Vec::new();
         }
+
+        // Batched QKV projection: [seq_len, dim] → [seq_len, 3*dim]
+        let qkv_buf = self.qkv.forward_batch_alloc(input, seq_len);
 
         // Split into Q, K, V and compute per-head attention
         let scale = (self.head_dim as f32).powf(-0.5);
+        let hd = self.head_dim;
+        let qkv_stride = 3 * dim;
         let mut attn_output = vec![0.0f32; seq_len * dim];
+        let mut scores = vec![0.0f32; seq_len * seq_len];
 
         for head in 0..self.num_heads {
-            let head_offset = head * self.head_dim;
+            let head_offset = head * hd;
 
-            // Compute attention scores: Q @ K^T / sqrt(head_dim)
-            let mut scores = vec![0.0f32; seq_len * seq_len];
-
-            for qi in 0..seq_len {
-                for ki in 0..seq_len {
-                    let mut dot = 0.0f32;
-                    for d in 0..self.head_dim {
-                        let q = qkv_buf[qi * dim * 3 + head_offset + d];
-                        let k = qkv_buf[ki * dim * 3 + dim + head_offset + d];
-                        dot += q * k;
-                    }
-                    scores[qi * seq_len + ki] = dot * scale;
-                }
-            }
+            // Compute attention scores: Q @ K^T / sqrt(head_dim) via BLAS SGEMM
+            sgemm_nt(
+                seq_len,
+                seq_len,
+                hd,
+                scale,
+                &qkv_buf[head_offset..],
+                qkv_stride,
+                &qkv_buf[dim + head_offset..],
+                qkv_stride,
+                0.0,
+                &mut scores,
+                seq_len,
+            );
 
             // Add relative position bias
             if let Some(bias) = rel_bias {
@@ -230,35 +233,26 @@ impl WindowAttention {
                     sum += *v;
                 }
                 if sum > 0.0 {
+                    let inv = 1.0 / sum;
                     for v in row.iter_mut() {
-                        *v /= sum;
+                        *v *= inv;
                     }
                 }
             }
 
-            // Weighted sum of V: attn_scores @ V
+            // Cache-friendly weighted sum of V: for qi { for vi { axpy_simd(out_i, v_j, score) } }
             for qi in 0..seq_len {
-                for d in 0..self.head_dim {
-                    let mut sum = 0.0f32;
-                    for vi in 0..seq_len {
-                        let v = qkv_buf[vi * dim * 3 + 2 * dim + head_offset + d];
-                        sum += scores[qi * seq_len + vi] * v;
-                    }
-                    attn_output[qi * dim + head_offset + d] = sum;
+                let out_row = &mut attn_output[qi * dim + head_offset..qi * dim + head_offset + hd];
+                let score_row = &scores[qi * seq_len..(qi + 1) * seq_len];
+                for (vi, &s) in score_row.iter().enumerate() {
+                    let v_base = vi * qkv_stride + 2 * dim + head_offset;
+                    axpy_simd(out_row, &qkv_buf[v_base..v_base + hd], s);
                 }
             }
         }
 
-        // Output projection
-        let mut proj_output = vec![0.0f32; seq_len * dim];
-        for t in 0..seq_len {
-            self.proj.forward(
-                &attn_output[t * dim..(t + 1) * dim],
-                &mut proj_output[t * dim..(t + 1) * dim],
-            );
-        }
-
-        proj_output
+        // Batched output projection
+        self.proj.forward_batch_alloc(&attn_output, seq_len)
     }
 }
 

@@ -113,6 +113,20 @@ impl BasicTransformerBlock {
         text_emb: &[f32],
         text_seq: usize,
     ) {
+        self.forward_with_grid(x, n, seq, None, text_emb, text_seq);
+    }
+
+    /// Forward over a [n × seq × dim] tensor with optional 2D spatial grid `(h, w)`
+    /// (`h * w == seq`) forwarded to self-attention for opt-in FMM attention.
+    pub fn forward_with_grid(
+        &self,
+        x: &mut Vec<f32>,
+        n: usize,
+        seq: usize,
+        grid_hw: Option<(usize, usize)>,
+        text_emb: &[f32],
+        text_seq: usize,
+    ) {
         let trace = btb_trace();
         // When n==2 (CFG batch), also logs the per-element mean|batch1 - batch0|
         // — the cond-vs-uncond signal at this point in the network. Should
@@ -148,7 +162,7 @@ impl BasicTransformerBlock {
         self.norm1.forward_inplace(&mut x_norm);
         stat("after norm1", &x_norm);
         let mut sa_out = vec![0.0f32; x.len()];
-        self.self_attn.forward(&x_norm, &x_norm, n, seq, seq, false, &mut sa_out);
+        self.self_attn.forward_with_grid(&x_norm, &x_norm, n, seq, seq, false, grid_hw, &mut sa_out);
         stat("after self_attn", &sa_out);
         for i in 0..x.len() { x[i] += sa_out[i]; }
         stat("after self_attn+res", x);
@@ -206,6 +220,23 @@ impl BasicTransformerBlock {
         text_seq: usize,
         text_emb_key: Option<u64>,
     ) {
+        self.forward_gpu_inplace_with_grid(x, n, seq, None, text_emb_gpu, text_seq, text_emb_key);
+    }
+
+    /// Like [`Self::forward_gpu_inplace`], passing optional 2D spatial grid `(h, w)`
+    /// (`h * w == seq`) to self-attention for opt-in FMM GPU attention.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu_inplace_with_grid(
+        &self,
+        x: &mut crate::metal_backend::GpuTensor,
+        n: usize,
+        seq: usize,
+        grid_hw: Option<(usize, usize)>,
+        text_emb_gpu: &crate::metal_backend::GpuTensor,
+        text_seq: usize,
+        text_emb_key: Option<u64>,
+    ) {
         use crate::metal_backend::*;
         let dim = self.norm1.normalized_shape;
         // KLEARU_DISABLE_FUSED_NORMS=1 reverts to a clone + in-place LN
@@ -222,7 +253,7 @@ impl BasicTransformerBlock {
         } else {
             layer_norm_f16_gpu_out(x, &n1_g, &n1_b, dim, self.norm1.eps)
         };
-        self.self_attn.forward_gpu_self_add_into(&x_norm, x, n, seq);
+        self.self_attn.forward_gpu_self_add_into_with_grid(&x_norm, x, n, seq, grid_hw);
         drop(x_norm);
 
         // norm2 + cross-attn + residual.
@@ -418,6 +449,12 @@ pub struct Transformer2DModel {
     pub blocks: Vec<BasicTransformerBlock>,
     pub proj_out: ProjOut,
     pub channels: usize,
+    /// Opt-in 2D-strided Token Merging (ToMeSD) for CPU forward (`KLEARU_TOME_RATIO`).
+    tome_cfg: Option<crate::token_opt::TomeSdConfig>,
+    /// Opt-in ToCa delta-token selective compute for CPU forward (`KLEARU_TOCA_KEEP`).
+    toca_cfg: Option<crate::token_opt::TokenCacheConfig>,
+    /// Per-layer ToCa token delta cache (inactive and zero-overhead when `toca_cfg` is `None`).
+    toca_cache: std::sync::Mutex<crate::token_opt::TokenDeltaCache>,
 }
 
 /// SD 1.5 uses Conv 1×1 for proj_in/out; SDXL uses Linear (when use_linear_projection=true).
@@ -459,7 +496,28 @@ impl Transformer2DModel {
             blocks,
             proj_out,
             channels,
+            tome_cfg: crate::token_opt::TomeSdConfig::from_env(),
+            toca_cfg: crate::token_opt::TokenCacheConfig::from_env(),
+            toca_cache: std::sync::Mutex::new(crate::token_opt::TokenDeltaCache::new()),
         }
+    }
+
+    /// Programmatically enable or disable ToMeSD 2D-strided token merging on CPU.
+    pub fn set_tome_config(&mut self, cfg: Option<crate::token_opt::TomeSdConfig>) {
+        self.tome_cfg = cfg;
+    }
+
+    /// Programmatically enable or disable ToCa delta-token caching on CPU
+    /// (resets any previously cached token state).
+    pub fn set_toca_config(&mut self, cfg: Option<crate::token_opt::TokenCacheConfig>) {
+        self.toca_cfg = cfg;
+        self.reset_toca_cache();
+    }
+
+    /// Clear cached ToCa token state (e.g. between independent generations).
+    pub fn reset_toca_cache(&self) {
+        let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.reset();
     }
 
     /// Forward [N, C, H, W] → [N, C, H, W] residual.
@@ -497,9 +555,46 @@ impl Transformer2DModel {
         // Reshape [N, C, H*W] → [N, H*W, C] (sequence-first for attention)
         let mut seq = nchw_to_nhwc(&x_proj, n, c, hw);
 
-        // Apply each transformer block in sequence.
-        for block in &self.blocks {
-            block.forward(&mut seq, n, hw, text_emb, text_seq);
+        // Apply each transformer block in sequence (with opt-in ToMeSD or ToCa on CPU).
+        if let Some(ref cfg) = self.tome_cfg {
+            if let Some(plan) = crate::token_opt::TomeSdPlan::build(&seq, n, h, w, c, cfg) {
+                let mut merged = plan.merge(&seq, c);
+                let merged_len = plan.merged_len();
+                for block in &self.blocks {
+                    block.forward(&mut merged, n, merged_len, text_emb, text_seq);
+                }
+                seq = plan.unmerge(&merged, c);
+            } else {
+                for block in &self.blocks {
+                    block.forward_with_grid(&mut seq, n, hw, Some((h, w)), text_emb, text_seq);
+                }
+            }
+        } else if let Some(ref cfg) = self.toca_cfg {
+            let active_opt = {
+                let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.select_active_tokens(&seq, n, hw, c, cfg)
+            };
+            if let Some(active) = active_opt {
+                let k = active.first().map_or(0, Vec::len);
+                let mut packed =
+                    crate::token_opt::TokenDeltaCache::gather_tokens(&seq, &active, hw, c);
+                for block in &self.blocks {
+                    block.forward(&mut packed, n, k, text_emb, text_seq);
+                }
+                let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+                seq = cache.scatter_and_update(&seq, &active, &packed, n, hw, c);
+            } else {
+                let seq_in = seq.clone();
+                for block in &self.blocks {
+                    block.forward_with_grid(&mut seq, n, hw, Some((h, w)), text_emb, text_seq);
+                }
+                let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.update_full(&seq_in, &seq);
+            }
+        } else {
+            for block in &self.blocks {
+                block.forward_with_grid(&mut seq, n, hw, Some((h, w)), text_emb, text_seq);
+            }
         }
 
         // Reshape back [N, H*W, C] → [N, C, H, W]
@@ -626,7 +721,15 @@ impl Transformer2DModel {
         };
 
         for block in &self.blocks {
-            block.forward_gpu_inplace(&mut seq, n, hw, text_emb_gpu, text_seq, Some(text_emb_key));
+            block.forward_gpu_inplace_with_grid(
+                &mut seq,
+                n,
+                hw,
+                Some((h, w)),
+                text_emb_gpu,
+                text_seq,
+                Some(text_emb_key),
+            );
         }
 
         // proj_out + residual: Linear fuses NHWC→NCHW + residual add in one kernel.

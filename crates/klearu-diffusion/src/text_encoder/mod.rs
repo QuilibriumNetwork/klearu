@@ -9,6 +9,11 @@
 
 pub mod t5;
 
+pub use t5::{
+    text_encoder_e8_bits_from_env, text_encoder_leech_bits_from_env, text_encoder_wy_rank_from_env,
+    TextEncoderQuant,
+};
+
 use crate::config::CLIPTextConfig;
 use crate::error::{DiffusionError, Result};
 use crate::layers::{Attention, LayerNorm, Linear, gelu_inplace, quick_gelu_inplace};
@@ -179,6 +184,54 @@ impl CLIPTextModel {
     /// the SDXL pooled-projection path.
     pub fn forward(&self, input_ids: &[u32]) -> Result<Vec<f32>> {
         self.forward_layers(input_ids, None)
+    }
+
+    /// Quantize all transformer attention and MLP linear projections in this CLIP
+    /// encoder to Hadamard + zero-LUT $E_8$ lattice format (`Bit3` = 3.25 bpw /
+    /// ~9.8× smaller than f32, `Bit2` = 2.25 bpw / ~14× smaller than f32).
+    pub fn quantize_to_e8(&mut self, bits: klearu_accel::e8::E8Bits) {
+        for layer in &mut self.layers {
+            layer.self_attn.to_q.quantize_to_e8(bits);
+            layer.self_attn.to_k.quantize_to_e8(bits);
+            layer.self_attn.to_v.quantize_to_e8(bits);
+            layer.self_attn.to_out.quantize_to_e8(bits);
+            layer.mlp.fc1.quantize_to_e8(bits);
+            layer.mlp.fc2.quantize_to_e8(bits);
+        }
+        if let Some(ref mut proj) = self.text_projection {
+            proj.quantize_to_e8(bits);
+        }
+    }
+
+    /// Quantize all transformer attention and MLP linear projections in this CLIP
+    /// encoder to optional Compact WY + Hadamard + zero-LUT Leech $\Lambda_{24}$ format
+    /// (`Bit1_5` = 1.667 bpw, `Bit2_5` = 2.667 bpw).
+    pub fn quantize_to_leech(&mut self, bits: klearu_accel::leech::LeechBits, wy_rank: usize) {
+        for layer in &mut self.layers {
+            layer.self_attn.to_q.quantize_to_leech(bits, wy_rank);
+            layer.self_attn.to_k.quantize_to_leech(bits, wy_rank);
+            layer.self_attn.to_v.quantize_to_leech(bits, wy_rank);
+            layer.self_attn.to_out.quantize_to_leech(bits, wy_rank);
+            layer.mlp.fc1.quantize_to_leech(bits, wy_rank);
+            layer.mlp.fc2.quantize_to_leech(bits, wy_rank);
+        }
+        if let Some(ref mut proj) = self.text_projection {
+            proj.quantize_to_leech(bits, wy_rank);
+        }
+    }
+
+    /// Quantize CLIP weights if `KLEARU_TEXT_ENCODER_LEECH=1.5|2.5` (with optional
+    /// `KLEARU_TEXT_ENCODER_WY=<k>`) or `KLEARU_TEXT_ENCODER_E8=3|2` is set.
+    /// Leech takes precedence over E8 when both are configured.
+    pub fn maybe_quantize_from_env(&mut self) -> Option<TextEncoderQuant> {
+        if let Some(bits) = text_encoder_leech_bits_from_env() {
+            let wy_rank = text_encoder_wy_rank_from_env();
+            self.quantize_to_leech(bits, wy_rank);
+            return Some(TextEncoderQuant::Leech { bits, wy_rank });
+        }
+        let bits = text_encoder_e8_bits_from_env()?;
+        self.quantize_to_e8(bits);
+        Some(TextEncoderQuant::E8(bits))
     }
 
     fn embed_batch(&self, batch_ids: &[&[u32]]) -> Result<(Vec<f32>, usize)> {
@@ -389,6 +442,7 @@ impl CLIPTextModel {
             load_linear(comp, "text_projection", &mut proj)?;
             self.text_projection = Some(proj);
         }
+        let _ = self.maybe_quantize_from_env();
         Ok(())
     }
 
@@ -503,6 +557,31 @@ impl SDXLDualTextEncoder {
             clip_l: CLIPTextModel::from_config(clip_l),
             clip_g: CLIPTextModel::from_config(clip_g),
         }
+    }
+
+    /// Quantize both CLIP-L and CLIP-G linear layers to Hadamard + $E_8$.
+    pub fn quantize_to_e8(&mut self, bits: klearu_accel::e8::E8Bits) {
+        self.clip_l.quantize_to_e8(bits);
+        self.clip_g.quantize_to_e8(bits);
+    }
+
+    /// Quantize both CLIP-L and CLIP-G linear layers to optional Compact WY + Hadamard + Leech $\Lambda_{24}$.
+    pub fn quantize_to_leech(&mut self, bits: klearu_accel::leech::LeechBits, wy_rank: usize) {
+        self.clip_l.quantize_to_leech(bits, wy_rank);
+        self.clip_g.quantize_to_leech(bits, wy_rank);
+    }
+
+    /// Quantize both CLIP encoders if `KLEARU_TEXT_ENCODER_LEECH=1.5|2.5` (with optional
+    /// `KLEARU_TEXT_ENCODER_WY=<k>`) or `KLEARU_TEXT_ENCODER_E8=3|2` is set.
+    pub fn maybe_quantize_from_env(&mut self) -> Option<TextEncoderQuant> {
+        if let Some(bits) = text_encoder_leech_bits_from_env() {
+            let wy_rank = text_encoder_wy_rank_from_env();
+            self.quantize_to_leech(bits, wy_rank);
+            return Some(TextEncoderQuant::Leech { bits, wy_rank });
+        }
+        let bits = text_encoder_e8_bits_from_env()?;
+        self.quantize_to_e8(bits);
+        Some(TextEncoderQuant::E8(bits))
     }
 
     /// Returns (concat_hidden [seq × 2048], pooled_g [1280]).
@@ -820,5 +899,63 @@ mod tests {
                 "{label} batched vs separate mismatch: max_diff={max_diff}"
             );
         }
+    }
+
+    #[test]
+    fn clip_text_model_leech_wy_quantization_preserves_outputs() {
+        let cfg = CLIPTextConfig {
+            vocab_size: 64,
+            hidden_size: 96,
+            intermediate_size: 192,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            max_position_embeddings: 16,
+            layer_norm_eps: 1e-5,
+            hidden_act: "quick_gelu".into(),
+        };
+        let mut model = CLIPTextModel::from_config(cfg);
+        let mut s = 0x1122_3344_5566_7788u64;
+        let mut fill = |v: &mut [f32], scale: f32| {
+            for x in v.iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *x = ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * scale;
+            }
+        };
+        fill(&mut model.token_embedding, 0.8);
+        fill(&mut model.position_embedding, 0.2);
+        let w_scale = 1.0 / (96.0f32).sqrt();
+        for layer in &mut model.layers {
+            for lin in [
+                &mut layer.self_attn.to_q,
+                &mut layer.self_attn.to_k,
+                &mut layer.self_attn.to_v,
+                &mut layer.self_attn.to_out,
+                &mut layer.mlp.fc1,
+                &mut layer.mlp.fc2,
+            ] {
+                fill(&mut lin.weight, w_scale);
+                if let Some(ref mut b) = lin.bias {
+                    fill(b, 0.05);
+                }
+            }
+        }
+        let ids = [1u32, 7, 13, 21, 33, 42];
+        let out_ref = model.forward(&ids).unwrap();
+        model.quantize_to_leech(klearu_accel::leech::LeechBits::Bit2_5, 4);
+        assert!(model.layers[0].self_attn.to_q.is_leech());
+        let out_leech = model.forward(&ids).unwrap();
+
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&a, &b) in out_ref.iter().zip(out_leech.iter()) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt() + 1e-12);
+        assert!(cos > 0.985, "CLIP Leech2.5+WY cosine too low: {cos:.5}");
     }
 }

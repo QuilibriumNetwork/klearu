@@ -1,3 +1,5 @@
+use klearu_accel::blas::sgemm_nt;
+
 use crate::layers::LinearBias;
 
 /// Channel group attention.
@@ -34,43 +36,40 @@ impl ChannelAttention {
     pub fn forward(&self, input: &[f32], n: usize) -> Vec<f32> {
         let dim = self.num_heads * self.head_dim;
         debug_assert_eq!(input.len(), n * dim);
-
-        // QKV projection: [N, dim] → [N, 3*dim]
-        let mut qkv_buf = vec![0.0f32; n * dim * 3];
-        for t in 0..n {
-            self.qkv.forward(
-                &input[t * dim..(t + 1) * dim],
-                &mut qkv_buf[t * dim * 3..(t + 1) * dim * 3],
-            );
+        if n == 0 || dim == 0 {
+            return Vec::new();
         }
 
-        // Reshape to [num_heads, head_dim, N] for each of Q/K/V
-        // Then compute attention over head_dim dimension with scale = N^(-0.5)
+        // Batched QKV projection: [N, dim] → [N, 3*dim]
+        let qkv_buf = self.qkv.forward_batch_alloc(input, n);
+
         let scale = (n as f32).powf(-0.5);
+        let hd = self.head_dim;
+        let qkv_stride = 3 * dim;
         let mut attn_output = vec![0.0f32; n * dim];
+        let mut q_t = vec![0.0f32; hd * n];
+        let mut k_t = vec![0.0f32; hd * n];
+        let mut scores = vec![0.0f32; hd * hd];
 
         for head in 0..self.num_heads {
-            let head_offset = head * self.head_dim;
+            let head_offset = head * hd;
 
-            // Channel attention: attention matrix is [head_dim, head_dim]
-            // scores[d1, d2] = sum_n(Q[n, d1] * K[n, d2]) * scale
-            let mut scores = vec![0.0f32; self.head_dim * self.head_dim];
-
-            for d1 in 0..self.head_dim {
-                for d2 in 0..self.head_dim {
-                    let mut dot = 0.0f32;
-                    for t in 0..n {
-                        let q = qkv_buf[t * dim * 3 + head_offset + d1];
-                        let k = qkv_buf[t * dim * 3 + dim + head_offset + d2];
-                        dot += q * k;
-                    }
-                    scores[d1 * self.head_dim + d2] = dot * scale;
+            // Gather transposed Q_t[hd, N] and K_t[hd, N] for contiguous BLAS SGEMM
+            for t in 0..n {
+                let q_base = t * qkv_stride + head_offset;
+                let k_base = q_base + dim;
+                for d in 0..hd {
+                    q_t[d * n + t] = qkv_buf[q_base + d];
+                    k_t[d * n + t] = qkv_buf[k_base + d];
                 }
             }
 
+            // scores[hd, hd] = Q_t[hd, N] @ K_t[hd, N]^T * scale
+            sgemm_nt(hd, hd, n, scale, &q_t, n, &k_t, n, 0.0, &mut scores, hd);
+
             // Softmax per row (over d2)
-            for d1 in 0..self.head_dim {
-                let row = &mut scores[d1 * self.head_dim..(d1 + 1) * self.head_dim];
+            for d1 in 0..hd {
+                let row = &mut scores[d1 * hd..(d1 + 1) * hd];
                 let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0f32;
                 for v in row.iter_mut() {
@@ -78,35 +77,31 @@ impl ChannelAttention {
                     sum += *v;
                 }
                 if sum > 0.0 {
+                    let inv = 1.0 / sum;
                     for v in row.iter_mut() {
-                        *v /= sum;
+                        *v *= inv;
                     }
                 }
             }
 
-            // Weighted sum: output[n, d1] = sum_d2(scores[d1, d2] * V[n, d2])
-            for t in 0..n {
-                for d1 in 0..self.head_dim {
-                    let mut sum = 0.0f32;
-                    for d2 in 0..self.head_dim {
-                        let v = qkv_buf[t * dim * 3 + 2 * dim + head_offset + d2];
-                        sum += scores[d1 * self.head_dim + d2] * v;
-                    }
-                    attn_output[t * dim + head_offset + d1] = sum;
-                }
-            }
-        }
-
-        // Output projection
-        let mut proj_output = vec![0.0f32; n * dim];
-        for t in 0..n {
-            self.proj.forward(
-                &attn_output[t * dim..(t + 1) * dim],
-                &mut proj_output[t * dim..(t + 1) * dim],
+            // Weighted sum: out[N, hd] = V_h[N, hd] @ scores[hd, hd]^T via BLAS SGEMM
+            sgemm_nt(
+                n,
+                hd,
+                hd,
+                1.0,
+                &qkv_buf[2 * dim + head_offset..],
+                qkv_stride,
+                &scores,
+                hd,
+                0.0,
+                &mut attn_output[head_offset..],
+                dim,
             );
         }
 
-        proj_output
+        // Batched output projection: [N, dim] → [N, dim]
+        self.proj.forward_batch_alloc(&attn_output, n)
     }
 }
 

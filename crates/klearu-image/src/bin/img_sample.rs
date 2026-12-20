@@ -41,6 +41,8 @@ struct Args {
     top_p: f32,
     cfg_scale: f32,
     gpu: bool,
+    wy_rank: Option<usize>,
+    tropical_topk: Option<usize>,
     seed: u64,
     out: PathBuf,
     tokens_out: Option<PathBuf>,
@@ -60,6 +62,8 @@ fn parse_args() -> Result<Args, String> {
         top_p: 0.95,
         cfg_scale: 1.0,
         gpu: false,
+        wy_rank: None,
+        tropical_topk: None,
         seed: 42,
         out: PathBuf::from("klearu_image.png"),
         tokens_out: None,
@@ -84,6 +88,8 @@ fn parse_args() -> Result<Args, String> {
             "--top-p" => args.top_p = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--cfg-scale" => args.cfg_scale = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--gpu" => args.gpu = true,
+            "--wy-rank" => args.wy_rank = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
+            "--tropical-topk" => args.tropical_topk = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--seed" => args.seed = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--out" => args.out = PathBuf::from(next(&mut i)?),
             "--help" | "-h" => {
@@ -131,6 +137,8 @@ fn print_help() {
     eprintln!("  --top-p F            Nucleus threshold (default 0.95)");
     eprintln!("  --cfg-scale F        Classifier-free guidance scale (default 1.0 = off)");
     eprintln!("  --gpu                Use GPU-resident Metal decoder (requires --features metal)");
+    eprintln!("  --wy-rank N          Apply/override Compact WY outlier preconditioner rank on load");
+    eprintln!("  --tropical-topk N    Override tropical (max,+) attention candidate top-k at sampling");
     eprintln!("  --seed N             RNG seed (default 42)");
     eprintln!("  --out FILE           Output PNG (Rust-decode mode only)");
 }
@@ -156,9 +164,24 @@ fn main() -> ExitCode {
 fn run(args: Args) -> ImgResult<()> {
     // 1. Load the trained image transformer.
     eprintln!("[img_sample] loading checkpoint …");
-    let model = load_model(&args.checkpoint)?;
-    eprintln!("[img_sample]   ✓ {} params, {} layers, hidden={}",
-        model.param_count(), model.config.num_layers, model.config.hidden_size);
+    let mut model = load_model(&args.checkpoint)?;
+    if let Some(wy_k) = args.wy_rank {
+        model.apply_wy_preconditioning(wy_k);
+    }
+    if let Some(topk) = args.tropical_topk {
+        model.config.tropical_attn_topk = topk;
+    }
+    eprintln!(
+        "[img_sample]   ✓ {} params, {} layers, hidden={}, mlp={:?}, cayley={}, ldr={}, wy={}, tropical_topk={}",
+        model.param_count(),
+        model.config.num_layers,
+        model.config.hidden_size,
+        model.config.mlp_type,
+        model.config.cayley_rotor_rank,
+        model.config.ldr_proj_rank,
+        model.config.wy_precond_rank,
+        model.config.tropical_attn_topk,
+    );
 
     if args.unconditional && !args.prompt.is_empty() {
         return Err(klearu_image::ImageGenError::Config("--unconditional cannot consume --prompt".into()));

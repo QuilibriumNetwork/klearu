@@ -154,6 +154,8 @@ pub struct CausalConv3d {
     /// with `nn.ZeroPad2d((0, 1, 0, 1))`, which is not expressible as
     /// symmetric padding.
     pub pad_end_hw: (usize, usize),
+    /// Optional Tucker-2 3D convolution factorization (`1×1×1 → k_t×k_h×k_w → 1×1×1`).
+    pub tucker2: Option<Box<crate::factorize::Tucker2Conv3d>>,
 }
 
 impl CausalConv3d {
@@ -175,7 +177,34 @@ impl CausalConv3d {
             stride,
             pad,
             pad_end_hw: (0, 0),
+            tucker2: None,
         }
+    }
+
+    /// Factorize this 3D causal convolution via Tucker-2 HOSVD (`1×1×1 → core → 1×1×1`).
+    /// Returns `true` if factorization succeeded with FLOP reduction `> 1.05×`.
+    pub fn factorize_tucker2(&mut self, rank_ratio: f32, act_channel_rms: Option<&[f32]>) -> bool {
+        let (kt, kh, kw) = self.kernel;
+        if (kt <= 1 && kh <= 1 && kw <= 1) || self.in_c < 32 || self.out_c < 32 {
+            return false;
+        }
+        let tk = crate::factorize::Tucker2Conv3d::from_conv3d_weight(
+            &self.weight,
+            self.bias.as_deref(),
+            self.out_c,
+            self.in_c,
+            self.kernel,
+            self.stride,
+            self.pad,
+            self.pad_end_hw,
+            rank_ratio,
+            act_channel_rms,
+        );
+        if tk.flop_reduction() <= 1.05 {
+            return false;
+        }
+        self.tucker2 = Some(Box::new(tk));
+        true
     }
 
     /// Per-frame 2D convolution: a 3D conv with a temporal kernel of 1 and no
@@ -210,6 +239,12 @@ impl CausalConv3d {
     /// prepended before padding.
     pub fn forward(&self, x: &Vol, cache: Option<&Vol>) -> Vol {
         assert_eq!(x.c, self.in_c, "CausalConv3d: expected {} input channels, got {}", self.in_c, x.c);
+        if let Some(ref tk) = self.tucker2 {
+            if cache.is_none() {
+                let (data, ot, oh, ow) = tk.forward_cthw(&x.data, x.t, x.h, x.w);
+                return Vol { data, c: self.out_c, t: ot, h: oh, w: ow };
+            }
+        }
         let (kt, kh, kw) = self.kernel;
         let (st, sh, sw) = self.stride;
         let (pt, ph, pw) = self.pad;

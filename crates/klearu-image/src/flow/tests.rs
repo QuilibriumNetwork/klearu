@@ -35,6 +35,7 @@ fn tiny_flow_config() -> FlowConfig {
         rms_norm_eps: 1e-6,
         rope_theta: 10_000.0,
         vae_scaling_factor: 0.18215,
+        ..FlowConfig::pilot()
     }
 }
 
@@ -529,6 +530,7 @@ fn overfit_and_ode_generation_recovers_conditioned_classes() {
         rms_norm_eps: 1e-6,
         rope_theta: 10_000.0,
         vae_scaling_factor: 1.0,
+        ..FlowConfig::pilot()
     };
 
     let mut model = FlowImageTransformer::from_config(cfg.clone()).unwrap();
@@ -724,4 +726,334 @@ fn checkpoint_ema_optimizer_and_dataset_roundtrip() {
     assert_eq!(ve_orig, ve_load);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn flow_legacy_config_defaults_exotic_fields() {
+    let mut json = serde_json::to_value(tiny_flow_config()).unwrap();
+    let obj = json.as_object_mut().unwrap();
+    obj.remove("mlp_type");
+    obj.remove("cayley_rotor_rank");
+    obj.remove("ldr_proj_rank");
+    obj.remove("wy_precond_rank");
+    obj.remove("tropical_attn_topk");
+    let parsed: FlowConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed.mlp_type, crate::flow::model::ExoticMlpType::SwiGlu);
+    assert_eq!(parsed.cayley_rotor_rank, 0);
+    assert_eq!(parsed.ldr_proj_rank, 0);
+    assert_eq!(parsed.wy_precond_rank, 0);
+    assert_eq!(parsed.tropical_attn_topk, 0);
+}
+
+#[test]
+fn flow_exotic_etf_cayley_ldr_grad_ema_checkpoint_and_sample() {
+    use crate::flow::model::ExoticMlpType;
+
+    let mut cfg = tiny_flow_config();
+    let dense_params = FlowImageTransformer::from_config(cfg.clone()).unwrap().param_count();
+
+    cfg.mlp_type = ExoticMlpType::ZeroWeightEtf { num_bases: 4, top_k: 0 };
+    cfg.cayley_rotor_rank = 2;
+    cfg.ldr_proj_rank = 2;
+
+    let mut model = init_nonzero_for_grad_check(cfg.clone(), 4242);
+    assert!(
+        model.param_count() < dense_params,
+        "Flow ETF+LDR should compress params: exotic={} vs dense={}",
+        model.param_count(),
+        dense_params
+    );
+
+    let batch = 2;
+    let l_text = 3;
+    let n_img = cfg.num_image_tokens();
+    let pd = cfg.patch_dim();
+    let td = cfg.text_dim;
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(888);
+    let x_t: Vec<f32> = (0..batch * n_img * pd).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let v_target: Vec<f32> = (0..batch * n_img * pd).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let text_cond: Vec<f32> = (0..batch * l_text * td).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let pooled_cond: Vec<f32> = (0..batch * td).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let timesteps = vec![0.31_f32, 0.72_f32];
+    let drop_mask = vec![false, true];
+
+    // 1. Finite-difference gradient check on ETF, CayleyRotor, and LDR parameters.
+    let cache = flow_forward_train(
+        &model, &x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text,
+    )
+    .unwrap();
+    let mut grad = FlowGradients::zeros_for(&model);
+    let _ = flow_backward(
+        &model, &cache, &x_t, &text_cond, &pooled_cond, &drop_mask, None, &v_target, &mut grad,
+    )
+    .unwrap();
+
+    let eval_loss = |m: &FlowImageTransformer| -> f64 {
+        let v = m
+            .forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text)
+            .unwrap();
+        v.iter()
+            .zip(v_target.iter())
+            .map(|(&p, &t)| ((p - t) as f64).powi(2))
+            .sum::<f64>()
+            / v.len() as f64
+    };
+    let eps = 1e-3_f32;
+    macro_rules! check_fd {
+        ($name:expr, $slice:expr, $analyt:expr) => {{
+            let len = $slice.len();
+            let step = (len / 4).max(1);
+            let mut max_mag = 0.0_f64;
+            for idx in (0..len).step_by(step).take(4) {
+                let orig = $slice[idx];
+                $slice[idx] = orig + eps;
+                let lp = eval_loss(&model);
+                $slice[idx] = orig - eps;
+                let lm = eval_loss(&model);
+                $slice[idx] = orig;
+                let num = (lp - lm) / (2.0 * eps as f64);
+                let ana = $analyt[idx] as f64;
+                let abs_err = (num - ana).abs();
+                let rel_err = abs_err / num.abs().max(ana.abs()).max(1e-4);
+                max_mag = max_mag.max(ana.abs());
+                assert!(
+                    abs_err < 2e-3 || rel_err < 2e-2,
+                    "Flow FD mismatch {}[{idx}]: ana={ana:.6}, num={num:.6}",
+                    $name
+                );
+            }
+            assert!(max_mag > 1e-6, "Flow {} got near-zero grad", $name);
+        }};
+    }
+    check_fd!("blk0.etf.gate_scale", model.blocks[0].etf_mlp.as_mut().unwrap().gate_scale_mut(), &grad.blocks[0].etf_mlp.as_ref().unwrap().d_gate_scale);
+    check_fd!("blk0.etf.gate_bias", model.blocks[0].etf_mlp.as_mut().unwrap().gate_bias_mut(), &grad.blocks[0].etf_mlp.as_ref().unwrap().d_gate_bias);
+    check_fd!("blk0.etf.out_scale", model.blocks[0].etf_mlp.as_mut().unwrap().out_scale_mut(), &grad.blocks[0].etf_mlp.as_ref().unwrap().d_out_scale);
+    check_fd!("blk0.cayley.u", model.blocks[0].cayley_rotor.as_mut().unwrap().u, grad.blocks[0].cayley_du.as_ref().unwrap());
+    check_fd!("blk0.cayley.v", model.blocks[0].cayley_rotor.as_mut().unwrap().v, grad.blocks[0].cayley_dv.as_ref().unwrap());
+    check_fd!("blk0.ldr.g", model.blocks[0].o_proj_ldr.as_mut().unwrap().g_mut(), grad.blocks[0].o_proj_ldr_dg.as_ref().unwrap());
+    check_fd!("blk0.ldr.h", model.blocks[0].o_proj_ldr.as_mut().unwrap().h_mut(), grad.blocks[0].o_proj_ldr_dh.as_ref().unwrap());
+
+    // 2. AdamW weight decay policy: ETF & Cayley NOT decayed, LDR IS decayed.
+    {
+        let mut wd_m = model.clone();
+        wd_m.blocks[0].etf_mlp.as_mut().unwrap().gate_scale_mut().fill(1.0);
+        wd_m.blocks[0].cayley_rotor.as_mut().unwrap().u.fill(1.0);
+        wd_m.blocks[0].o_proj_ldr.as_mut().unwrap().g_mut().fill(1.0);
+        let mut opt_wd = FlowAdamW::new(
+            &wd_m,
+            FlowAdamWConfig { lr: 0.1, weight_decay: 0.5, ..Default::default() },
+        );
+        let zero_g = FlowGradients::zeros_for(&wd_m);
+        opt_wd.step(&mut wd_m, &zero_g);
+        assert!((wd_m.blocks[0].etf_mlp.as_ref().unwrap().gate_scale()[0] - 1.0).abs() < 1e-7);
+        assert!((wd_m.blocks[0].cayley_rotor.as_ref().unwrap().u[0] - 1.0).abs() < 1e-7);
+        assert!(wd_m.blocks[0].o_proj_ldr.as_ref().unwrap().g()[0] < 1.0);
+    }
+
+    // 3. FlowAdamW + FlowEma steps + checkpoint round-trip + Heun/Euler ODE sampling.
+    let mut ema = FlowEma::new(&model, 0.99);
+    let mut opt = FlowAdamW::new(&model, FlowAdamWConfig { lr: 2e-3, ..Default::default() });
+    let input = FlowBatchInput {
+        x1_clean: &x_t,
+        text_cond: &text_cond,
+        pooled_cond: &pooled_cond,
+        drop_mask: &drop_mask,
+        ref_latents: None,
+        batch,
+        l_text,
+    };
+    for _ in 0..3 {
+        flow_train_step(&mut model, &mut opt, Some(&mut ema), &mut grad, &input, &mut rng).unwrap();
+    }
+
+    let ckpt = std::env::temp_dir().join(format!(
+        "klearu_flow_exotic_etf_{}.safetensors",
+        std::process::id()
+    ));
+    save_flow_with_optimizer(&model, Some(&ema), &opt, &ckpt).unwrap();
+    let (m2, ema2_opt, opt2) =
+        load_flow_with_optimizer(&ckpt, FlowAdamWConfig::default(), LrSchedule::Constant).unwrap();
+    let ema2 = ema2_opt.expect("EMA missing");
+    let _ = std::fs::remove_file(&ckpt);
+    let _ = std::fs::remove_file(ckpt.with_extension("optim.safetensors"));
+
+    assert_eq!(m2.config, model.config);
+    assert_eq!(opt2.step, opt.step);
+    assert_eq!(
+        model.forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text).unwrap(),
+        m2.forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text).unwrap(),
+    );
+    assert_eq!(
+        ema.shadow.forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text).unwrap(),
+        ema2.shadow.forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text).unwrap(),
+    );
+
+    let sc = FlowSampleConfig {
+        steps: 4,
+        cfg_scale: 2.5,
+        solver: OdeSolver::Heun,
+        ..Default::default()
+    };
+    let lat = sample_flow_latents(
+        &ema2.shadow,
+        &text_cond[..l_text * td],
+        &pooled_cond[..td],
+        l_text,
+        None,
+        &sc,
+    )
+    .unwrap();
+    assert_eq!(lat.len(), cfg.latent_channels * cfg.latent_h * cfg.latent_w);
+    assert!(lat.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn flow_exotic_symplectic_o1_tropical_wy_grad_checkpoint_and_sample() {
+    use crate::flow::model::ExoticMlpType;
+
+    let mut cfg = tiny_flow_config();
+    cfg.mlp_type = ExoticMlpType::Symplectic { num_layers: 3, dt: 0.25 };
+    let mut model = init_nonzero_for_grad_check(cfg.clone(), 9090);
+
+    let batch = 2;
+    let l_text = 3;
+    let n_img = cfg.num_image_tokens();
+    let pd = cfg.patch_dim();
+    let td = cfg.text_dim;
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(321);
+    let x_t: Vec<f32> = (0..batch * n_img * pd).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let v_target: Vec<f32> = (0..batch * n_img * pd).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let text_cond: Vec<f32> = (0..batch * l_text * td).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let pooled_cond: Vec<f32> = (0..batch * td).map(|_| rng.gen_range(-1.0..1.0)).collect();
+    let timesteps = vec![0.25_f32, 0.78_f32];
+    let drop_mask = vec![false, true];
+
+    // 1. Verify Compact WY preconditioning preserves exact velocity predictions.
+    let v_before_wy = model
+        .forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text)
+        .unwrap();
+    model.apply_wy_preconditioning(4);
+    assert!(model.blocks[0].attn_wy.is_some());
+    let v_after_wy = model
+        .forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text)
+        .unwrap();
+    let wy_err = v_before_wy
+        .iter()
+        .zip(v_after_wy.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(wy_err < 1e-4, "Flow WY invariance drift: {wy_err}");
+
+    // 2. Finite-difference gradient check through Symplectic O(1)-memory stack & WY-preconditioned QKV.
+    let cache = flow_forward_train(
+        &model, &x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text,
+    )
+    .unwrap();
+    let mut grad = FlowGradients::zeros_for(&model);
+    let _ = flow_backward(
+        &model, &cache, &x_t, &text_cond, &pooled_cond, &drop_mask, None, &v_target, &mut grad,
+    )
+    .unwrap();
+
+    let eval_loss = |m: &FlowImageTransformer| -> f64 {
+        let v = m
+            .forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text)
+            .unwrap();
+        v.iter()
+            .zip(v_target.iter())
+            .map(|(&p, &t)| ((p - t) as f64).powi(2))
+            .sum::<f64>()
+            / v.len() as f64
+    };
+    let eps = 1e-3_f32;
+    macro_rules! check_fd {
+        ($name:expr, $slice:expr, $analyt:expr) => {{
+            let len = $slice.len();
+            let step = (len / 4).max(1);
+            let mut max_mag = 0.0_f64;
+            for idx in (0..len).step_by(step).take(4) {
+                let orig = $slice[idx];
+                $slice[idx] = orig + eps;
+                let lp = eval_loss(&model);
+                $slice[idx] = orig - eps;
+                let lm = eval_loss(&model);
+                $slice[idx] = orig;
+                let num = (lp - lm) / (2.0 * eps as f64);
+                let ana = $analyt[idx] as f64;
+                let abs_err = (num - ana).abs();
+                let rel_err = abs_err / num.abs().max(ana.abs()).max(1e-4);
+                max_mag = max_mag.max(ana.abs());
+                assert!(
+                    abs_err < 2e-3 || rel_err < 2e-2,
+                    "Flow Symplectic/WY FD mismatch {}[{idx}]: ana={ana:.6}, num={num:.6}",
+                    $name
+                );
+            }
+            assert!(max_mag > 1e-6, "Flow {} got near-zero grad", $name);
+        }};
+    }
+    check_fd!("blk0.adaln_bias", model.blocks[0].adaln_bias, grad.blocks[0].adaln_bias);
+    check_fd!("blk0.qkv_proj", model.blocks[0].qkv_proj.weight, grad.blocks[0].qkv_proj.weight);
+    for l in 0..3 {
+        check_fd!(format!("blk0.symp.{l}.w_v"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].w_v, &grad.blocks[0].symplectic.as_ref().unwrap()[l].dw_v);
+        check_fd!(format!("blk0.symp.{l}.b_v"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].b_v, &grad.blocks[0].symplectic.as_ref().unwrap()[l].db_v);
+        check_fd!(format!("blk0.symp.{l}.w_t"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].w_t, &grad.blocks[0].symplectic.as_ref().unwrap()[l].dw_t);
+        check_fd!(format!("blk0.symp.{l}.b_t"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].b_t, &grad.blocks[0].symplectic.as_ref().unwrap()[l].db_t);
+    }
+
+    // 3. Enable Tropical bidirectional pruning (seq=7 > top_k=5), train + EMA + checkpoint + ODE sample!
+    model.config.tropical_attn_topk = 5;
+    let mut ema = FlowEma::new(&model, 0.99);
+    let mut opt = FlowAdamW::new(&model, FlowAdamWConfig { lr: 2e-3, ..Default::default() });
+    let input = FlowBatchInput {
+        x1_clean: &x_t,
+        text_cond: &text_cond,
+        pooled_cond: &pooled_cond,
+        drop_mask: &drop_mask,
+        ref_latents: None,
+        batch,
+        l_text,
+    };
+    for _ in 0..3 {
+        flow_train_step(&mut model, &mut opt, Some(&mut ema), &mut grad, &input, &mut rng).unwrap();
+    }
+
+    let ckpt = std::env::temp_dir().join(format!(
+        "klearu_flow_exotic_symp_{}.safetensors",
+        std::process::id()
+    ));
+    save_flow_with_optimizer(&model, Some(&ema), &opt, &ckpt).unwrap();
+    let (m2, ema2_opt, opt2) =
+        load_flow_with_optimizer(&ckpt, FlowAdamWConfig::default(), LrSchedule::Constant).unwrap();
+    let ema2 = ema2_opt.expect("EMA missing");
+    let _ = std::fs::remove_file(&ckpt);
+    let _ = std::fs::remove_file(ckpt.with_extension("optim.safetensors"));
+
+    assert_eq!(m2.config, model.config);
+    assert!(m2.blocks[0].attn_wy.is_some());
+    assert_eq!(opt2.step, opt.step);
+    assert_eq!(
+        model.forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text).unwrap(),
+        m2.forward(&x_t, &timesteps, &text_cond, &pooled_cond, &drop_mask, None, batch, l_text).unwrap(),
+    );
+
+    let sc = FlowSampleConfig {
+        steps: 4,
+        cfg_scale: 2.0,
+        solver: OdeSolver::Euler,
+        ..Default::default()
+    };
+    let lat = sample_flow_latents(
+        &ema2.shadow,
+        &text_cond[..l_text * td],
+        &pooled_cond[..td],
+        l_text,
+        None,
+        &sc,
+    )
+    .unwrap();
+    assert_eq!(lat.len(), cfg.latent_channels * cfg.latent_h * cfg.latent_w);
+    assert!(lat.iter().all(|v| v.is_finite()));
 }

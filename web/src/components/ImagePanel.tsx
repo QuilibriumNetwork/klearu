@@ -43,6 +43,14 @@ const SETTING_KEYS = [
   'image.output_dir',
   'image.motion_adapter',
   'image.wan_root',
+  'image.weight_quant',
+  'image.wy_rank',
+  'image.text_encoder_quant',
+  'image.exotic_attn',
+  'image.exotic_attn_param',
+  'image.amg_denoise',
+  'image.deepcache',
+  'image.tome_ratio',
 ] as const;
 
 type SettingKey = typeof SETTING_KEYS[number];
@@ -66,6 +74,14 @@ interface ImageSettings {
   'image.output_dir'?: string;
   'image.motion_adapter'?: string;
   'image.wan_root'?: string;
+  'image.weight_quant'?: string;
+  'image.wy_rank'?: string;
+  'image.text_encoder_quant'?: string;
+  'image.exotic_attn'?: string;
+  'image.exotic_attn_param'?: string;
+  'image.amg_denoise'?: string;
+  'image.deepcache'?: string;
+  'image.tome_ratio'?: string;
 }
 
 export default function ImagePanel({ onUseAsInput }: { onUseAsInput?: (img: StoredImage) => void } = {}) {
@@ -329,7 +345,29 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
   const [showLanScanInput, setShowLanScanInput] = useState(false);
   const [showOtherScan, setShowOtherScan] = useState(false);
   const [showVideoAdvanced, setShowVideoAdvanced] = useState(false);
+  const [showExoticAccel, setShowExoticAccel] = useState(false);
   const [showAllRaw, setShowAllRaw] = useState(false);
+  const [attnParamDraft, setAttnParamDraft] = useState(settings['image.exotic_attn_param'] || '');
+
+  useEffect(() => {
+    setAttnParamDraft(settings['image.exotic_attn_param'] || '');
+  }, [settings['image.exotic_attn_param']]);
+
+  const weightQuantVal = settings['image.weight_quant'] || 'bf16';
+  const wyRankVal = settings['image.wy_rank'] || '0';
+  const textEncoderQuantVal = settings['image.text_encoder_quant'] || 'none';
+  const exoticAttnVal = settings['image.exotic_attn'] || 'none';
+  const amgDenoiseVal = settings['image.amg_denoise'] || 'none';
+  const deepcacheVal = settings['image.deepcache'] || '0';
+  const tomeRatioVal = settings['image.tome_ratio'] || '';
+  const hasExoticAccel =
+    (weightQuantVal !== 'bf16' && weightQuantVal !== 'none')
+    || (wyRankVal !== '0' && wyRankVal !== '')
+    || (textEncoderQuantVal !== 'none' && textEncoderQuantVal !== '')
+    || (exoticAttnVal !== 'none' && exoticAttnVal !== '')
+    || (amgDenoiseVal !== 'none' && amgDenoiseVal !== '')
+    || (deepcacheVal !== '0' && deepcacheVal !== '')
+    || tomeRatioVal !== '';
 
   const missingCount = useMemo(
     () => (checkpointInfo?.slots ?? []).filter((s) => s.state === 'missing' || s.state === 'invalid').length,
@@ -783,15 +821,25 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
         </div>
       )}
 
-      {/* Collapsible Video, Output & Advanced */}
+      {/* Collapsible Video, Output, Exotic LA & Advanced */}
       <div className="border-t border-gray-800 pt-2 space-y-2">
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           <button
             type="button"
             onClick={() => setShowVideoAdvanced((v) => !v)}
             className="text-xs text-gray-400 hover:text-gray-200"
           >
-            {showVideoAdvanced ? '▾' : '▸'} Video, output & advanced
+            {showVideoAdvanced ? '▾' : '▸'} Video, output &amp; advanced
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowExoticAccel((v) => !v)}
+            className="text-xs text-gray-400 hover:text-gray-200 flex items-center gap-1.5"
+          >
+            <span>{showExoticAccel ? '▾' : '▸'} Exotic linear algebra &amp; acceleration</span>
+            {hasExoticAccel && (
+              <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" title="Acceleration enabled" />
+            )}
           </button>
           <button
             type="button"
@@ -812,6 +860,139 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
               placeholder="default — ~/.klearu/images/" />
             <SettingField label="sd_generate binary" k="image.sd_generate_path" value={settings['image.sd_generate_path']} onSet={onSet} pickFile
               placeholder="auto-detect — legacy CLI fallback" />
+          </div>
+        )}
+
+        {showExoticAccel && (
+          <div className="space-y-2 pl-2 border-l border-gray-800">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">Weight quantization</label>
+                <select
+                  value={weightQuantVal}
+                  onChange={(e) => onSet('image.weight_quant', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="bf16">BF16 (Full)</option>
+                  <option value="leech2.5">Leech Λ24 2.5-bit</option>
+                  <option value="leech1.5">Leech Λ24 1.5-bit</option>
+                  <option value="svdleech2.5">SVD+Leech 2.5-bit</option>
+                  <option value="svdleech1.5">SVD+Leech 1.5-bit</option>
+                  <option value="svdq4">SVDQuant Q4</option>
+                  <option value="e8">E8 3-bit</option>
+                  <option value="svde8">SVD+E8</option>
+                  <option value="q8">Q8_0</option>
+                  <option value="q4">Q4_0</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">Compact WY rank</label>
+                <select
+                  value={wyRankVal}
+                  onChange={(e) => onSet('image.wy_rank', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="0">Off</option>
+                  <option value="8">8</option>
+                  <option value="16">16</option>
+                  <option value="32">32</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">Text encoder quant</label>
+                <select
+                  value={textEncoderQuantVal}
+                  onChange={(e) => onSet('image.text_encoder_quant', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="none">None</option>
+                  <option value="leech2.5">Leech 2.5-bit</option>
+                  <option value="leech1.5">Leech 1.5-bit</option>
+                  <option value="e8-3">E8 3-bit</option>
+                  <option value="e8-2">E8 2-bit</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">Attention accel</label>
+                <select
+                  value={exoticAttnVal}
+                  onChange={(e) => onSet('image.exotic_attn', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="none">Standard Flash/Dense</option>
+                  <option value="maxvol">MaxVol / ACA Nonlinear</option>
+                  <option value="fmm">Multi-Level FMM</option>
+                  <option value="hss">HSS Hierarchical</option>
+                </select>
+              </div>
+              {exoticAttnVal !== 'none' && (
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-gray-300 w-36 shrink-0">
+                    {exoticAttnVal === 'maxvol' ? 'MaxVol rank' : exoticAttnVal === 'fmm' ? 'FMM leaf size' : 'HSS tile size'}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={attnParamDraft}
+                    placeholder={exoticAttnVal === 'maxvol' ? 'auto (32)' : exoticAttnVal === 'fmm' ? 'auto (4)' : 'auto'}
+                    onChange={(e) => setAttnParamDraft(e.target.value)}
+                    onBlur={() => {
+                      const trimmed = attnParamDraft.trim();
+                      if (trimmed !== (settings['image.exotic_attn_param'] || '')) {
+                        onSet('image.exotic_attn_param', trimmed);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        onSet('image.exotic_attn_param', attnParamDraft.trim());
+                      }
+                    }}
+                    className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                  />
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">AMG V-Cycle denoiser</label>
+                <select
+                  value={amgDenoiseVal}
+                  onChange={(e) => onSet('image.amg_denoise', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="none">Off</option>
+                  <option value="2:0.10">2 levels (0.10)</option>
+                  <option value="3:0.15">3 levels (0.15)</option>
+                  <option value="4:0.20">4 levels (0.20)</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">SD DeepCache</label>
+                <select
+                  value={deepcacheVal}
+                  onChange={(e) => onSet('image.deepcache', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="0">Off</option>
+                  <option value="2">Every 2</option>
+                  <option value="3">Every 3</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">ToMe merge ratio</label>
+                <select
+                  value={tomeRatioVal}
+                  onChange={(e) => onSet('image.tome_ratio', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="">Off</option>
+                  <option value="0.25">0.25</option>
+                  <option value="0.50">0.50</option>
+                </select>
+              </div>
+            </div>
+            <div className="text-[11px] text-gray-500">
+              Weight, WY, and text-encoder quantization reload cached weights on next generate; attention, AMG, DeepCache, and ToMe apply immediately.
+            </div>
           </div>
         )}
 

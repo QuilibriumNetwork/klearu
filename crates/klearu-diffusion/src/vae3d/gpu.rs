@@ -155,6 +155,18 @@ pub struct GpuCausalConv3d {
     pub pad_t: usize,
     /// Per-output-channel bias, resident on the GPU.
     pub bias: Option<Buffer>,
+    /// Optional GPU Tucker-2 3D convolution factorization (`1×1×1 → compact core → 1×1×1`).
+    pub tucker2: Option<Box<GpuTucker2Conv3d>>,
+}
+
+/// GPU Tucker-2 factored 3D causal convolution:
+/// `1×1×1 proj_in [r_in, in_c] → compact core [r_out, r_in, kt, kh, kw] → 1×1×1 proj_out [out_c, r_out]`.
+pub struct GpuTucker2Conv3d {
+    pub proj_in: Buffer,
+    pub core: GpuCausalConv3d,
+    pub proj_out: Buffer,
+    pub r_in: usize,
+    pub r_out: usize,
 }
 
 impl Drop for GpuCausalConv3d {
@@ -178,19 +190,41 @@ impl GpuCausalConv3d {
             c.pad_end_hw
         );
 
+        let tucker2 = c.tucker2.as_ref().map(|tk| {
+            let mut core_cpu = CausalConv3d::new(
+                tk.r_in,
+                tk.r_out,
+                (tk.kt, tk.kh, tk.kw),
+                (tk.st, tk.sh, tk.sw),
+                (tk.pt, tk.ph, tk.pw),
+                false,
+            );
+            core_cpu.pad_end_hw = (tk.pad_end_h, tk.pad_end_w);
+            core_cpu.weight = tk.core.clone();
+            Box::new(GpuTucker2Conv3d {
+                proj_in: upload_decoder_weight(&tk.proj_in),
+                core: GpuCausalConv3d::from_cpu(&core_cpu),
+                proj_out: upload_decoder_weight(&tk.proj_out),
+                r_in: tk.r_in,
+                r_out: tk.r_out,
+            })
+        });
+
         // Weight is [out, in, kt, kh, kw]; slice out each temporal tap.
         let spatial = kh * kw;
         let per_in = kt * spatial;
         let mut taps = Vec::with_capacity(kt);
-        for a in 0..kt {
-            let mut w = Vec::with_capacity(c.out_c * c.in_c * spatial);
-            for o in 0..c.out_c {
-                for i in 0..c.in_c {
-                    let base = (o * c.in_c + i) * per_in + a * spatial;
-                    w.extend_from_slice(&c.weight[base..base + spatial]);
+        if tucker2.is_none() {
+            for a in 0..kt {
+                let mut w = Vec::with_capacity(c.out_c * c.in_c * spatial);
+                for o in 0..c.out_c {
+                    for i in 0..c.in_c {
+                        let base = (o * c.in_c + i) * per_in + a * spatial;
+                        w.extend_from_slice(&c.weight[base..base + spatial]);
+                    }
                 }
+                taps.push(w);
             }
-            taps.push(w);
         }
         let tap_ids =
             (0..taps.len()).map(|_| crate::metal_backend::next_weight_id()).collect();
@@ -207,12 +241,16 @@ impl GpuCausalConv3d {
             pad_end_hw: c.pad_end_hw,
             pad_t: c.pad.0,
             bias: c.bias.as_ref().map(|b| upload_decoder_weight(b)),
+            tucker2,
         }
     }
 
     /// Output temporal length for an input of `t` frames (kernel 3 / pad 1
     /// preserves it).
     pub fn out_frames(&self, t: usize) -> usize {
+        if let Some(ref tk) = self.tucker2 {
+            return tk.core.out_frames(t);
+        }
         let left = 2 * self.pad_t;
         (left + t).saturating_sub(self.taps.len()) / self.stride_t + 1
     }
@@ -242,6 +280,50 @@ impl GpuCausalConv3d {
         w: usize,
         cache: Option<&GpuTensor>,
     ) -> (GpuTensor, usize, usize, usize) {
+        if let Some(ref tk) = self.tucker2 {
+            let _half_io = crate::metal_backend::scoped_sgemm_half_io(decoder_uses_half());
+            let thw = t * h * w;
+            // 1. 1×1×1 channel compression: [r_in, in_c] @ [in_c, T*H*W] -> [r_in, T, H, W]
+            let h1 = new_decoder_tensor(vec![tk.r_in, t, h, w]);
+            crate::metal_backend::sgemm_f16_buf(
+                &h1.buffer,
+                &tk.proj_in,
+                &x.buffer,
+                tk.r_in,
+                thw,
+                self.in_c,
+            );
+            let cache_proj = cache.map(|c_in| {
+                let tc = c_in.elements() / (self.in_c * h * w).max(1);
+                let cp = new_decoder_tensor(vec![tk.r_in, tc, h, w]);
+                crate::metal_backend::sgemm_f16_buf(
+                    &cp.buffer,
+                    &tk.proj_in,
+                    &c_in.buffer,
+                    tk.r_in,
+                    tc * h * w,
+                    self.in_c,
+                );
+                cp
+            });
+            // 2. Compact 3D causal core conv
+            let (h2, ot, oh, ow) = tk.core.forward_cached(&h1, t, h, w, cache_proj.as_ref());
+            // 3. 1×1×1 channel expansion: [out_c, r_out] @ [r_out, ot*oh*ow] -> [out_c, ot, oh, ow]
+            let mut out = new_decoder_tensor(vec![self.out_c, ot, oh, ow]);
+            let o_thw = ot * oh * ow;
+            crate::metal_backend::sgemm_f16_buf(
+                &out.buffer,
+                &tk.proj_out,
+                &h2.buffer,
+                self.out_c,
+                o_thw,
+                tk.r_out,
+            );
+            if let Some(ref b) = self.bias {
+                crate::metal_backend::bias_add_f16_gpu(&mut out, b, o_thw, self.out_c);
+            }
+            return (out, ot, oh, ow);
+        }
         let p = h * w;
         let frame_in = self.in_c * p;
         let cache_t = match cache {

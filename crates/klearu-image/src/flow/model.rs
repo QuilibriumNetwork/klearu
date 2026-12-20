@@ -5,6 +5,11 @@ use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
 use crate::error::{ImageGenError, Result};
+use crate::exotic_arch::{NonAbelianCayleyRotor, SymplecticStack};
+pub use crate::model::ExoticMlpType;
+use klearu_accel::etf::ZeroWeightEtfMlp;
+use klearu_accel::ldr::LdrOperator;
+use klearu_accel::wy::CompactWy;
 
 /// Architecture configuration for [`FlowImageTransformer`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -27,7 +32,7 @@ pub struct FlowConfig {
     pub num_layers: usize,
     /// Number of attention heads (`head_dim = hidden_size / num_heads`, must be divisible by 4).
     pub num_heads: usize,
-    /// SwiGLU MLP intermediate width `m`.
+    /// SwiGLU MLP intermediate width `m` (also hidden width per Symplectic block).
     pub mlp_intermediate: usize,
     /// Sinusoidal timestep embedding width before the 2-layer timestep MLP.
     pub time_embed_dim: usize,
@@ -37,6 +42,22 @@ pub struct FlowConfig {
     pub rope_theta: f32,
     /// Latent scaling factor (0.18215 for SD 1.5 VAE) stored for encode/decode consistency.
     pub vae_scaling_factor: f32,
+    /// Exotic MLP variant (`SwiGlu` by default).
+    #[serde(default)]
+    pub mlp_type: ExoticMlpType,
+    /// Half-rank `k` of optional per-block non-Abelian `SO(d)` Cayley rotor (`0` = disabled).
+    #[serde(default)]
+    pub cayley_rotor_rank: usize,
+    /// Displacement rank `alpha` of optional LDR FFT attention output projection replacing dense
+    /// `o_proj` when `> 0` and `hidden_size.is_power_of_two()` (`0` = dense `o_proj`).
+    #[serde(default)]
+    pub ldr_proj_rank: usize,
+    /// Rank `k` of optional Compact WY Householder outlier-alignment preconditioner (`0` = disabled).
+    #[serde(default)]
+    pub wy_precond_rank: usize,
+    /// Tropical `(max, +)` zero-multiply attention candidate top-k cap (`0` = dense attention).
+    #[serde(default)]
+    pub tropical_attn_topk: usize,
 }
 
 impl FlowConfig {
@@ -57,6 +78,11 @@ impl FlowConfig {
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
             vae_scaling_factor: 0.18215,
+            mlp_type: ExoticMlpType::SwiGlu,
+            cayley_rotor_rank: 0,
+            ldr_proj_rank: 0,
+            wy_precond_rank: 0,
+            tropical_attn_topk: 0,
         }
     }
 
@@ -120,7 +146,42 @@ impl FlowConfig {
                 "text_dim, max_text_tokens, num_layers, and mlp_intermediate must be > 0".into(),
             ));
         }
+        match self.mlp_type {
+            ExoticMlpType::SwiGlu => {}
+            ExoticMlpType::ZeroWeightEtf { num_bases, .. } => {
+                if self.hidden_size < 4 || !self.hidden_size.is_power_of_two() {
+                    return Err(ImageGenError::Config(format!(
+                        "ZeroWeightEtf MLP requires power-of-two hidden_size >= 4, got {}",
+                        self.hidden_size
+                    )));
+                }
+                if num_bases == 0 {
+                    return Err(ImageGenError::Config(
+                        "ZeroWeightEtf MLP requires num_bases >= 1".into(),
+                    ));
+                }
+            }
+            ExoticMlpType::Symplectic { num_layers, dt } => {
+                if !self.hidden_size.is_multiple_of(2) {
+                    return Err(ImageGenError::Config(format!(
+                        "Symplectic MLP requires even hidden_size, got {}",
+                        self.hidden_size
+                    )));
+                }
+                if num_layers == 0 || !dt.is_finite() || dt == 0.0 {
+                    return Err(ImageGenError::Config(format!(
+                        "Symplectic MLP requires num_layers >= 1 and finite non-zero dt, got num_layers={num_layers}, dt={dt}"
+                    )));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// True when attention `o_proj` is replaced by a Low-Displacement-Rank FFT operator.
+    #[inline]
+    pub fn use_ldr_o_proj(&self) -> bool {
+        self.ldr_proj_rank > 0 && self.hidden_size.is_power_of_two()
     }
 
     #[inline]
@@ -360,8 +421,10 @@ impl FlowRmsNorm {
 
 /// One DiT / Flux-style transformer block:
 ///   - PixArt-α AdaLN-Single modulation offset `adaln_bias [6*d]`
-///   - Fused QKV (`[3*d, d]`) + per-head QK-Norm + 2D RoPE + bidirectional SDPA + `o_proj`
-///   - Fused SwiGLU Gate+Up (`[2*m, d]`) + `mlp_down`
+///   - Optional Compact WY preconditioner + Fused QKV (`[3*d, d]`) + per-head QK-Norm +
+///     2D RoPE + bidirectional (dense or tropical-pruned) SDPA + `o_proj` (dense or LDR FFT)
+///     + optional non-Abelian `SO(d)` Cayley rotor
+///   - MLP: Fused SwiGLU (`mlp_gu` + `mlp_down`), `ZeroWeightEtfMlp`, or `SymplecticStack`
 #[derive(Clone)]
 pub struct FlowBlock {
     /// Per-block AdaLN-Single offset `[6 * d]`: `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp)`.
@@ -369,35 +432,112 @@ pub struct FlowBlock {
     pub qkv_proj: FlowLinear, // [3*d, d], no bias
     pub q_norm: FlowRmsNorm,  // [head_dim]
     pub k_norm: FlowRmsNorm,  // [head_dim]
-    pub o_proj: FlowLinear,   // [d, d], no bias
-    pub mlp_gu: FlowLinear,   // [2*m, d], no bias (first m = gate, second m = up)
-    pub mlp_down: FlowLinear, // [d, m], no bias
+    pub o_proj: FlowLinear,   // [d, d], no bias (empty when o_proj_ldr is Some)
+    pub o_proj_ldr: Option<LdrOperator>,
+    pub cayley_rotor: Option<NonAbelianCayleyRotor>,
+    pub attn_wy: Option<CompactWy>,
+    pub mlp_gu: FlowLinear,   // [2*m, d], no bias (empty when etf_mlp/symplectic is Some)
+    pub mlp_down: FlowLinear, // [d, m], no bias (empty when etf_mlp/symplectic is Some)
+    pub etf_mlp: Option<ZeroWeightEtfMlp>,
+    pub symplectic: Option<SymplecticStack>,
 }
 
 impl FlowBlock {
     pub fn new(cfg: &FlowConfig) -> Self {
+        Self::new_with_seed(cfg, 0)
+    }
+
+    pub fn new_with_seed(cfg: &FlowConfig, seed: u64) -> Self {
         let d = cfg.hidden_size;
         let dh = cfg.head_dim();
         let m = cfg.mlp_intermediate;
+        let (o_proj, o_proj_ldr) = if cfg.use_ldr_o_proj() {
+            let alpha = cfg.ldr_proj_rank;
+            (
+                FlowLinear::new(0, 0, false),
+                Some(LdrOperator::new(
+                    d,
+                    alpha,
+                    vec![0.0; alpha * d],
+                    vec![0.0; alpha * d],
+                )),
+            )
+        } else {
+            (FlowLinear::new(d, d, false), None)
+        };
+        let cayley_rotor = if cfg.cayley_rotor_rank > 0 {
+            Some(NonAbelianCayleyRotor::identity(d, cfg.cayley_rotor_rank))
+        } else {
+            None
+        };
+        let (mlp_gu, mlp_down, etf_mlp, symplectic) = match cfg.mlp_type {
+            ExoticMlpType::SwiGlu => (
+                FlowLinear::new(d, 2 * m, false),
+                FlowLinear::new(m, d, false),
+                None,
+                None,
+            ),
+            ExoticMlpType::ZeroWeightEtf { num_bases, top_k } => (
+                FlowLinear::new(0, 0, false),
+                FlowLinear::new(0, 0, false),
+                Some(ZeroWeightEtfMlp::new(d, num_bases, top_k)),
+                None,
+            ),
+            ExoticMlpType::Symplectic { num_layers, dt } => (
+                FlowLinear::new(0, 0, false),
+                FlowLinear::new(0, 0, false),
+                None,
+                Some(SymplecticStack::new(
+                    num_layers,
+                    d,
+                    m.max(1),
+                    dt,
+                    seed.wrapping_add(0x57B9_1EC7_A123_4567),
+                )),
+            ),
+        };
         Self {
             adaln_bias: vec![0.0; 6 * d],
             qkv_proj: FlowLinear::new(d, 3 * d, false),
             q_norm: FlowRmsNorm::new(dh, cfg.rms_norm_eps),
             k_norm: FlowRmsNorm::new(dh, cfg.rms_norm_eps),
-            o_proj: FlowLinear::new(d, d, false),
-            mlp_gu: FlowLinear::new(d, 2 * m, false),
-            mlp_down: FlowLinear::new(m, d, false),
+            o_proj,
+            o_proj_ldr,
+            cayley_rotor,
+            attn_wy: None,
+            mlp_gu,
+            mlp_down,
+            etf_mlp,
+            symplectic,
         }
     }
 
     pub fn param_count(&self) -> usize {
+        let o_params = match &self.o_proj_ldr {
+            Some(ldr) => ldr.param_count(),
+            None => self.o_proj.param_count(),
+        };
+        let cayley_params = self
+            .cayley_rotor
+            .as_ref()
+            .map_or(0, |r| r.u.len() + r.v.len());
+        let mlp_params = if let Some(ref etf) = self.etf_mlp {
+            etf.num_parameters()
+        } else if let Some(ref symp) = self.symplectic {
+            symp.blocks
+                .iter()
+                .map(|sb| sb.w_v.len() + sb.b_v.len() + sb.w_t.len() + sb.b_t.len())
+                .sum()
+        } else {
+            self.mlp_gu.param_count() + self.mlp_down.param_count()
+        };
         self.adaln_bias.len()
             + self.qkv_proj.param_count()
             + self.q_norm.param_count()
             + self.k_norm.param_count()
-            + self.o_proj.param_count()
-            + self.mlp_gu.param_count()
-            + self.mlp_down.param_count()
+            + o_params
+            + cayley_params
+            + mlp_params
     }
 }
 
@@ -436,7 +576,9 @@ impl FlowImageTransformer {
         config.validate()?;
         let d = config.hidden_size;
         let pd = config.patch_dim();
-        let blocks = (0..config.num_layers).map(|_| FlowBlock::new(&config)).collect();
+        let blocks = (0..config.num_layers)
+            .map(|i| FlowBlock::new_with_seed(&config, (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
         Ok(Self {
             patch_in: FlowLinear::new(pd, d, true),
             ref_type_embed: vec![0.0; d],
@@ -522,14 +664,68 @@ impl FlowImageTransformer {
         let o_std = qkv_std * depth_scale;
         let gu_std = xavier(d, m);
         let down_std = xavier(m, d) * depth_scale;
-        for blk in &mut self.blocks {
+        for (bi, blk) in self.blocks.iter_mut().enumerate() {
+            blk.attn_wy = None;
             blk.adaln_bias.fill(0.0);
             fill_linear(&mut rng, &mut blk.qkv_proj, qkv_std);
             blk.q_norm.gamma.fill(1.0);
             blk.k_norm.gamma.fill(1.0);
             fill_linear(&mut rng, &mut blk.o_proj, o_std);
+            if let Some(ref mut ldr) = blk.o_proj_ldr {
+                let s = (0.3 * depth_scale / (d as f32 * (ldr.alpha.max(1) as f32).sqrt())).sqrt();
+                for w in ldr.g_mut() { *w = gauss(&mut rng, s); }
+                for w in ldr.h_mut() { *w = gauss(&mut rng, s); }
+            }
+            if let Some(ref mut rotor) = blk.cayley_rotor {
+                let rseed = seed.wrapping_add((bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                *rotor = NonAbelianCayleyRotor::new(d, rotor.rank, rseed);
+            }
             fill_linear(&mut rng, &mut blk.mlp_gu, gu_std);
             fill_linear(&mut rng, &mut blk.mlp_down, down_std);
+            if let Some(ref mut etf) = blk.etf_mlp {
+                for w in etf.gate_scale_mut() { *w = 1.0 + gauss(&mut rng, 0.05); }
+                for w in etf.gate_bias_mut() { *w = gauss(&mut rng, 0.02); }
+                for w in etf.out_scale_mut() { *w = depth_scale * (1.0 + gauss(&mut rng, 0.05)); }
+            }
+            if let Some(ref mut symp) = blk.symplectic {
+                if !symp.blocks.is_empty() {
+                    let nl = symp.blocks.len();
+                    let hd = symp.blocks[0].hidden_dim;
+                    let dt = symp.blocks[0].dt;
+                    let sseed = seed.wrapping_add((bi as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
+                    *symp = SymplecticStack::new(nl, d, hd, dt, sseed);
+                }
+            }
+        }
+        if self.config.wy_precond_rank > 0 {
+            self.apply_wy_preconditioning(self.config.wy_precond_rank);
+        }
+    }
+
+    /// Fit and fold a rank-`rank` Compact WY Householder outlier-alignment preconditioner
+    /// (`W' = W Q`, `X' = X Q`) into every block's fused `qkv_proj` (`[3*d, d]`).
+    /// Preserves the exact model output (`(X Q)(W Q)^T = X W^T`) while slashing peak weight
+    /// coherence. Passing `rank == 0` removes any previously applied WY preconditioner.
+    pub fn apply_wy_preconditioning(&mut self, rank: usize) {
+        let d = self.config.hidden_size;
+        self.config.wy_precond_rank = rank;
+        let mut tmp = vec![0.0_f32; 3 * d * d];
+        for blk in &mut self.blocks {
+            if let Some(old_wy) = blk.attn_wy.take() {
+                if old_wy.k > 0 {
+                    old_wy.apply(&blk.qkv_proj.weight, 3 * d, &mut tmp);
+                    blk.qkv_proj.weight.copy_from_slice(&tmp);
+                }
+            }
+            if rank == 0 {
+                continue;
+            }
+            let wy = CompactWy::fit_outlier_alignment(&blk.qkv_proj.weight, 3 * d, d, rank);
+            if wy.k > 0 {
+                wy.apply_right(&blk.qkv_proj.weight, 3 * d, &mut tmp);
+                blk.qkv_proj.weight.copy_from_slice(&tmp);
+                blk.attn_wy = Some(wy);
+            }
         }
     }
 

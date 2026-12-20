@@ -5,7 +5,7 @@ use klearu_image::{
     checkpoint::{load_with_optimizer, save_with_optimizer},
     conditioning::{self, Conditioning},
     grad::Gradients,
-    model::{ImageTransformer, ImageTransformerConfig},
+    model::{ExoticMlpType, ImageTransformer, ImageTransformerConfig},
     optim::{AdamW, AdamWConfig, LrSchedule},
     train::{assemble_batch, cross_entropy_loss, hflip_token_grid, read_manifest, TrainExample},
     ImageGenError, Result,
@@ -49,6 +49,33 @@ struct Args {
     /// Use 2D rotary position embeddings instead of 1D additive pos_embed.
     #[arg(long, conflicts_with = "resume")]
     rope_2d: bool,
+    /// MLP architecture: swiglu (default), etf (ZeroWeightEtf), or symplectic (Sp(2n) O(1)-mem).
+    #[arg(long, default_value = "swiglu", value_parser = ["swiglu", "etf", "symplectic"])]
+    mlp_type: String,
+    /// Number of orthonormal MUB bases for --mlp-type etf.
+    #[arg(long, default_value_t = 8)]
+    etf_bases: usize,
+    /// Top-k active atoms cap for --mlp-type etf (0 = dense / no hard pruning).
+    #[arg(long, default_value_t = 0)]
+    etf_topk: usize,
+    /// Number of leapfrog layers per block for --mlp-type symplectic.
+    #[arg(long, default_value_t = 4)]
+    symplectic_layers: usize,
+    /// Leapfrog integration step dt for --mlp-type symplectic.
+    #[arg(long, default_value_t = 0.25)]
+    symplectic_dt: f32,
+    /// Half-rank k for per-block non-Abelian SO(d) Cayley rotor (0 = off).
+    #[arg(long, default_value_t = 0)]
+    cayley_rank: usize,
+    /// Displacement rank alpha for LDR FFT attention o_proj (0 = dense o_proj).
+    #[arg(long, default_value_t = 0)]
+    ldr_rank: usize,
+    /// Compact WY Householder preconditioner rank (0 = off).
+    #[arg(long, default_value_t = 0)]
+    wy_rank: usize,
+    /// Tropical (max,+) zero-multiply attention candidate top-k cap (0 = dense attention).
+    #[arg(long, default_value_t = 0)]
+    tropical_topk: usize,
     /// Learning rate schedule: constant (default) or cosine (linear warmup + cosine decay).
     #[arg(long, default_value = "constant", value_parser = ["constant", "cosine"])]
     lr_schedule: String,
@@ -235,6 +262,42 @@ fn run(args: Args) -> Result<()> {
         cfg.vocab_text = tok.as_ref().map(conditioning::vocab_size).unwrap_or(1);
         cfg.stable_image_positions = args.stable_image_positions;
         cfg.use_rope_2d = args.rope_2d;
+        cfg.mlp_type = match args.mlp_type.as_str() {
+            "swiglu" => ExoticMlpType::SwiGlu,
+            "etf" => {
+                if args.etf_bases == 0 || cfg.hidden_size < 4 || !cfg.hidden_size.is_power_of_two() {
+                    return Err(error(format!(
+                        "--mlp-type etf requires --etf-bases >= 1 and power-of-two hidden_size >= 4 (got bases={}, d={})",
+                        args.etf_bases, cfg.hidden_size
+                    )));
+                }
+                ExoticMlpType::ZeroWeightEtf {
+                    num_bases: args.etf_bases,
+                    top_k: args.etf_topk,
+                }
+            }
+            "symplectic" => {
+                if args.symplectic_layers == 0
+                    || !args.symplectic_dt.is_finite()
+                    || args.symplectic_dt == 0.0
+                    || !cfg.hidden_size.is_multiple_of(2)
+                {
+                    return Err(error(format!(
+                        "--mlp-type symplectic requires --symplectic-layers >= 1, finite non-zero --symplectic-dt, and even hidden_size (got layers={}, dt={}, d={})",
+                        args.symplectic_layers, args.symplectic_dt, cfg.hidden_size
+                    )));
+                }
+                ExoticMlpType::Symplectic {
+                    num_layers: args.symplectic_layers,
+                    dt: args.symplectic_dt,
+                }
+            }
+            other => return Err(error(format!("unsupported --mlp-type {other:?}"))),
+        };
+        cfg.cayley_rotor_rank = args.cayley_rank;
+        cfg.ldr_proj_rank = args.ldr_rank;
+        cfg.wy_precond_rank = args.wy_rank;
+        cfg.tropical_attn_topk = args.tropical_topk;
         if let Some(vocab) = args.image_vocab {
             cfg.vocab_image = vocab as usize;
         }
@@ -328,11 +391,16 @@ fn run(args: Args) -> Result<()> {
         .transpose()?;
     let exact_hflip_count = data.iter().filter(|d| d.image_tokens_hflip.is_some()).count();
     eprintln!(
-        "[img_train] params={} examples={} accumulate={} rope_2d={} cfg_drop={:.2} hflip={:.2} (exact={}/{}) parameter/gradient/Adam={:.2} GiB",
+        "[img_train] params={} examples={} accumulate={} rope_2d={} mlp={:?} cayley={} ldr={} wy={} tropical_topk={} cfg_drop={:.2} hflip={:.2} (exact={}/{}) parameter/gradient/Adam={:.2} GiB",
         model.param_count(),
         data.len(),
         args.accumulate,
         model.config.use_rope_2d,
+        model.config.mlp_type,
+        model.config.cayley_rotor_rank,
+        model.config.ldr_proj_rank,
+        model.config.wy_precond_rank,
+        model.config.tropical_attn_topk,
         args.cfg_drop_prob,
         args.hflip_prob,
         exact_hflip_count,

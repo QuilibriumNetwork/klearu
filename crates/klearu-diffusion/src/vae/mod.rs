@@ -667,7 +667,41 @@ impl AutoencoderKL {
         Ok(())
     }
 
-    /// Decode latent [B, latent_channels, H, W] → image [B, 3, 8H, 8W] in [-1, 1].
+    /// Factorize heavy `3×3` convolutions across VAE decoder & encoder using
+    /// Tucker-2 decomposition (`rank_ratio` e.g. `0.5`). Returns the count of
+    /// convolutions factorized.
+    pub fn factorize_convs_tucker2(&mut self, rank_ratio: f32) -> usize {
+        let mut count = 0usize;
+        let factor_resnet = |r: &mut ResnetBlock2D| -> usize {
+            usize::from(r.conv1.factorize_tucker2(rank_ratio, None))
+                + usize::from(r.conv2.factorize_tucker2(rank_ratio, None))
+        };
+        count += factor_resnet(&mut self.decoder.mid_resnet_1);
+        count += factor_resnet(&mut self.decoder.mid_resnet_2);
+        for ub in &mut self.decoder.up_blocks {
+            for r in &mut ub.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut up) = ub.upsample {
+                if up.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count += factor_resnet(&mut self.encoder.mid_resnet_1);
+        count += factor_resnet(&mut self.encoder.mid_resnet_2);
+        for db in &mut self.encoder.down_blocks {
+            for r in &mut db.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut down) = db.downsample {
+                if down.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
     /// SD's VAE pre-divides the latent by `scaling_factor` before decode.
     pub fn decode(&self, latent: &[f32]) -> Result<Vec<f32>> {
         // We accept already-scaled latents; caller is responsible for scaling.

@@ -81,6 +81,8 @@ pub struct UNet2DConditionModel {
     /// Transformer2DModels without touching the global weight cache or flushing.
     #[cfg(feature = "metal")]
     cached_text_emb_gpu: std::cell::RefCell<Option<(u64, Vec<usize>, metal::Buffer)>>,
+    /// Opt-in DeepCache + TaylorSeer skip-branch feature cache (`KLEARU_SD_DEEPCACHE=<interval>`).
+    deepcache: std::cell::RefCell<Option<crate::temporal_cache::DeepCacheState>>,
 }
 
 /// SDXL conditioning ids: original / target / crop dimensions.
@@ -262,7 +264,211 @@ impl UNet2DConditionModel {
             config,
             #[cfg(feature = "metal")]
             cached_text_emb_gpu: std::cell::RefCell::new(None),
+            deepcache: std::cell::RefCell::new(crate::temporal_cache::DeepCacheState::from_env()),
         }
+    }
+
+    /// Enable or disable DeepCache skip-branch caching with optional TaylorSeer extrapolation.
+    pub fn set_deepcache_config(&self, cfg: Option<crate::temporal_cache::DeepCacheConfig>) {
+        *self.deepcache.borrow_mut() = cfg.map(crate::temporal_cache::DeepCacheState::new);
+    }
+
+    /// Reset DeepCache step history between independent generations.
+    pub fn reset_deepcache(&self) {
+        if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+            dc.reset();
+        }
+    }
+
+    /// Return `(hits, total)` DeepCache step statistics if enabled.
+    pub fn deepcache_stats(&self) -> Option<(usize, usize)> {
+        self.deepcache.borrow().as_ref().map(|dc| (dc.hits, dc.total))
+    }
+
+    /// Factorize heavy `3×3` ResNet / downsample / upsample convolutions across
+    /// the UNet using Tucker-2 decomposition (`rank_ratio` e.g. `0.5`). Returns
+    /// the number of convolutions factorized.
+    pub fn factorize_convs_tucker2(&mut self, rank_ratio: f32) -> usize {
+        let mut count = 0usize;
+        let factor_resnet = |r: &mut ResnetBlock2D| -> usize {
+            usize::from(r.conv1.factorize_tucker2(rank_ratio, None))
+                + usize::from(r.conv2.factorize_tucker2(rank_ratio, None))
+        };
+        for db in &mut self.down_blocks {
+            for r in &mut db.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut ds) = db.downsample {
+                if ds.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count += factor_resnet(&mut self.mid_block.resnet_1);
+        count += factor_resnet(&mut self.mid_block.resnet_2);
+        for ub in &mut self.up_blocks {
+            for r in &mut ub.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut up) = ub.upsample {
+                if up.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Shared CPU U-Net trunk (`conv_in -> down -> mid -> up -> norm/conv_out`)
+    /// with transparent DeepCache + TaylorSeer skip-branch acceleration.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_body_cpu(
+        &self,
+        latent: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        time_emb: &[f32],
+        text_embedding: &[f32],
+        text_seq: usize,
+        down_residuals: Option<&[Vec<f32>]>,
+        mid_residual: Option<&[f32]>,
+    ) -> Result<Vec<f32>> {
+        let mut x = Vec::new();
+        let (mut h_cur, mut w_cur) = self.conv_in.forward(latent, n, h, w, &mut x);
+
+        let n_blocks = self.down_blocks.len();
+        let has_cn = down_residuals.is_some() || mid_residual.is_some();
+        let dc_plan = if n_blocks >= 2 {
+            let mut dc_ref = self.deepcache.borrow_mut();
+            dc_ref.as_mut().map(|dc| {
+                let branch = dc.config.clamped_branch(n_blocks);
+                let cache_up_idx = n_blocks - 2 - branch;
+                let h_b = h_cur >> branch;
+                let w_b = w_cur >> branch;
+                let expected = n * self.up_blocks[cache_up_idx].channels_out * h_b * w_b;
+                let skip = dc.should_skip(false, has_cn, expected, false);
+                (branch, cache_up_idx, skip)
+            })
+        } else {
+            None
+        };
+
+        let mut all_skips: Vec<Vec<f32>> = Vec::new();
+        let mut all_skip_channels: Vec<usize> = Vec::new();
+        let conv_in_channels = x.len() / (n * h_cur * w_cur).max(1);
+        all_skip_channels.push(conv_in_channels);
+        all_skips.push(x.clone());
+
+        if let Some((branch, cache_up_idx, true)) = dc_plan {
+            // DeepCache HIT: run only shallow down_blocks[0..=branch] (skipping down[branch].downsample),
+            // extrapolate cached trunk output of up[cache_up_idx], then run shallow up_blocks[cache_up_idx+1..].
+            for db in &self.down_blocks[..branch] {
+                let (out, skips, skip_chans, hn, wn) =
+                    db.forward(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn;
+                w_cur = wn;
+            }
+            let (_out, skips, skip_chans, hn, wn) = self.down_blocks[branch]
+                .forward_no_downsample(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+            for (s, cc) in skips.into_iter().zip(skip_chans) {
+                all_skip_channels.push(cc);
+                all_skips.push(s);
+            }
+            h_cur = hn;
+            w_cur = wn;
+            x = self
+                .deepcache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .extrapolate_cpu();
+            for ub in &self.up_blocks[(cache_up_idx + 1)..] {
+                let (out, hn, wn) = ub.forward(
+                    &x,
+                    n,
+                    h_cur,
+                    w_cur,
+                    &mut all_skips,
+                    &mut all_skip_channels,
+                    time_emb,
+                    text_embedding,
+                    text_seq,
+                );
+                x = out;
+                h_cur = hn;
+                w_cur = wn;
+            }
+        } else {
+            for db in &self.down_blocks {
+                let (out, skips, skip_chans, hn, wn) =
+                    db.forward(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn;
+                w_cur = wn;
+            }
+
+            if let Some(res) = down_residuals {
+                inject_residuals_cpu(&mut all_skips, res)?;
+            }
+
+            x = self
+                .mid_block
+                .forward(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+            if let Some(mr) = mid_residual {
+                if mr.len() != x.len() {
+                    return Err(DiffusionError::ShapeMismatch {
+                        expected: format!("mid residual len {}", x.len()),
+                        got: format!("{}", mr.len()),
+                    });
+                }
+                for (a, b) in x.iter_mut().zip(mr.iter()) {
+                    *a += b;
+                }
+            }
+
+            let cache_store_idx = if !has_cn {
+                dc_plan.map(|(_, idx, _)| idx)
+            } else {
+                None
+            };
+            for (ub_idx, ub) in self.up_blocks.iter().enumerate() {
+                let (out, hn, wn) = ub.forward(
+                    &x,
+                    n,
+                    h_cur,
+                    w_cur,
+                    &mut all_skips,
+                    &mut all_skip_channels,
+                    time_emb,
+                    text_embedding,
+                    text_seq,
+                );
+                x = out;
+                h_cur = hn;
+                w_cur = wn;
+                if cache_store_idx == Some(ub_idx) {
+                    if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+                        dc.store_cpu(x.clone());
+                    }
+                }
+            }
+        }
+
+        self.conv_norm_out.forward_inplace(&mut x, n, h_cur, w_cur);
+        silu_inplace(&mut x);
+        let mut out = Vec::new();
+        self.conv_out.forward(&x, n, h_cur, w_cur, &mut out);
+        Ok(out)
     }
 
     /// Forward pass for SD 1.5 / 2.x.
@@ -306,55 +512,17 @@ impl UNet2DConditionModel {
         }
 
         // conv_in
-        let mut x = Vec::new();
-        let (mut h_cur, mut w_cur) = self.conv_in.forward(latent, n, h, w, &mut x);
-
-        // Down path: collect skips. The first skip is conv_in's output
-        // (Diffusers convention) — the up-path's last resnet consumes it.
-        let mut all_skips: Vec<Vec<f32>> = Vec::new();
-        let mut all_skip_channels: Vec<usize> = Vec::new();
-        let conv_in_channels = x.len() / (n * h_cur * w_cur).max(1);
-        all_skip_channels.push(conv_in_channels);
-        all_skips.push(x.clone());
-        for db in &self.down_blocks {
-            let (out, skips, skip_chans, hn, wn) = db.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-            x = out;
-            for (s, cc) in skips.into_iter().zip(skip_chans) {
-                all_skip_channels.push(cc);
-                all_skips.push(s);
-            }
-            h_cur = hn; w_cur = wn;
-        }
-
-        // ControlNet residual injection: add to each skip and to mid.
-        if let Some(res) = down_residuals {
-            inject_residuals_cpu(&mut all_skips, res)?;
-        }
-
-        // Mid.
-        x = self.mid_block.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-        if let Some(mr) = mid_residual {
-            if mr.len() != x.len() {
-                return Err(DiffusionError::ShapeMismatch {
-                    expected: format!("mid residual len {}", x.len()),
-                    got: format!("{}", mr.len()),
-                });
-            }
-            for (a, b) in x.iter_mut().zip(mr.iter()) { *a += b; }
-        }
-
-        // Up path.
-        for ub in &self.up_blocks {
-            let (out, hn, wn) = ub.forward(&x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels, &time_emb, text_embedding, text_seq);
-            x = out; h_cur = hn; w_cur = wn;
-        }
-
-        // conv_norm_out + SiLU + conv_out
-        self.conv_norm_out.forward_inplace(&mut x, n, h_cur, w_cur);
-        silu_inplace(&mut x);
-        let mut out = Vec::new();
-        self.conv_out.forward(&x, n, h_cur, w_cur, &mut out);
-        Ok(out)
+        self.forward_body_cpu(
+            latent,
+            n,
+            h,
+            w,
+            &time_emb,
+            text_embedding,
+            text_seq,
+            down_residuals,
+            mid_residual,
+        )
     }
 
     /// Forward pass for SDXL: takes the additional conditioning (pooled
@@ -420,50 +588,17 @@ impl UNet2DConditionModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
-        let mut x = Vec::new();
-        let (mut h_cur, mut w_cur) = self.conv_in.forward(latent, n, h, w, &mut x);
-
-        let mut all_skips: Vec<Vec<f32>> = Vec::new();
-        let mut all_skip_channels: Vec<usize> = Vec::new();
-        // Push conv_in's output as the first skip (Diffusers convention).
-        let conv_in_channels = x.len() / (n * h_cur * w_cur).max(1);
-        all_skip_channels.push(conv_in_channels);
-        all_skips.push(x.clone());
-        for db in &self.down_blocks {
-            let (out, skips, skip_chans, hn, wn) = db.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-            x = out;
-            for (s, cc) in skips.into_iter().zip(skip_chans) {
-                all_skip_channels.push(cc);
-                all_skips.push(s);
-            }
-            h_cur = hn; w_cur = wn;
-        }
-
-        if let Some(res) = down_residuals {
-            inject_residuals_cpu(&mut all_skips, res)?;
-        }
-
-        x = self.mid_block.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-        if let Some(mr) = mid_residual {
-            if mr.len() != x.len() {
-                return Err(DiffusionError::ShapeMismatch {
-                    expected: format!("mid residual len {}", x.len()),
-                    got: format!("{}", mr.len()),
-                });
-            }
-            for (a, b) in x.iter_mut().zip(mr.iter()) { *a += b; }
-        }
-
-        for ub in &self.up_blocks {
-            let (out, hn, wn) = ub.forward(&x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels, &time_emb, text_embedding, text_seq);
-            x = out; h_cur = hn; w_cur = wn;
-        }
-
-        self.conv_norm_out.forward_inplace(&mut x, n, h_cur, w_cur);
-        silu_inplace(&mut x);
-        let mut out = Vec::new();
-        self.conv_out.forward(&x, n, h_cur, w_cur, &mut out);
-        Ok(out)
+        self.forward_body_cpu(
+            latent,
+            n,
+            h,
+            w,
+            &time_emb,
+            text_embedding,
+            text_seq,
+            down_residuals,
+            mid_residual,
+        )
     }
 
     /// GPU-resident SD 1.5 / 2.x forward. Single CPU→GPU upload at the top,
@@ -562,51 +697,107 @@ impl UNet2DConditionModel {
         trace_stat("after conv_in", &x);
 
         // Down path. First skip is conv_in's output (Diffusers convention).
+        let n_blocks = self.down_blocks.len();
+        let has_cn = down_residuals.is_some() || mid_residual.is_some();
+        let dc_plan = if n_blocks >= 2 {
+            let mut dc_ref = self.deepcache.borrow_mut();
+            dc_ref.as_mut().map(|dc| {
+                let branch = dc.config.clamped_branch(n_blocks);
+                let cache_up_idx = n_blocks - 2 - branch;
+                let expected =
+                    n * self.up_blocks[cache_up_idx].channels_out * (h_cur >> branch) * (w_cur >> branch);
+                let skip = dc.should_skip(false, has_cn, expected, true);
+                (branch, cache_up_idx, skip)
+            })
+        } else {
+            None
+        };
+
         let mut all_skips: Vec<GpuTensor> = Vec::new();
         let mut all_skip_channels: Vec<usize> = Vec::new();
         let conv_in_channels = x.shape[1];
         all_skip_channels.push(conv_in_channels);
         all_skips.push(x.clone_data());
-        for (db_idx, db) in self.down_blocks.iter().enumerate() {
-            let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
-                db, x, n, h_cur, w_cur,
+        if let Some((branch, cache_up_idx, true)) = dc_plan {
+            for (db_idx, db) in self.down_blocks[..branch].iter().enumerate() {
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                trace_stat(&format!("after down_block[{db_idx}]"), &x);
+            }
+            let (_out, skips, skip_chans, hn, wn) = down_block_forward_gpu_no_downsample(
+                &self.down_blocks[branch], x, n, h_cur, w_cur,
                 &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
             );
-            x = out;
             for (s, cc) in skips.into_iter().zip(skip_chans) {
                 all_skip_channels.push(cc);
                 all_skips.push(s);
             }
             h_cur = hn; w_cur = wn;
-            trace_stat(&format!("after down_block[{db_idx}]"), &x);
-        }
-
-        if let Some(res) = down_residuals {
-            inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
-        }
-
-        // Mid.
-        x = mid_block_forward_gpu(
-            &self.mid_block, &x, n, h_cur, w_cur,
-            &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
-        );
-        if let Some(mr) = mid_residual {
-            if (residual_scale - 1.0).abs() < 1e-6 {
-                eadd_f16_gpu(&mut x, mr);
-            } else {
-                eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+            x = self.deepcache.borrow().as_ref().unwrap().extrapolate_gpu();
+            for (offset, ub) in self.up_blocks[(cache_up_idx + 1)..].iter().enumerate() {
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                trace_stat(&format!("after up_block[{}] (deepcache)", cache_up_idx + 1 + offset), &x);
             }
-        }
-        trace_stat("after mid_block", &x);
+        } else {
+            for (db_idx, db) in self.down_blocks.iter().enumerate() {
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                trace_stat(&format!("after down_block[{db_idx}]"), &x);
+            }
 
-        // Up path.
-        for (ub_idx, ub) in self.up_blocks.iter().enumerate() {
-            let (out, hn, wn) = up_block_forward_gpu(
-                ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+            if let Some(res) = down_residuals {
+                inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
+            }
+
+            // Mid.
+            x = mid_block_forward_gpu(
+                &self.mid_block, &x, n, h_cur, w_cur,
                 &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
             );
-            x = out; h_cur = hn; w_cur = wn;
-            trace_stat(&format!("after up_block[{ub_idx}]"), &x);
+            if let Some(mr) = mid_residual {
+                if (residual_scale - 1.0).abs() < 1e-6 {
+                    eadd_f16_gpu(&mut x, mr);
+                } else {
+                    eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+                }
+            }
+            trace_stat("after mid_block", &x);
+
+            let cache_store_idx = if !has_cn { dc_plan.map(|(_, idx, _)| idx) } else { None };
+            // Up path.
+            for (ub_idx, ub) in self.up_blocks.iter().enumerate() {
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                if cache_store_idx == Some(ub_idx) {
+                    if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+                        dc.store_gpu(x.clone_data());
+                    }
+                }
+                trace_stat(&format!("after up_block[{ub_idx}]"), &x);
+            }
         }
 
         // conv_norm_out + SiLU + conv_out, GPU-resident.
@@ -747,53 +938,113 @@ impl UNet2DConditionModel {
         drop(x_in);
         tick("conv_in", t);
 
-        // Down path with conv_in skip.
+        // Down path with conv_in skip (and opt-in DeepCache + TaylorSeer).
+        let n_blocks = self.down_blocks.len();
+        let has_cn = down_residuals.is_some() || mid_residual.is_some();
+        let dc_plan = if n_blocks >= 2 {
+            let mut dc_ref = self.deepcache.borrow_mut();
+            dc_ref.as_mut().map(|dc| {
+                let branch = dc.config.clamped_branch(n_blocks);
+                let cache_up_idx = n_blocks - 2 - branch;
+                let expected =
+                    n * self.up_blocks[cache_up_idx].channels_out * (h_cur >> branch) * (w_cur >> branch);
+                let skip = dc.should_skip(false, has_cn, expected, true);
+                (branch, cache_up_idx, skip)
+            })
+        } else {
+            None
+        };
+
         let mut all_skips: Vec<GpuTensor> = Vec::new();
         let mut all_skip_channels: Vec<usize> = Vec::new();
         let conv_in_channels = x.shape[1];
         all_skip_channels.push(conv_in_channels);
         all_skips.push(x.clone_data());
-        for (i, db) in self.down_blocks.iter().enumerate() {
+        if let Some((branch, cache_up_idx, true)) = dc_plan {
+            for (i, db) in self.down_blocks[..branch].iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                tick(&format!("down_block[{i}] @{h_cur}×{w_cur}"), t);
+            }
             let t = std::time::Instant::now();
-            let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
-                db, x, n, h_cur, w_cur,
+            let (_out, skips, skip_chans, hn, wn) = down_block_forward_gpu_no_downsample(
+                &self.down_blocks[branch], x, n, h_cur, w_cur,
                 &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
             );
-            x = out;
             for (s, cc) in skips.into_iter().zip(skip_chans) {
                 all_skip_channels.push(cc);
                 all_skips.push(s);
             }
             h_cur = hn; w_cur = wn;
-            tick(&format!("down_block[{i}] @{h_cur}×{w_cur}"), t);
-        }
-
-        if let Some(res) = down_residuals {
-            inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
-        }
-
-        let t = std::time::Instant::now();
-        x = mid_block_forward_gpu(
-            &self.mid_block, &x, n, h_cur, w_cur,
-            &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
-        );
-        if let Some(mr) = mid_residual {
-            if (residual_scale - 1.0).abs() < 1e-6 {
-                eadd_f16_gpu(&mut x, mr);
-            } else {
-                eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+            x = self.deepcache.borrow().as_ref().unwrap().extrapolate_gpu();
+            tick(&format!("deepcache_trunk_skip @{h_cur}×{w_cur}"), t);
+            for (offset, ub) in self.up_blocks[(cache_up_idx + 1)..].iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                tick(&format!("up_block[{}]   @{h_cur}×{w_cur}", cache_up_idx + 1 + offset), t);
             }
-        }
-        tick("mid_block", t);
+        } else {
+            for (i, db) in self.down_blocks.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                tick(&format!("down_block[{i}] @{h_cur}×{w_cur}"), t);
+            }
 
-        for (i, ub) in self.up_blocks.iter().enumerate() {
+            if let Some(res) = down_residuals {
+                inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
+            }
+
             let t = std::time::Instant::now();
-            let (out, hn, wn) = up_block_forward_gpu(
-                ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+            x = mid_block_forward_gpu(
+                &self.mid_block, &x, n, h_cur, w_cur,
                 &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
             );
-            x = out; h_cur = hn; w_cur = wn;
-            tick(&format!("up_block[{i}]   @{h_cur}×{w_cur}"), t);
+            if let Some(mr) = mid_residual {
+                if (residual_scale - 1.0).abs() < 1e-6 {
+                    eadd_f16_gpu(&mut x, mr);
+                } else {
+                    eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+                }
+            }
+            tick("mid_block", t);
+
+            let cache_store_idx = if !has_cn { dc_plan.map(|(_, idx, _)| idx) } else { None };
+            for (i, ub) in self.up_blocks.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                if cache_store_idx == Some(i) {
+                    if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+                        dc.store_gpu(x.clone_data());
+                    }
+                }
+                tick(&format!("up_block[{i}]   @{h_cur}×{w_cur}"), t);
+            }
         }
 
         // Final norm + activation + conv.
@@ -1460,6 +1711,40 @@ fn down_block_forward_gpu(
 
 #[cfg(feature = "metal")]
 #[allow(clippy::too_many_arguments)]
+fn down_block_forward_gpu_no_downsample(
+    db: &DownBlock2D,
+    mut x: crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    time_emb_silu_gpu: &crate::metal_backend::GpuTensor,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+) -> (
+    crate::metal_backend::GpuTensor,
+    Vec<crate::metal_backend::GpuTensor>,
+    Vec<usize>,
+    usize,
+    usize,
+) {
+    let mut skips = Vec::with_capacity(db.resnets.len());
+    let mut skip_channels = Vec::with_capacity(db.resnets.len());
+    for (i, resnet) in db.resnets.iter().enumerate() {
+        x = resnet.forward_gpu_with_temb(&x, n, h, w, Some(time_emb_silu_gpu));
+        if let Some(attns) = &db.attentions {
+            x = run_transformer_gpu(
+                &attns[i], &x, n, h, w,
+                text_emb_cpu, text_emb_gpu, text_seq, text_emb_key,
+            );
+        }
+        skips.push(x.clone_data());
+        skip_channels.push(db.channels_out);
+    }
+    (x, skips, skip_channels, h, w)
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
 fn mid_block_forward_gpu(
     mb: &MidBlock,
     input: &crate::metal_backend::GpuTensor,
@@ -1694,5 +1979,130 @@ mod tests {
             unet.mid_block.attn.blocks[0].cross_attn.cached_kv_gpu.borrow().as_ref().and_then(|c| c.key),
             Some(key2)
         );
+    }
+
+    #[test]
+    fn test_unet_deepcache_tucker2_and_tome_cpu() {
+        use crate::temporal_cache::{DeepCacheConfig, TaylorOrder};
+        use crate::token_opt::{TokenCacheConfig, TomeSdConfig};
+
+        let cfg = UNetConfig {
+            sample_size: 16,
+            in_channels: 4,
+            out_channels: 4,
+            down_block_types: vec![
+                "DownBlock2D".into(),
+                "CrossAttnDownBlock2D".into(),
+                "CrossAttnDownBlock2D".into(),
+            ],
+            up_block_types: vec![
+                "CrossAttnUpBlock2D".into(),
+                "CrossAttnUpBlock2D".into(),
+                "UpBlock2D".into(),
+            ],
+            block_out_channels: vec![32, 64, 64],
+            layers_per_block: 2,
+            cross_attention_dim: 24,
+            attention_head_dim: AttentionHeadDim::Single(16),
+            act_fn: "silu".into(),
+            norm_num_groups: 8,
+            norm_eps: 1e-5,
+            use_linear_projection: true,
+            only_cross_attention: OnlyCrossAttention::Bool(false),
+            dual_cross_attention: false,
+            class_embed_type: None,
+            time_embedding_type: None,
+            transformer_layers_per_block: Some(TransformerLayersPerBlock::Single(1)),
+            addition_embed_type: None,
+            addition_time_embed_dim: None,
+            addition_embed_type_num_heads: None,
+            projection_class_embeddings_input_dim: None,
+        };
+        let mut unet = UNet2DConditionModel::from_config(cfg);
+        let fill = |v: &mut [f32], seed: usize| {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = (((i.wrapping_mul(31).wrapping_add(seed * 17)) % 29) as f32 - 14.0) * 0.01;
+            }
+        };
+        fill(&mut unet.conv_in.weight, 1);
+        for (i, db) in unet.down_blocks.iter_mut().enumerate() {
+            for (j, r) in db.resnets.iter_mut().enumerate() {
+                fill(&mut r.conv1.weight, 10 + i * 7 + j);
+                fill(&mut r.conv2.weight, 20 + i * 7 + j);
+            }
+            if let Some(ds) = &mut db.downsample {
+                fill(&mut ds.conv.weight, 30 + i);
+            }
+        }
+        fill(&mut unet.mid_block.resnet_1.conv1.weight, 41);
+        fill(&mut unet.mid_block.resnet_2.conv2.weight, 42);
+        for (i, ub) in unet.up_blocks.iter_mut().enumerate() {
+            for (j, r) in ub.resnets.iter_mut().enumerate() {
+                fill(&mut r.conv1.weight, 50 + i * 7 + j);
+                fill(&mut r.conv2.weight, 60 + i * 7 + j);
+            }
+            if let Some(up) = &mut ub.upsample {
+                fill(&mut up.conv.weight, 70 + i);
+            }
+        }
+        fill(&mut unet.conv_out.weight, 99);
+
+        let latent: Vec<f32> = (0..4 * 16 * 16).map(|i| ((i * 7 + 3) % 19) as f32 * 0.05 - 0.45).collect();
+        let text: Vec<f32> = (0..4 * 24).map(|i| ((i * 5 + 1) % 13) as f32 * 0.05 - 0.3).collect();
+
+        // 1. Baseline full UNet forward
+        let base = unet.forward(&latent, 500.0, &text).unwrap();
+        assert_eq!(base.len(), 4 * 16 * 16);
+        assert!(base.iter().all(|v| v.is_finite()));
+
+        // 2. DeepCache (branch 0 and branch 1) with stationary input reproduces baseline exactly on skip step!
+        for branch in [0usize, 1usize] {
+            unet.set_deepcache_config(Some(DeepCacheConfig::new(2, branch, TaylorOrder::Second)));
+            let s0 = unet.forward(&latent, 500.0, &text).unwrap();
+            let s1 = unet.forward(&latent, 500.0, &text).unwrap(); // DeepCache HIT!
+            let s2 = unet.forward(&latent, 500.0, &text).unwrap(); // Full refresh
+            let s3 = unet.forward(&latent, 500.0, &text).unwrap(); // DeepCache HIT (Order 1/2)!
+            assert_eq!(unet.deepcache_stats(), Some((2, 4)));
+            for (step_name, out) in [("s0", &s0), ("s1", &s1), ("s2", &s2), ("s3", &s3)] {
+                let max_err = base
+                    .iter()
+                    .zip(out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "DeepCache branch={branch} {step_name} mismatch on stationary input: {max_err}"
+                );
+            }
+        }
+        unet.set_deepcache_config(None);
+
+        // 3. ToMeSD + ToCa inside Transformer2DModel
+        if let Some(attns) = &mut unet.down_blocks[1].attentions {
+            attns[0].set_tome_config(Some(TomeSdConfig {
+                ratio: 0.25,
+                stride_h: 2,
+                stride_w: 2,
+                min_tokens: 16,
+            }));
+        }
+        if let Some(attns) = &mut unet.up_blocks[1].attentions {
+            attns[0].set_toca_config(Some(TokenCacheConfig {
+                keep_ratio: 0.5,
+                interval: 2,
+                min_tokens: 8,
+            }));
+        }
+        let y_opt1 = unet.forward(&latent, 500.0, &text).unwrap();
+        let y_opt2 = unet.forward(&latent, 480.0, &text).unwrap();
+        assert!(y_opt1.iter().all(|v| v.is_finite()));
+        assert!(y_opt2.iter().all(|v| v.is_finite()));
+
+        // 4. Tucker-2 Conv2d factorization across the UNet
+        let n_fact = unet.factorize_convs_tucker2(0.5);
+        assert!(n_fact > 0, "expected heavy 3x3 UNet convs to factorize");
+        let y_tk = unet.forward(&latent, 500.0, &text).unwrap();
+        assert_eq!(y_tk.len(), base.len());
+        assert!(y_tk.iter().all(|v| v.is_finite()));
     }
 }

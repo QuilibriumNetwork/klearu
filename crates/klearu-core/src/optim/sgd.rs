@@ -1,3 +1,5 @@
+use klearu_accel::simd::axpy_simd;
+
 use super::{Optimizer, OptimizerState};
 
 /// Stochastic Gradient Descent with optional momentum.
@@ -8,7 +10,7 @@ pub struct Sgd {
 impl Sgd {
     /// Create a new SGD optimizer.
     ///
-    /// A momentum of 0.0 gives vanilla SGD.
+    /// A momentum of `0.0` gives vanilla SGD.
     pub fn new(momentum: f32) -> Self {
         Self { momentum }
     }
@@ -28,7 +30,6 @@ impl Optimizer for Sgd {
         let lr = lr as f32;
 
         if self.momentum > 0.0 {
-            // Extract momentum buffers from state.
             let (momentum_w, momentum_b) = match state {
                 OptimizerState::Sgd {
                     momentum_w,
@@ -37,21 +38,55 @@ impl Optimizer for Sgd {
                 _ => panic!("SGD optimizer received non-SGD state"),
             };
 
-            // Update weights with momentum.
-            for (i, (w, gw)) in weights.iter_mut().zip(grad_weights.iter()).enumerate() {
+            for (i, (w, &gw)) in weights.iter_mut().zip(grad_weights.iter()).enumerate() {
                 let v = self.momentum * momentum_w[i] - lr * gw;
                 momentum_w[i] = v;
                 *w += v;
             }
 
-            // Update bias with momentum.
             let v_b = self.momentum * *momentum_b - lr * grad_bias;
             *momentum_b = v_b;
             *bias += v_b;
         } else {
-            // Vanilla SGD: weight -= lr * grad
-            for (w, gw) in weights.iter_mut().zip(grad_weights.iter()) {
-                *w -= lr * gw;
+            axpy_simd(weights, grad_weights, -lr);
+            *bias -= lr * grad_bias;
+        }
+    }
+
+    fn update_sparse(
+        &self,
+        weights: &mut [f32],
+        grad_indices: &[u32],
+        grad_values: &[f32],
+        bias: &mut f32,
+        grad_bias: f32,
+        lr: f64,
+        _step: u64,
+        state: &mut OptimizerState,
+    ) {
+        let lr = lr as f32;
+        if self.momentum > 0.0 {
+            let (momentum_w, momentum_b) = match state {
+                OptimizerState::Sgd {
+                    momentum_w,
+                    momentum_b,
+                } => (momentum_w, momentum_b),
+                _ => panic!("SGD optimizer received non-SGD state"),
+            };
+
+            for (&idx, &gw) in grad_indices.iter().zip(grad_values.iter()) {
+                let i = idx as usize;
+                let v = self.momentum * momentum_w[i] - lr * gw;
+                momentum_w[i] = v;
+                weights[i] += v;
+            }
+
+            let v_b = self.momentum * *momentum_b - lr * grad_bias;
+            *momentum_b = v_b;
+            *bias += v_b;
+        } else {
+            for (&idx, &gw) in grad_indices.iter().zip(grad_values.iter()) {
+                weights[idx as usize] -= lr * gw;
             }
             *bias -= lr * grad_bias;
         }
@@ -85,11 +120,26 @@ mod tests {
 
         sgd.update(&mut weights, &grads, &mut bias, grad_bias, lr, 1, &mut state);
 
-        // weight -= lr * grad
         assert!((weights[0] - (1.0 - 0.01 * 0.1)).abs() < 1e-6);
         assert!((weights[1] - (2.0 - 0.01 * 0.2)).abs() < 1e-6);
         assert!((weights[2] - (3.0 - 0.01 * 0.3)).abs() < 1e-6);
         assert!((bias - (0.5 - 0.01 * 0.05)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sgd_sparse_update_touches_only_indices() {
+        let sgd = Sgd::new(0.0);
+        let mut weights = vec![1.0, 2.0, 3.0, 4.0];
+        let mut bias = 0.5;
+        let mut state = sgd.create_state(4);
+
+        sgd.update_sparse(&mut weights, &[1, 3], &[0.5, -1.0], &mut bias, 0.1, 0.2, 1, &mut state);
+
+        assert!((weights[0] - 1.0).abs() < 1e-6);
+        assert!((weights[1] - 1.9).abs() < 1e-6);
+        assert!((weights[2] - 3.0).abs() < 1e-6);
+        assert!((weights[3] - 4.2).abs() < 1e-6);
+        assert!((bias - 0.48).abs() < 1e-6);
     }
 
     #[test]
@@ -102,13 +152,11 @@ mod tests {
         let lr = 0.1;
         let mut state = sgd.create_state(2);
 
-        // First step: velocity = 0.9*0 - 0.1*1.0 = -0.1; weight += -0.1
         sgd.update(&mut weights, &grads, &mut bias, grad_bias, lr, 1, &mut state);
         assert!((weights[0] - 0.9).abs() < 1e-6);
         assert!((weights[1] - 1.9).abs() < 1e-6);
         assert!((bias - 0.4).abs() < 1e-6);
 
-        // Second step: velocity = 0.9*(-0.1) - 0.1*1.0 = -0.19; weight += -0.19
         sgd.update(&mut weights, &grads, &mut bias, grad_bias, lr, 2, &mut state);
         assert!((weights[0] - (0.9 - 0.19)).abs() < 1e-6);
         assert!((weights[1] - (1.9 - 0.19)).abs() < 1e-6);
@@ -174,7 +222,6 @@ mod tests {
         let mut state = sgd.create_state(1);
 
         sgd.update(&mut weights, &grads, &mut bias, -1.0, 0.1, 1, &mut state);
-        // weight -= lr * (-1) = weight + 0.1
         assert!((weights[0] - 0.1).abs() < 1e-6);
         assert!((bias - 0.1).abs() < 1e-6);
     }

@@ -5,22 +5,52 @@
 
 mod dwta;
 mod minhash;
+mod mips;
 mod simhash;
 mod srp;
 mod wta;
 
 pub use dwta::DwtaHash;
 pub use minhash::MinHash;
+pub use mips::{
+    augment_mips_query, augment_mips_weight, compute_max_norm, SimpleMipsHash, SimpleMipsIndex,
+};
 pub use simhash::SimHash;
 pub use srp::SparseRandomProjection;
 pub use wta::WtaHash;
 
 use crate::tensor::SparseVector;
 
+/// Maximum supported hash bit width per table (`u64` capacity).
+pub const MAX_HASH_BITS: usize = 64;
+
+/// Fast, stable SplitMix64 mixing function (platform- and toolchain-independent).
+#[inline]
+pub(crate) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Universal multiply-shift projection of a 64-bit accumulator into `[0, 2^range_pow)`.
+#[inline]
+pub(crate) fn multiply_shift_hash(acc: u64, range_pow: usize) -> u64 {
+    if range_pow == 0 {
+        0
+    } else if range_pow >= 64 {
+        acc
+    } else {
+        // Odd 64-bit multiplier; take the top `range_pow` bits (highest entropy).
+        const MULT: u64 = 0xBF58_476D_1CE4_E5B9;
+        acc.wrapping_mul(MULT) >> (64 - range_pow)
+    }
+}
+
 /// A family of locality-sensitive hash functions.
 ///
-/// Each family is constructed with L tables and K hash bits per table.
-/// Hashing a vector produces a K-bit integer in `[0, 2^K)` for each table.
+/// Each family is constructed with L tables and K hash functions per table.
+/// Hashing a vector produces a hash code for each table.
 pub trait HashFamily: Send + Sync {
     /// Hash a dense vector, returning the hash code for a given table.
     fn hash_dense(&self, input: &[f32], table: usize) -> u64;
@@ -28,8 +58,32 @@ pub trait HashFamily: Send + Sync {
     /// Hash a sparse vector, returning the hash code for a given table.
     fn hash_sparse(&self, input: &SparseVector, table: usize) -> u64;
 
-    /// Number of hash bits per table (K).
+    /// Hash a dense vector across all tables into `out` (length >= `num_tables()`).
+    fn hash_dense_all(&self, input: &[f32], out: &mut [u64]) {
+        let l = self.num_tables();
+        debug_assert!(out.len() >= l);
+        for (t, slot) in out.iter_mut().take(l).enumerate() {
+            *slot = self.hash_dense(input, t);
+        }
+    }
+
+    /// Hash a sparse vector across all tables into `out` (length >= `num_tables()`).
+    fn hash_sparse_all(&self, input: &SparseVector, out: &mut [u64]) {
+        let l = self.num_tables();
+        debug_assert!(out.len() >= l);
+        for (t, slot) in out.iter_mut().take(l).enumerate() {
+            *slot = self.hash_sparse(input, t);
+        }
+    }
+
+    /// Number of hash functions/bits per table (K).
     fn k(&self) -> usize;
+
+    /// Effective bit width of the codes returned by `hash_dense` / `hash_sparse`.
+    /// Defaults to `self.k().min(64)`.
+    fn hash_bits(&self) -> usize {
+        self.k().min(MAX_HASH_BITS)
+    }
 
     /// Input dimensionality this family was constructed for.
     fn input_dim(&self) -> usize;
@@ -55,12 +109,15 @@ pub(crate) mod test_helpers {
         }
     }
 
-    /// Verify hash values are in [0, 2^k).
+    /// Verify hash values are in `[0, 2^hash_bits)`.
     pub fn assert_hash_in_range<H: HashFamily>(h: &H, dense: &[f32]) {
-        let max = 1u64 << h.k();
+        let bits = h.hash_bits();
+        let max = if bits >= 64 { u64::MAX } else { 1u64 << bits };
         for t in 0..h.num_tables() {
             let hv = h.hash_dense(dense, t);
-            assert!(hv < max, "table {t}: hash {hv} >= {max}");
+            if bits < 64 {
+                assert!(hv < max, "table {t}: hash {hv} >= {max}");
+            }
         }
     }
 

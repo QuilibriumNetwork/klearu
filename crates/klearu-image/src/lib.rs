@@ -17,6 +17,7 @@ pub mod conditioning;
 pub mod checkpoint;
 pub mod distributed;
 pub mod error;
+pub mod exotic_arch;
 pub mod flow;
 #[cfg(feature = "metal")]
 pub mod gpu;

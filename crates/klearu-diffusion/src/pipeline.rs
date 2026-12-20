@@ -18,7 +18,6 @@
 //! goes through here.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use crate::config::{CheckpointConfig, SDVariant};
 use crate::controlnet::ControlNet2DModel;
@@ -355,7 +354,6 @@ pub const HAS_METAL: bool = false;
 
 use std::sync::atomic::Ordering;
 
-use crate::scheduler::Scheduler;
 use crate::unet::SDXLAdditionalConditioning;
 
 /// Per-prompt configuration for [`generate`].
@@ -761,6 +759,8 @@ pub fn generate(
     // 7. Denoise loop. Three flavours live here: txt2img (no x0, no
     //    native), naive img2img / inpaint (x0 + per-step blend), and
     //    native-inpaint (9-channel UNet feed + no per-step blend).
+    let amg_cfg = crate::exotic_attn::AmgDenoiseConfig::from_env();
+    residents.unet.reset_deepcache();
     let timesteps: Vec<i64> = scheduler.timesteps().to_vec();
     for (step_idx, &_t) in timesteps.iter().enumerate() {
         if step_idx < effective_start_step { continue; }
@@ -936,6 +936,19 @@ pub fn generate(
         } else {
             scheduler.step(&eps, step_idx, &latent)
         };
+
+        if let Some(ref amg) = amg_cfg {
+            if step_idx + 1 < total_steps || total_steps <= 1 {
+                apply_amg_denoise_chw(
+                    &mut latent,
+                    latent_c,
+                    latent_h,
+                    latent_w,
+                    amg,
+                    residents.gpu_residence,
+                );
+            }
+        }
 
         // ===== Per-step blend (naive img2img / inpaint only) =====
         // Replace the unmasked region with q_sample(init_latent_x0, t_next)
@@ -1351,6 +1364,117 @@ pub fn generate_video(
     Ok(GeneratedVideo { frames, fps })
 }
 
+/// Apply one opt-in Algebraic Multigrid (AMG) multi-frequency V-cycle residual
+/// smoothing blend (`KLEARU_AMG_DENOISE=<levels>[:<blend>]`) to a planar
+/// `[channels, height, width]` latent tensor in place.
+///
+/// Uses [`crate::exotic_attn::amg_vcycle_denoise_gpu`] when `use_gpu` is true
+/// (with `feature = "metal"`), and pure-CPU [`crate::exotic_attn::amg_vcycle_denoise`]
+/// otherwise. Preserves per-channel constants identically and convex-blends by
+/// `cfg.blend` in f32 precision.
+pub fn apply_amg_denoise_chw(
+    latent: &mut [f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+    cfg: &crate::exotic_attn::AmgDenoiseConfig,
+    use_gpu: bool,
+) {
+    let total = channels.saturating_mul(height).saturating_mul(width);
+    if total == 0 || latent.len() != total || cfg.levels == 0 || !(cfg.blend.is_finite() && cfg.blend > 0.0) {
+        return;
+    }
+    let blend = cfg.blend.clamp(0.0, 1.0);
+
+    #[cfg(feature = "metal")]
+    if use_gpu {
+        let x_gpu = crate::metal_backend::GpuTensor::upload_f32_as_f16(
+            vec![channels, height, width],
+            latent,
+        );
+        // Run the full V-cycle on GPU (blend=1.0), then convex-blend in f32 on
+        // host so the unmodified `(1 - blend)` portion retains full f32 precision.
+        let gpu_cfg = crate::exotic_attn::AmgDenoiseConfig {
+            blend: 1.0,
+            ..*cfg
+        };
+        let denoised = crate::exotic_attn::amg_vcycle_denoise_gpu(
+            &x_gpu,
+            channels,
+            height,
+            width,
+            &gpu_cfg,
+        )
+        .download_to_f32();
+        for (dst, &u) in latent.iter_mut().zip(denoised.iter()) {
+            if u.is_finite() {
+                *dst = (1.0 - blend) * *dst + blend * u;
+            }
+        }
+        return;
+    }
+
+    #[cfg(not(feature = "metal"))]
+    let _ = use_gpu;
+
+    // Pure-CPU multi-level AMG V-cycle using damped 5-point Laplacian Jacobi smoothing.
+    let pre_sweeps = cfg.pre_smooth.max(1);
+    let post_sweeps = cfg.post_smooth.max(1);
+    let smooth_delta = |sweeps: usize| {
+        move |ch: usize, hh: usize, ww: usize, u_in: &[f32]| -> Vec<f32> {
+            const OMEGA: f32 = 2.0 / 3.0;
+            const LAMBDA: f32 = 0.5;
+            let diag = 1.0 + 4.0 * LAMBDA;
+            let mut cur = u_in.to_vec();
+            let mut next = vec![0.0_f32; u_in.len()];
+            for _ in 0..sweeps {
+                for ci in 0..ch {
+                    let base = ci * hh * ww;
+                    for y in 0..hh {
+                        let ym = y.saturating_sub(1);
+                        let yp = (y + 1).min(hh - 1);
+                        for x in 0..ww {
+                            let xm = x.saturating_sub(1);
+                            let xp = (x + 1).min(ww - 1);
+                            let idx = base + y * ww + x;
+                            let uc = cur[idx];
+                            let f = u_in[idx];
+                            let neigh = cur[base + ym * ww + x]
+                                + cur[base + yp * ww + x]
+                                + cur[base + y * ww + xm]
+                                + cur[base + y * ww + xp];
+                            let u_jac = (f + LAMBDA * neigh) / diag;
+                            next[idx] = uc + OMEGA * (u_jac - uc);
+                        }
+                    }
+                }
+                std::mem::swap(&mut cur, &mut next);
+            }
+            for (d, &orig) in cur.iter_mut().zip(u_in.iter()) {
+                *d -= orig;
+            }
+            cur
+        }
+    };
+    let f_smooth = smooth_delta(pre_sweeps);
+    let f_coarse = smooth_delta(pre_sweeps + post_sweeps);
+    let mut u = latent.to_vec();
+    crate::exotic_attn::amg_vcycle_denoise(
+        channels,
+        height,
+        width,
+        cfg.levels,
+        &mut u,
+        &f_smooth,
+        &f_coarse,
+    );
+    for (dst, &v) in latent.iter_mut().zip(u.iter()) {
+        if v.is_finite() {
+            *dst = (1.0 - blend) * *dst + blend * v;
+        }
+    }
+}
+
 /// Same Gaussian PRNG `sd_generate` uses (SplitMix64 → Box-Muller). The
 /// CLI binary has the same function in its own scope; sharing it here so
 /// the library and the binary produce byte-identical noise from the same
@@ -1410,4 +1534,53 @@ pub(crate) fn clone_clip_text_model(src: &CLIPTextModel) -> CLIPTextModel {
         dst.mlp.fc2.bias.clone_from(&s.mlp.fc2.bias);
     }
     copy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exotic_attn::AmgDenoiseConfig;
+
+    #[test]
+    fn amg_denoise_chw_cpu_preserves_constants_and_smooths_noise() {
+        let (c, h, w) = (4usize, 16usize, 16usize);
+        let cfg = AmgDenoiseConfig {
+            levels: 3,
+            blend: 0.25,
+            pre_smooth: 2,
+            post_smooth: 2,
+        };
+
+        // 1. Constant channel planes must be preserved identically.
+        let mut const_lat = vec![0.0_f32; c * h * w];
+        for ch in 0..c {
+            const_lat[ch * h * w..(ch + 1) * h * w].fill(1.25 - 0.5 * ch as f32);
+        }
+        let orig_const = const_lat.clone();
+        apply_amg_denoise_chw(&mut const_lat, c, h, w, &cfg, false);
+        let max_err = const_lat
+            .iter()
+            .zip(orig_const.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-5, "AMG CPU constant drift too large: {max_err}");
+
+        // 2. High-frequency checkerboard noise must strictly shrink in L2 norm.
+        let mut noisy = vec![0.0_f32; c * h * w];
+        for ch in 0..c {
+            for y in 0..h {
+                for x in 0..w {
+                    noisy[ch * h * w + y * w + x] = if (y + x) % 2 == 0 { 1.0 } else { -1.0 };
+                }
+            }
+        }
+        let norm_before: f64 = noisy.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
+        apply_amg_denoise_chw(&mut noisy, c, h, w, &cfg, false);
+        let norm_after: f64 = noisy.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
+        assert!(noisy.iter().all(|v| v.is_finite()));
+        assert!(
+            norm_after < norm_before * 0.9,
+            "AMG CPU failed to damp high-frequency noise: before={norm_before}, after={norm_after}"
+        );
+    }
 }

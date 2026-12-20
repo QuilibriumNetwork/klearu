@@ -140,16 +140,68 @@ impl AdamW {
                 &mut mb.k_proj_w, &mut vb.k_proj_w, &cfg, lr_t, true);
             update_buf(&mut b.v_proj.weight, &bg.v_proj_w,
                 &mut mb.v_proj_w, &mut vb.v_proj_w, &cfg, lr_t, true);
-            update_buf(&mut b.o_proj.weight, &bg.o_proj_w,
-                &mut mb.o_proj_w, &mut vb.o_proj_w, &cfg, lr_t, true);
+            if let Some(ref mut ldr) = b.o_proj_ldr {
+                update_buf(
+                    ldr.g_mut(),
+                    bg.o_proj_ldr_dg.as_ref().expect("missing o_proj_ldr_dg"),
+                    mb.o_proj_ldr_dg.as_mut().expect("missing m.o_proj_ldr_dg"),
+                    vb.o_proj_ldr_dg.as_mut().expect("missing v.o_proj_ldr_dg"),
+                    &cfg, lr_t, true,
+                );
+                update_buf(
+                    ldr.h_mut(),
+                    bg.o_proj_ldr_dh.as_ref().expect("missing o_proj_ldr_dh"),
+                    mb.o_proj_ldr_dh.as_mut().expect("missing m.o_proj_ldr_dh"),
+                    vb.o_proj_ldr_dh.as_mut().expect("missing v.o_proj_ldr_dh"),
+                    &cfg, lr_t, true,
+                );
+            } else {
+                update_buf(&mut b.o_proj.weight, &bg.o_proj_w,
+                    &mut mb.o_proj_w, &mut vb.o_proj_w, &cfg, lr_t, true);
+            }
+            if let Some(ref mut rotor) = b.cayley_rotor {
+                update_buf(
+                    &mut rotor.u,
+                    bg.cayley_du.as_ref().expect("missing cayley_du"),
+                    mb.cayley_du.as_mut().expect("missing m.cayley_du"),
+                    vb.cayley_du.as_mut().expect("missing v.cayley_du"),
+                    &cfg, lr_t, false,
+                );
+                update_buf(
+                    &mut rotor.v,
+                    bg.cayley_dv.as_ref().expect("missing cayley_dv"),
+                    mb.cayley_dv.as_mut().expect("missing m.cayley_dv"),
+                    vb.cayley_dv.as_mut().expect("missing v.cayley_dv"),
+                    &cfg, lr_t, false,
+                );
+            }
             update_buf(&mut b.norm_mlp.gamma, &bg.norm_mlp_gamma,
                 &mut mb.norm_mlp_gamma, &mut vb.norm_mlp_gamma, &cfg, lr_t, false);
-            update_buf(&mut b.mlp_gate.weight, &bg.mlp_gate_w,
-                &mut mb.mlp_gate_w, &mut vb.mlp_gate_w, &cfg, lr_t, true);
-            update_buf(&mut b.mlp_up.weight, &bg.mlp_up_w,
-                &mut mb.mlp_up_w, &mut vb.mlp_up_w, &cfg, lr_t, true);
-            update_buf(&mut b.mlp_down.weight, &bg.mlp_down_w,
-                &mut mb.mlp_down_w, &mut vb.mlp_down_w, &cfg, lr_t, true);
+            if let Some(ref mut etf) = b.etf_mlp {
+                let eg = bg.etf_mlp.as_ref().expect("missing etf_mlp grad");
+                let em = mb.etf_mlp.as_mut().expect("missing m.etf_mlp");
+                let ev = vb.etf_mlp.as_mut().expect("missing v.etf_mlp");
+                update_buf(etf.gate_scale_mut(), &eg.d_gate_scale, &mut em.d_gate_scale, &mut ev.d_gate_scale, &cfg, lr_t, false);
+                update_buf(etf.gate_bias_mut(), &eg.d_gate_bias, &mut em.d_gate_bias, &mut ev.d_gate_bias, &cfg, lr_t, false);
+                update_buf(etf.out_scale_mut(), &eg.d_out_scale, &mut em.d_out_scale, &mut ev.d_out_scale, &cfg, lr_t, false);
+            } else if let Some(ref mut symp) = b.symplectic {
+                let sg = bg.symplectic.as_ref().expect("missing symplectic grad");
+                let sm = mb.symplectic.as_mut().expect("missing m.symplectic");
+                let sv = vb.symplectic.as_mut().expect("missing v.symplectic");
+                for l in 0..symp.blocks.len() {
+                    update_buf(&mut symp.blocks[l].w_v, &sg[l].dw_v, &mut sm[l].dw_v, &mut sv[l].dw_v, &cfg, lr_t, true);
+                    update_buf(&mut symp.blocks[l].b_v, &sg[l].db_v, &mut sm[l].db_v, &mut sv[l].db_v, &cfg, lr_t, false);
+                    update_buf(&mut symp.blocks[l].w_t, &sg[l].dw_t, &mut sm[l].dw_t, &mut sv[l].dw_t, &cfg, lr_t, true);
+                    update_buf(&mut symp.blocks[l].b_t, &sg[l].db_t, &mut sm[l].db_t, &mut sv[l].db_t, &cfg, lr_t, false);
+                }
+            } else {
+                update_buf(&mut b.mlp_gate.weight, &bg.mlp_gate_w,
+                    &mut mb.mlp_gate_w, &mut vb.mlp_gate_w, &cfg, lr_t, true);
+                update_buf(&mut b.mlp_up.weight, &bg.mlp_up_w,
+                    &mut mb.mlp_up_w, &mut vb.mlp_up_w, &cfg, lr_t, true);
+                update_buf(&mut b.mlp_down.weight, &bg.mlp_down_w,
+                    &mut mb.mlp_down_w, &mut vb.mlp_down_w, &cfg, lr_t, true);
+            }
         }
 
         update_buf(&mut model.final_norm.gamma, &grad.final_norm_gamma,
@@ -226,6 +278,7 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 

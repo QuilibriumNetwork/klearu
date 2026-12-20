@@ -5,6 +5,7 @@ pub mod gguf;
 pub mod inventory;
 pub mod load_helpers;
 pub mod loader;
+pub mod quant;
 pub mod single_file;
 
 pub use flux_checkpoint::{

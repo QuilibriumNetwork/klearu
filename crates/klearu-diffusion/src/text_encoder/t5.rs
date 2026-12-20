@@ -25,8 +25,64 @@
 //!   num_layers=24, vocab_size=32128, max_seq_len=512 (Flux pads to ≤512;
 //!   Flux uses 256 for dev, 512 for some workflows).
 
+use klearu_accel::blas::sgemm_nt;
+use klearu_accel::e8::{
+    choose_hadamard_block_size, fwht_block_inplace, fwht_rows_inplace, ContiguousE8WeightStore,
+    E8Bits, HadamardMode, PreparedE8Input, DEFAULT_HADAMARD_BLOCK,
+};
+use klearu_accel::leech::{ContiguousLeechWeightStore, LeechBits};
+use klearu_accel::wy::CompactWy;
+
 use crate::error::{DiffusionError, Result};
 use crate::weight::ComponentTensors;
+
+/// Selected text-encoder weight quantization format from environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoderQuant {
+    /// Zero-LUT Hadamard + Leech $\Lambda_{24}$ (`KLEARU_TEXT_ENCODER_LEECH=1.5|2.5`),
+    /// optionally preceded by Compact WY outlier alignment (`KLEARU_TEXT_ENCODER_WY=<k>`).
+    Leech { bits: LeechBits, wy_rank: usize },
+    /// Zero-LUT Hadamard + $E_8$ (`KLEARU_TEXT_ENCODER_E8=3|2`).
+    E8(E8Bits),
+}
+
+/// Parse the `KLEARU_TEXT_ENCODER_E8` environment variable (`"3"` / `"3bit"` / `"e8-3"`
+/// for `E8Bits::Bit3`, `"2"` / `"2bit"` / `"e8-2"` for `E8Bits::Bit2`).
+pub fn text_encoder_e8_bits_from_env() -> Option<E8Bits> {
+    let raw = std::env::var("KLEARU_TEXT_ENCODER_E8").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "3" | "3bit" | "e8-3" | "e8_3" => Some(E8Bits::Bit3),
+        "2" | "2bit" | "e8-2" | "e8_2" => Some(E8Bits::Bit2),
+        _ => None,
+    }
+}
+
+/// Parse a string specification for `KLEARU_TEXT_ENCODER_LEECH` (`"1.5"` / `"15"` / `"2.5"` / `"25"`).
+pub fn parse_text_encoder_leech_bits(raw: &str) -> Option<LeechBits> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1.5" | "15" | "1.5bit" | "leech1.5" | "leech15" | "leech-1.5" | "leech_1_5" => {
+            Some(LeechBits::Bit1_5)
+        }
+        "2.5" | "25" | "2.5bit" | "leech2.5" | "leech25" | "leech-2.5" | "leech_2_5" => {
+            Some(LeechBits::Bit2_5)
+        }
+        _ => None,
+    }
+}
+
+/// Parse the `KLEARU_TEXT_ENCODER_LEECH` environment variable (`"1.5"` or `"2.5"`).
+pub fn text_encoder_leech_bits_from_env() -> Option<LeechBits> {
+    let raw = std::env::var("KLEARU_TEXT_ENCODER_LEECH").ok()?;
+    parse_text_encoder_leech_bits(&raw)
+}
+
+/// Parse the `KLEARU_TEXT_ENCODER_WY` environment variable (`0` = off, positive integer = rank `k`).
+pub fn text_encoder_wy_rank_from_env() -> usize {
+    std::env::var("KLEARU_TEXT_ENCODER_WY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
 
 /// T5-XXL encoder configuration.
 /// Which GELU the gated feed-forward uses.
@@ -134,20 +190,185 @@ impl T5LayerNorm {
     }
 }
 
-/// Linear without bias.
+/// Linear without bias, with optional Hadamard + $E_8$ or Leech $\Lambda_{24}$ lattice
+/// weight compression (+ optional Compact WY outlier alignment).
 pub struct LinearNoBias {
-    pub weight: Vec<f32>, // [out, in]
+    pub weight: Vec<f32>, // [out, in]; emptied when `e8` or `leech` is populated to free f32 RAM
+    pub e8: Option<ContiguousE8WeightStore>,
+    pub leech: Option<ContiguousLeechWeightStore>,
+    pub wy: Option<CompactWy>,
     pub in_features: usize,
     pub out_features: usize,
 }
 
 impl LinearNoBias {
+    /// Minimum MACs (`out * in`) before parallelizing single/small-batch E8 / Leech row dots.
+    const E8_PAR_THRESHOLD: usize = 131_072;
+
     pub fn new(in_f: usize, out_f: usize) -> Self {
-        Self { weight: vec![0.0; in_f * out_f], in_features: in_f, out_features: out_f }
+        Self {
+            weight: vec![0.0; in_f * out_f],
+            e8: None,
+            leech: None,
+            wy: None,
+            in_features: in_f,
+            out_features: out_f,
+        }
     }
 
     pub fn new_empty(in_f: usize, out_f: usize) -> Self {
-        Self { weight: Vec::new(), in_features: in_f, out_features: out_f }
+        Self {
+            weight: Vec::new(),
+            e8: None,
+            leech: None,
+            wy: None,
+            in_features: in_f,
+            out_features: out_f,
+        }
+    }
+
+    fn materialize_f32_weights(&self) -> Option<Vec<f32>> {
+        let expected = self.out_features * self.in_features;
+        if expected == 0 {
+            return None;
+        }
+        if let Some(ref store) = self.leech {
+            let mut w = store.to_f32_row_major();
+            if let Some(ref wy) = self.wy {
+                if wy.k > 0 {
+                    let mut unrot = vec![0.0f32; w.len()];
+                    wy.apply(&w, self.out_features, &mut unrot);
+                    w = unrot;
+                    let hb = choose_hadamard_block_size(self.in_features, DEFAULT_HADAMARD_BLOCK);
+                    if hb > 1 && store.right_block() == 1 {
+                        fwht_rows_inplace(&mut w, self.out_features, self.in_features, hb);
+                    }
+                }
+            }
+            return Some(w);
+        }
+        if let Some(ref store) = self.e8 {
+            return Some(store.to_f32_row_major());
+        }
+        if self.weight.len() == expected {
+            return Some(self.weight.clone());
+        }
+        None
+    }
+
+    /// Quantize FP32 weights in-place into Hadamard (`Right`) + $E_8$ lattice storage
+    /// and release the FP32 backing buffer (`~10×–14×` RAM reduction).
+    pub fn quantize_to_e8(&mut self, bits: E8Bits) {
+        if let Some(ref existing) = self.e8 {
+            if existing.bits() == bits {
+                return;
+            }
+        }
+        let Some(src) = self.materialize_f32_weights() else {
+            return;
+        };
+        let store = ContiguousE8WeightStore::from_f32_row_major(
+            self.out_features,
+            self.in_features,
+            &src,
+            bits,
+            HadamardMode::Right,
+        );
+        self.e8 = Some(store);
+        self.leech = None;
+        self.wy = None;
+        // Drop and release the FP32 allocation back to the allocator.
+        self.weight = Vec::new();
+    }
+
+    /// Quantize FP32 weights in-place into Hadamard (`Right`) + optional Compact WY outlier
+    /// alignment (`W' = (W H) Q`) + zero-LUT Leech $\Lambda_{24}$ storage and free FP32 RAM.
+    pub fn quantize_to_leech(&mut self, bits: LeechBits, wy_rank: usize) {
+        if let Some(ref existing) = self.leech {
+            let cur_wy = self.wy.as_ref().map_or(0, |w| w.k);
+            if existing.bits() == bits && cur_wy == wy_rank {
+                return;
+            }
+        }
+        let Some(src) = self.materialize_f32_weights() else {
+            return;
+        };
+        let (store, wy) = if wy_rank > 0 && self.in_features > 1 && self.out_features > 0 {
+            let hb = choose_hadamard_block_size(self.in_features, DEFAULT_HADAMARD_BLOCK);
+            let mut work_h = src.clone();
+            if hb > 1 {
+                fwht_rows_inplace(&mut work_h, self.out_features, self.in_features, hb);
+            }
+            let wy = CompactWy::fit_outlier_alignment(
+                &work_h,
+                self.out_features,
+                self.in_features,
+                wy_rank,
+            );
+            if wy.k > 0 {
+                let mut rotated = vec![0.0f32; work_h.len()];
+                wy.apply_right(&work_h, self.out_features, &mut rotated);
+                let store = ContiguousLeechWeightStore::from_f32_row_major(
+                    self.out_features,
+                    self.in_features,
+                    &rotated,
+                    bits,
+                    HadamardMode::None,
+                );
+                (store, Some(wy))
+            } else {
+                let store = ContiguousLeechWeightStore::from_f32_row_major(
+                    self.out_features,
+                    self.in_features,
+                    &src,
+                    bits,
+                    HadamardMode::Right,
+                );
+                (store, None)
+            }
+        } else {
+            let store = ContiguousLeechWeightStore::from_f32_row_major(
+                self.out_features,
+                self.in_features,
+                &src,
+                bits,
+                HadamardMode::Right,
+            );
+            (store, None)
+        };
+        self.leech = Some(store);
+        self.wy = wy;
+        self.e8 = None;
+        self.weight = Vec::new();
+    }
+
+    /// Returns `true` if weights are currently stored in Hadamard + $E_8$ format.
+    #[inline]
+    pub fn is_e8(&self) -> bool {
+        self.e8.is_some()
+    }
+
+    /// Returns `true` if weights are currently stored in Hadamard + Leech $\Lambda_{24}$ format.
+    #[inline]
+    pub fn is_leech(&self) -> bool {
+        self.leech.is_some()
+    }
+
+    /// Active weight storage size in bytes.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        let w_bytes = if let Some(ref store) = self.leech {
+            store.memory_bytes()
+        } else if let Some(ref store) = self.e8 {
+            store.memory_bytes()
+        } else {
+            self.weight.len() * std::mem::size_of::<f32>()
+        };
+        let wy_bytes = self
+            .wy
+            .as_ref()
+            .map_or(0, |w| (w.y.len() + w.t.len()) * std::mem::size_of::<f32>());
+        w_bytes + wy_bytes
     }
 
     /// out [n_tokens, out_features] = x [n_tokens, in_features] · W^T
@@ -156,6 +377,232 @@ impl LinearNoBias {
         let outf = self.out_features;
         debug_assert_eq!(x.len(), n_tokens * inf);
         debug_assert_eq!(out.len(), n_tokens * outf);
+        if n_tokens == 0 || outf == 0 {
+            return;
+        }
+
+        if let Some(ref store) = self.leech {
+            use rayon::prelude::*;
+
+            if inf == 0 {
+                out.fill(0.0);
+                return;
+            }
+
+            let active_wy = self.wy.as_ref().filter(|w| w.k > 0);
+            let rb = if active_wy.is_some() && store.right_block() == 1 {
+                choose_hadamard_block_size(inf, DEFAULT_HADAMARD_BLOCK)
+            } else {
+                store.right_block()
+            };
+            let mut x_rot_buf;
+            let x_eff: &[f32] = if active_wy.is_some() || rb > 1 {
+                x_rot_buf = x.to_vec();
+                if rb > 1 {
+                    if n_tokens >= 8 {
+                        x_rot_buf.par_chunks_mut(inf).for_each(|row| {
+                            fwht_block_inplace(row, rb);
+                        });
+                    } else {
+                        for t in 0..n_tokens {
+                            fwht_block_inplace(&mut x_rot_buf[t * inf..(t + 1) * inf], rb);
+                        }
+                    }
+                }
+                if let Some(wy) = active_wy {
+                    let mut x_wy = vec![0.0f32; n_tokens * inf];
+                    wy.apply_inverse(&x_rot_buf, n_tokens, &mut x_wy);
+                    x_rot_buf = x_wy;
+                }
+                &x_rot_buf
+            } else {
+                x
+            };
+
+            if n_tokens >= 8 {
+                const ROW_TILE: usize = 256;
+                let tile_cap = ROW_TILE.min(outf);
+                let mut tile_f32 = vec![0.0f32; tile_cap * inf];
+                let mut r0 = 0usize;
+                while r0 < outf {
+                    let rows = (outf - r0).min(ROW_TILE);
+                    tile_f32[..rows * inf]
+                        .par_chunks_mut(inf)
+                        .enumerate()
+                        .for_each(|(local, dst)| {
+                            store.dequantize_rotated_row(r0 + local, dst);
+                        });
+                    sgemm_nt(
+                        n_tokens,
+                        rows,
+                        inf,
+                        1.0,
+                        x_eff,
+                        inf,
+                        &tile_f32[..rows * inf],
+                        inf,
+                        0.0,
+                        &mut out[r0..],
+                        outf,
+                    );
+                    r0 += rows;
+                }
+            } else {
+                let parallel = outf * inf >= Self::E8_PAR_THRESHOLD;
+                for t in 0..n_tokens {
+                    let x_row = &x_eff[t * inf..(t + 1) * inf];
+                    let out_row = &mut out[t * outf..(t + 1) * outf];
+                    if parallel {
+                        out_row
+                            .par_chunks_mut(64)
+                            .enumerate()
+                            .for_each(|(chunk_idx, chunk)| {
+                                let base = chunk_idx * 64;
+                                let len = chunk.len();
+                                let quads = len / 4;
+                                for q in 0..quads {
+                                    let dots = store.dot_rotated_4rows(base + q * 4, x_row);
+                                    chunk[q * 4] = dots[0];
+                                    chunk[q * 4 + 1] = dots[1];
+                                    chunk[q * 4 + 2] = dots[2];
+                                    chunk[q * 4 + 3] = dots[3];
+                                }
+                                for local in (quads * 4)..len {
+                                    chunk[local] = store.dot_rotated_row(base + local, x_row);
+                                }
+                            });
+                    } else {
+                        let quads = outf / 4;
+                        for q in 0..quads {
+                            let r = q * 4;
+                            let dots = store.dot_rotated_4rows(r, x_row);
+                            out_row[r] = dots[0];
+                            out_row[r + 1] = dots[1];
+                            out_row[r + 2] = dots[2];
+                            out_row[r + 3] = dots[3];
+                        }
+                        for r in (quads * 4)..outf {
+                            out_row[r] = store.dot_rotated_row(r, x_row);
+                        }
+                    }
+                }
+            }
+
+            let lb = store.left_block();
+            if lb > 1 {
+                for t in 0..n_tokens {
+                    fwht_block_inplace(&mut out[t * outf..(t + 1) * outf], lb);
+                }
+            }
+            return;
+        }
+
+        if let Some(ref store) = self.e8 {
+            use rayon::prelude::*;
+
+            if inf == 0 {
+                out.fill(0.0);
+                return;
+            }
+
+            let rb = store.right_block();
+            let mut x_rot_buf;
+            let x_eff: &[f32] = if rb > 1 {
+                x_rot_buf = x.to_vec();
+                if n_tokens >= 8 {
+                    x_rot_buf.par_chunks_mut(inf).for_each(|row| {
+                        fwht_block_inplace(row, rb);
+                    });
+                } else {
+                    for t in 0..n_tokens {
+                        fwht_block_inplace(&mut x_rot_buf[t * inf..(t + 1) * inf], rb);
+                    }
+                }
+                &x_rot_buf
+            } else {
+                x
+            };
+
+            if n_tokens >= 8 {
+                // Batched AMX/BLAS path: 256-row parallel tile dequant + sgemm_nt.
+                const ROW_TILE: usize = 256;
+                let tile_cap = ROW_TILE.min(outf);
+                let mut tile_f32 = vec![0.0f32; tile_cap * inf];
+                let mut r0 = 0usize;
+                while r0 < outf {
+                    let rows = (outf - r0).min(ROW_TILE);
+                    tile_f32[..rows * inf]
+                        .par_chunks_mut(inf)
+                        .enumerate()
+                        .for_each(|(local, dst)| {
+                            store.dequantize_rotated_row(r0 + local, dst);
+                        });
+                    sgemm_nt(
+                        n_tokens,
+                        rows,
+                        inf,
+                        1.0,
+                        x_eff,
+                        inf,
+                        &tile_f32[..rows * inf],
+                        inf,
+                        0.0,
+                        &mut out[r0..],
+                        outf,
+                    );
+                    r0 += rows;
+                }
+            } else {
+                // Low-batch path: PreparedE8Input + fused 4-row SIMD dot products.
+                let parallel = outf * inf >= Self::E8_PAR_THRESHOLD;
+                for t in 0..n_tokens {
+                    let prepared = PreparedE8Input::from_rotated(&x_eff[t * inf..(t + 1) * inf]);
+                    let out_row = &mut out[t * outf..(t + 1) * outf];
+                    if parallel {
+                        out_row
+                            .par_chunks_mut(64)
+                            .enumerate()
+                            .for_each(|(chunk_idx, chunk)| {
+                                let base = chunk_idx * 64;
+                                let len = chunk.len();
+                                let quads = len / 4;
+                                for q in 0..quads {
+                                    let dots = store.dot_prepared_4rows(base + q * 4, &prepared);
+                                    chunk[q * 4] = dots[0];
+                                    chunk[q * 4 + 1] = dots[1];
+                                    chunk[q * 4 + 2] = dots[2];
+                                    chunk[q * 4 + 3] = dots[3];
+                                }
+                                for local in (quads * 4)..len {
+                                    chunk[local] = store.dot_prepared_row(base + local, &prepared);
+                                }
+                            });
+                    } else {
+                        let quads = outf / 4;
+                        for q in 0..quads {
+                            let r = q * 4;
+                            let dots = store.dot_prepared_4rows(r, &prepared);
+                            out_row[r] = dots[0];
+                            out_row[r + 1] = dots[1];
+                            out_row[r + 2] = dots[2];
+                            out_row[r + 3] = dots[3];
+                        }
+                        for r in (quads * 4)..outf {
+                            out_row[r] = store.dot_prepared_row(r, &prepared);
+                        }
+                    }
+                }
+            }
+
+            let lb = store.left_block();
+            if lb > 1 {
+                for t in 0..n_tokens {
+                    fwht_block_inplace(&mut out[t * outf..(t + 1) * outf], lb);
+                }
+            }
+            return;
+        }
+
         crate::blas::sgemm_a_btrans(
             n_tokens, outf, inf,
             x, &self.weight, out,
@@ -484,12 +931,89 @@ impl T5Encoder {
         out
     }
 
+    /// Quantize every transformer block's linear projections (`q, k, v, o, wi_0, wi_1, wo`)
+    /// into Hadamard (`Right`) + $E_8$ lattice storage, freeing the ~19 GB FP32 weight RAM.
+    pub fn quantize_to_e8(&mut self, bits: E8Bits) {
+        use rayon::prelude::*;
+        self.blocks.par_iter_mut().for_each(|blk| {
+            blk.attn.q.quantize_to_e8(bits);
+            blk.attn.k.quantize_to_e8(bits);
+            blk.attn.v.quantize_to_e8(bits);
+            blk.attn.o.quantize_to_e8(bits);
+            blk.ff.wi_0.quantize_to_e8(bits);
+            blk.ff.wi_1.quantize_to_e8(bits);
+            blk.ff.wo.quantize_to_e8(bits);
+        });
+    }
+
+    /// Quantize every transformer block's linear projections (`q, k, v, o, wi_0, wi_1, wo`)
+    /// into optional Compact WY + Hadamard (`Right`) + zero-LUT Leech $\Lambda_{24}$ storage,
+    /// freeing the ~19 GB FP32 weight RAM.
+    pub fn quantize_to_leech(&mut self, bits: LeechBits, wy_rank: usize) {
+        use rayon::prelude::*;
+        self.blocks.par_iter_mut().for_each(|blk| {
+            blk.attn.q.quantize_to_leech(bits, wy_rank);
+            blk.attn.k.quantize_to_leech(bits, wy_rank);
+            blk.attn.v.quantize_to_leech(bits, wy_rank);
+            blk.attn.o.quantize_to_leech(bits, wy_rank);
+            blk.ff.wi_0.quantize_to_leech(bits, wy_rank);
+            blk.ff.wi_1.quantize_to_leech(bits, wy_rank);
+            blk.ff.wo.quantize_to_leech(bits, wy_rank);
+        });
+    }
+
+    /// Auto-quantize all encoder blocks when `KLEARU_TEXT_ENCODER_LEECH` (`"1.5"` / `"2.5"`,
+    /// with optional `KLEARU_TEXT_ENCODER_WY=<k>`) or `KLEARU_TEXT_ENCODER_E8` (`"3"` / `"2"`)
+    /// is set. Leech takes precedence over E8 if both are set.
+    pub fn maybe_quantize_from_env(&mut self) -> Option<TextEncoderQuant> {
+        if let Some(bits) = text_encoder_leech_bits_from_env() {
+            let wy_rank = text_encoder_wy_rank_from_env();
+            self.quantize_to_leech(bits, wy_rank);
+            return Some(TextEncoderQuant::Leech { bits, wy_rank });
+        }
+        let bits = text_encoder_e8_bits_from_env()?;
+        self.quantize_to_e8(bits);
+        Some(TextEncoderQuant::E8(bits))
+    }
+
+    /// Total weight & embedding memory footprint in bytes.
+    pub fn memory_bytes(&self) -> usize {
+        let mut total = (self.embed.len() + self.final_layer_norm.gamma.len())
+            * std::mem::size_of::<f32>();
+        for blk in &self.blocks {
+            total += blk.attn.layer_norm.gamma.len() * std::mem::size_of::<f32>();
+            total += blk.attn.q.memory_bytes()
+                + blk.attn.k.memory_bytes()
+                + blk.attn.v.memory_bytes()
+                + blk.attn.o.memory_bytes();
+            if let Some(ref b) = blk.attn.relative_attention_bias {
+                total += b.len() * std::mem::size_of::<f32>();
+            }
+            total += blk.ff.layer_norm.gamma.len() * std::mem::size_of::<f32>();
+            total += blk.ff.wi_0.memory_bytes()
+                + blk.ff.wi_1.memory_bytes()
+                + blk.ff.wo.memory_bytes();
+        }
+        total
+    }
+
     /// Load weights from an HF-format component. Uses the standard
     /// `T5EncoderModel` naming (`shared.weight`, `encoder.block.<i>.layer.{0,1}.*`,
     /// `encoder.final_layer_norm.weight`).
+    ///
+    /// When `KLEARU_TEXT_ENCODER_E8` is set to `"3"` or `"2"`, each block's linear
+    /// weights are quantized to Hadamard + $E_8$ immediately after loading so peak
+    /// host RAM stays bounded instead of holding all ~19 GB of FP32 weights at once.
     pub fn load_from(&mut self, comp: &ComponentTensors) -> Result<()> {
         let t0 = std::time::Instant::now();
         let cfg = self.config.clone();
+        let leech_bits = text_encoder_leech_bits_from_env();
+        let wy_rank = text_encoder_wy_rank_from_env();
+        let e8_bits = if leech_bits.is_none() {
+            text_encoder_e8_bits_from_env()
+        } else {
+            None
+        };
         eprintln!("[t5] embedding…");
         // Embedding.
         self.embed = comp.get_f32("shared.weight")
@@ -527,9 +1051,59 @@ impl T5Encoder {
             blk.ff.wi_0.weight = comp.get_f32(&format!("{p}.layer.1.DenseReluDense.wi_0.weight"))?;
             blk.ff.wi_1.weight = comp.get_f32(&format!("{p}.layer.1.DenseReluDense.wi_1.weight"))?;
             blk.ff.wo.weight = comp.get_f32(&format!("{p}.layer.1.DenseReluDense.wo.weight"))?;
+
+            if let Some(bits) = leech_bits {
+                use rayon::prelude::*;
+                let mut linears: [&mut LinearNoBias; 7] = [
+                    &mut blk.attn.q,
+                    &mut blk.attn.k,
+                    &mut blk.attn.v,
+                    &mut blk.attn.o,
+                    &mut blk.ff.wi_0,
+                    &mut blk.ff.wi_1,
+                    &mut blk.ff.wo,
+                ];
+                linears
+                    .par_iter_mut()
+                    .for_each(|l| l.quantize_to_leech(bits, wy_rank));
+            } else if let Some(bits) = e8_bits {
+                use rayon::prelude::*;
+                let mut linears: [&mut LinearNoBias; 7] = [
+                    &mut blk.attn.q,
+                    &mut blk.attn.k,
+                    &mut blk.attn.v,
+                    &mut blk.attn.o,
+                    &mut blk.ff.wi_0,
+                    &mut blk.ff.wi_1,
+                    &mut blk.ff.wo,
+                ];
+                linears.par_iter_mut().for_each(|l| l.quantize_to_e8(bits));
+            }
         }
         self.final_layer_norm.gamma = comp.get_f32("encoder.final_layer_norm.weight")?;
-        eprintln!("[t5] loaded in {:.1}s", t0.elapsed().as_secs_f32());
+        let active_quant = self.maybe_quantize_from_env();
+        match active_quant {
+            Some(TextEncoderQuant::Leech { bits, wy_rank }) => {
+                eprintln!(
+                    "[t5] loaded + quantized to Leech-{:.2}bpw (wy={wy_rank}), RAM={:.1} MB in {:.1}s",
+                    bits.effective_bpw(),
+                    self.memory_bytes() as f64 / (1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f32()
+                );
+            }
+            Some(TextEncoderQuant::E8(bits)) => {
+                eprintln!(
+                    "[t5] loaded + quantized to E8-{}bit ({:.2} bpw), RAM={:.1} MB in {:.1}s",
+                    bits as u8,
+                    bits.effective_bpw(),
+                    self.memory_bytes() as f64 / (1024.0 * 1024.0),
+                    t0.elapsed().as_secs_f32()
+                );
+            }
+            None => {
+                eprintln!("[t5] loaded in {:.1}s", t0.elapsed().as_secs_f32());
+            }
+        }
         Ok(())
     }
 
@@ -920,5 +1494,285 @@ mod tests {
 
         assert!(c1 > 0.9999, "umT5 diverged from transformers (nopad): {c1}");
         assert!(c2 > 0.9999, "umT5 diverged from transformers (padded): {c2}");
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt() + 1e-12)
+    }
+
+    #[test]
+    fn linear_no_bias_e8_matches_dense_small_and_batched() {
+        // Non-multiple-of-4 out_f (> 256 to exercise multi-tile 256-row BLAS path)
+        let (in_f, out_f) = (256, 307);
+        let mut lin = LinearNoBias::new(in_f, out_f);
+        let mut s = 0xCAFE_BABE_1234_5678u64;
+        let mut next = || -> f32 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4
+        };
+        for w in &mut lin.weight {
+            *w = next();
+        }
+        let fp32_bytes = lin.memory_bytes();
+
+        for &bits in &[E8Bits::Bit3, E8Bits::Bit2] {
+            let mut q = LinearNoBias::new(in_f, out_f);
+            q.weight = lin.weight.clone();
+            q.quantize_to_e8(bits);
+            assert!(q.is_e8());
+            assert!(q.weight.is_empty(), "FP32 weight buffer must be freed");
+            let ratio = fp32_bytes as f32 / q.memory_bytes() as f32;
+            let min_ratio = if bits == E8Bits::Bit3 { 9.0 } else { 13.0 };
+            assert!(ratio > min_ratio, "expected >{min_ratio}x vs f32, got {ratio:.2}x");
+
+            // Reference dense layer using dequantized E8 weights (verifies exact kernel parity)
+            let mut dequant_ref = LinearNoBias::new(in_f, out_f);
+            dequant_ref.weight = q.e8.as_ref().unwrap().to_f32_row_major();
+
+            // Test both n_tokens < 8 (PreparedE8Input + dot_prepared_4rows) and n_tokens >= 8 (tiled BLAS)
+            for &n_tokens in &[1usize, 3usize, 12usize] {
+                let x: Vec<f32> = (0..n_tokens * in_f).map(|_| next() * 2.0).collect();
+                let mut y_ref = vec![0.0f32; n_tokens * out_f];
+                let mut y_deq = vec![0.0f32; n_tokens * out_f];
+                let mut y_q = vec![0.0f32; n_tokens * out_f];
+                lin.forward(&x, n_tokens, &mut y_ref);
+                dequant_ref.forward(&x, n_tokens, &mut y_deq);
+                q.forward(&x, n_tokens, &mut y_q);
+
+                // Fast E8 path must match exact dequantized matmul to ~1e-4
+                let max_kernel_diff = y_q
+                    .iter()
+                    .zip(y_deq.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_kernel_diff < 1e-3,
+                    "bits={bits:?} n_tokens={n_tokens}: E8 kernel diverged from dequant ref: {max_kernel_diff}"
+                );
+
+                // Quantization fidelity against original unquantized FP32 weights
+                let cos = cosine_sim(&y_ref, &y_q);
+                let min_cos = if bits == E8Bits::Bit3 { 0.975 } else { 0.92 };
+                assert!(
+                    cos > min_cos,
+                    "bits={bits:?} n_tokens={n_tokens}: cosine {cos:.5} < {min_cos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t5_encoder_e8_quantization_frees_ram_and_preserves_outputs() {
+        let cfg = T5Config {
+            vocab_size: 32,
+            d_model: 128,
+            d_ff: 256,
+            d_kv: 32,
+            num_heads: 4,
+            num_layers: 2,
+            relative_attention_num_buckets: 8,
+            relative_attention_max_distance: 16,
+            layer_norm_eps: 1e-6,
+            max_seq_len: 32,
+            relative_bias_per_layer: false,
+            dense_act: GeluKind::Tanh,
+        };
+        let mut enc = T5Encoder::from_config(cfg);
+        let mut s = 0x5555_AAAA_1111_2222u64;
+        let mut fill = |slice: &mut [f32], scale: f32| {
+            for v in slice.iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *v = ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * scale;
+            }
+        };
+        // Realistic Transformer init scale (~1/sqrt(d_model)) so residual stream is well-conditioned
+        fill(&mut enc.embed, 1.0);
+        let w_scale = 1.0 / (128.0f32).sqrt();
+        for blk in &mut enc.blocks {
+            fill(&mut blk.attn.q.weight, w_scale);
+            fill(&mut blk.attn.k.weight, w_scale);
+            fill(&mut blk.attn.v.weight, w_scale);
+            fill(&mut blk.attn.o.weight, w_scale);
+            fill(&mut blk.ff.wi_0.weight, w_scale);
+            fill(&mut blk.ff.wi_1.weight, w_scale);
+            fill(&mut blk.ff.wo.weight, w_scale);
+        }
+
+        let tokens: Vec<u32> = (0..10).map(|i| (i % 32) as u32).collect();
+        let mem_before = enc.memory_bytes();
+        let out_ref = enc.forward(&tokens, None);
+
+        enc.quantize_to_e8(E8Bits::Bit3);
+        let mem_after = enc.memory_bytes();
+        assert!(
+            mem_after * 6 < mem_before,
+            "expected >6x total RAM shrink: before={mem_before}, after={mem_after}"
+        );
+        let out_e8 = enc.forward(&tokens, None);
+        let cos = cosine_sim(&out_ref, &out_e8);
+        assert!(cos > 0.99, "T5Encoder E8-3bit cosine too low: {cos:.5}");
+    }
+
+    #[test]
+    fn linear_no_bias_and_t5_encoder_leech_wy_parity() {
+        assert_eq!(parse_text_encoder_leech_bits("1.5"), Some(LeechBits::Bit1_5));
+        assert_eq!(parse_text_encoder_leech_bits("2.5"), Some(LeechBits::Bit2_5));
+        assert_eq!(parse_text_encoder_leech_bits("off"), None);
+
+        let (in_f, out_f) = (192, 277);
+        let mut lin = LinearNoBias::new(in_f, out_f);
+        let mut s = 0xDEAD_BEEF_1234_5678u64;
+        let mut next = || -> f32 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4
+        };
+        for w in &mut lin.weight {
+            *w = next();
+        }
+        // Inject a correlated channel-block outlier (Hadamard-coherent DC mode across 0..64)
+        // plus an axis spike so Compact WY provably improves over block-Hadamard alone.
+        for r in 0..out_f {
+            let amp = 0.5 + (r as f32 * 0.17).sin().abs();
+            for c in 0..64 {
+                lin.weight[r * in_f + c] += 0.55 * amp;
+            }
+            lin.weight[r * in_f + 101] -= 3.0 * amp;
+        }
+        let fp32_bytes = lin.memory_bytes();
+        // Pre-generate shared inputs for apples-to-apples comparison across (bits, wy_rank).
+        let xs: Vec<(usize, Vec<f32>)> = [1usize, 3usize, 10usize]
+            .into_iter()
+            .map(|n| (n, (0..n * in_f).map(|_| next() * 2.0).collect()))
+            .collect();
+
+        let mut weight_cos_no_wy = 0.0f64;
+        let mut weight_cos_wy = 0.0f64;
+
+        for &(bits, wy_rank) in &[
+            (LeechBits::Bit2_5, 0usize),
+            (LeechBits::Bit2_5, 4usize),
+            (LeechBits::Bit1_5, 4usize),
+        ] {
+            let mut q = LinearNoBias::new(in_f, out_f);
+            q.weight = lin.weight.clone();
+            q.quantize_to_leech(bits, wy_rank);
+            assert!(q.is_leech());
+            assert!(q.weight.is_empty());
+            if wy_rank == 0 {
+                let ratio = fp32_bytes as f32 / q.memory_bytes() as f32;
+                assert!(ratio > 10.0, "expected >10x RAM shrink, got {ratio:.2}x");
+            }
+
+            let mut dequant_ref = LinearNoBias::new(in_f, out_f);
+            dequant_ref.weight = q.materialize_f32_weights().unwrap();
+            let w_cos = cosine_sim(&lin.weight, &dequant_ref.weight);
+            if bits == LeechBits::Bit2_5 && wy_rank == 0 {
+                weight_cos_no_wy = w_cos;
+            } else if bits == LeechBits::Bit2_5 && wy_rank == 4 {
+                weight_cos_wy = w_cos;
+            }
+            let min_w_cos = match (bits, wy_rank) {
+                (LeechBits::Bit2_5, 0) => 0.70,
+                (LeechBits::Bit2_5, _) => 0.98,
+                (LeechBits::Bit1_5, _) => 0.92,
+            };
+            assert!(
+                w_cos > min_w_cos,
+                "T5 LinearNoBias Leech ({bits:?}, wy={wy_rank}) weight cosine {w_cos:.5} < {min_w_cos}"
+            );
+
+            for (n_tokens, x) in &xs {
+                let n_tokens = *n_tokens;
+                let mut y_ref = vec![0.0f32; n_tokens * out_f];
+                let mut y_deq = vec![0.0f32; n_tokens * out_f];
+                let mut y_q = vec![0.0f32; n_tokens * out_f];
+                lin.forward(x, n_tokens, &mut y_ref);
+                dequant_ref.forward(x, n_tokens, &mut y_deq);
+                q.forward(x, n_tokens, &mut y_q);
+
+                let max_diff = y_q
+                    .iter()
+                    .zip(y_deq.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 2e-3,
+                    "T5 LinearNoBias Leech ({bits:?}, wy={wy_rank}, n={n_tokens}) diff={max_diff}"
+                );
+                let min_cos = match (bits, wy_rank) {
+                    (LeechBits::Bit2_5, 0) => 0.65,
+                    (LeechBits::Bit2_5, _) => 0.96,
+                    (LeechBits::Bit1_5, _) => 0.88,
+                };
+                let cos = cosine_sim(&y_ref, &y_q);
+                assert!(
+                    cos > min_cos,
+                    "T5 LinearNoBias Leech ({bits:?}, wy={wy_rank}, n={n_tokens}) cosine {cos:.5} < {min_cos}"
+                );
+            }
+        }
+        assert!(
+            weight_cos_wy > weight_cos_no_wy + 0.10,
+            "WY+Leech2.5 weight cosine ({weight_cos_wy:.5}) should decisively crush plain Leech2.5 ({weight_cos_no_wy:.5}) on Hadamard-coherent outliers"
+        );
+
+        // End-to-end T5Encoder Leech quantization check
+        let cfg = T5Config {
+            vocab_size: 32,
+            d_model: 96,
+            d_ff: 192,
+            d_kv: 24,
+            num_heads: 4,
+            num_layers: 2,
+            relative_attention_num_buckets: 8,
+            relative_attention_max_distance: 16,
+            layer_norm_eps: 1e-6,
+            max_seq_len: 32,
+            relative_bias_per_layer: false,
+            dense_act: GeluKind::Tanh,
+        };
+        let mut enc = T5Encoder::from_config(cfg);
+        let w_scale = 1.0 / (96.0f32).sqrt();
+        for v in &mut enc.embed {
+            *v = next() * 2.0;
+        }
+        for blk in &mut enc.blocks {
+            for slice in [
+                &mut blk.attn.q.weight,
+                &mut blk.attn.k.weight,
+                &mut blk.attn.v.weight,
+                &mut blk.attn.o.weight,
+                &mut blk.ff.wi_0.weight,
+                &mut blk.ff.wi_1.weight,
+                &mut blk.ff.wo.weight,
+            ] {
+                for w in slice.iter_mut() {
+                    *w = next() * w_scale;
+                }
+            }
+        }
+        let tokens: Vec<u32> = (0..10).map(|i| (i % 32) as u32).collect();
+        let mem_before = enc.memory_bytes();
+        let out_ref = enc.forward(&tokens, None);
+
+        enc.quantize_to_leech(LeechBits::Bit2_5, 4);
+        assert!(enc.memory_bytes() * 5 < mem_before);
+        let out_leech = enc.forward(&tokens, None);
+        let cos = cosine_sim(&out_ref, &out_leech);
+        assert!(cos > 0.98, "T5Encoder Leech2.5+WY cosine too low: {cos:.5}");
     }
 }

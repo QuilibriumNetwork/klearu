@@ -347,6 +347,7 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         };
         let plan = vec![1_u32, 2, 3, 4];                  // 4 tokens
         let user = vec![10_u32, 11, 12, 13, 14, 15, 16, 17]; // 8 tokens
@@ -369,6 +370,7 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         };
         let plan = vec![1_u32; 10]; // longer than max_text_len
         let user = vec![5_u32];
@@ -387,6 +389,7 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         };
         let bad_plan = vec![cfg.vocab_text as u32 + 5];
         let ok_user = vec![5_u32];

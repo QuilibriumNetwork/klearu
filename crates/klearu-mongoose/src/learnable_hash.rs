@@ -1,18 +1,19 @@
 //! Learnable hash functions that implement `klearu_core`'s [`HashFamily`] trait,
-//! trained with triplet loss.
+//! trained with smooth triplet loss.
 //!
-//! The core idea of MONGOOSE is to replace the random projections used in
-//! SimHash with *trainable* projection matrices that are refined via a triplet
-//! objective.  Positive pairs (same semantic bucket) should hash together while
-//! negative pairs should hash apart.
+//! MONGOOSE replaces fixed random hyperplanes with trainable projection matrices
+//! refined via triplet loss using a smooth `tanh(beta * raw)` relaxation (avoiding
+//! dying hard STE gradients) and hard-triplet mining that pulls missed true
+//! neighbors together while pushing colliding distant items apart, per table.
 
-use klearu_core::hash::HashFamily;
+use std::collections::HashMap;
+
+use klearu_core::hash::{HashFamily, MAX_HASH_BITS};
 use klearu_core::tensor::SparseVector;
-use ndarray::{Array1, Array2};
+use ndarray::{Array2, ArrayView1};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rand_distr::{Distribution, Normal};
-use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // LearnableHashFamily trait
@@ -20,14 +21,14 @@ use std::collections::HashMap;
 
 /// Extension trait for hash families that support learning.
 pub trait LearnableHashFamily: HashFamily {
-    /// Update hash function parameters given triplet gradients.
+    /// Update hash function parameters given accumulated triplet gradients.
     fn update_params(&mut self, learning_rate: f64);
 
-    /// Compute and accumulate gradients from a triplet (anchor, positive, negative).
-    /// Positive should hash to same bucket as anchor, negative to different.
+    /// Compute and accumulate gradients from a triplet `(anchor, positive, negative)`
+    /// across all tables. Positive should hash close to anchor; negative far.
     fn triplet_gradient(&mut self, anchor: &[f32], positive: &[f32], negative: &[f32]);
 
-    /// Get current training loss estimate.
+    /// Get current training loss estimate (EMA preserved across `update_params` calls).
     fn current_loss(&self) -> f64;
 }
 
@@ -37,40 +38,56 @@ pub trait LearnableHashFamily: HashFamily {
 
 /// MONGOOSE learnable hash function.
 ///
-/// Uses trainable projection matrices instead of random hyperplanes.
-/// The projections are initialized randomly and then refined via triplet loss
-/// to improve hash quality.
+/// Uses trainable projection matrices `[k, input_dim]` per table refined via
+/// smooth `tanh(beta * raw)` triplet loss:
+///
+/// ```text
+/// h(x) = tanh(beta * W x)
+/// d_smooth(a, b) = 0.5 * sum_i (1 - h(a)_i * h(b)_i)
+/// L = max(0, d_smooth(a, p) - d_smooth(a, n) + margin)
+/// ```
+///
+/// with exact derivative `d/dx tanh(beta * x) = beta * (1 - tanh(beta * x)^2)`.
 pub struct MongooseHash {
-    /// Trainable projection matrices, one per table.
-    /// Shape per table: `[k, input_dim]`
+    /// Trainable projection matrices, one per table (`[k, input_dim]`).
     projections: Vec<Array2<f32>>,
-    /// Accumulated gradients for projections.
+    /// Accumulated gradients for projections (`[k, input_dim]`).
     grad_projections: Vec<Array2<f32>>,
-    /// Number of hash functions per table.
+    /// Per-table accumulated gradient counts since the last `update_params()`.
+    table_grad_counts: Vec<usize>,
+    /// Number of hash bits per table (`<= 64`).
     k: usize,
     /// Input dimension.
     input_dim: usize,
     /// Number of tables.
     num_tables: usize,
-    /// Running loss estimate (EMA).
+    /// Running loss estimate (EMA, preserved across `update_params()` calls).
     loss_ema: f64,
-    /// Number of gradient steps accumulated.
-    grad_count: usize,
-    /// Triplet margin for the loss.
+    /// Whether `loss_ema` has been initialized with at least one sample.
+    has_loss_ema: bool,
+    /// Triplet margin for the relaxed Hamming distance loss.
     margin: f32,
+    /// Sharpness `beta` of the smooth `tanh(beta * raw)` relaxation.
+    beta: f32,
 }
 
 impl MongooseHash {
     /// Create a new `MongooseHash` family.
     ///
-    /// # Arguments
-    /// * `input_dim` - Dimensionality of input vectors.
-    /// * `k` - Number of hash bits per table.
-    /// * `num_tables` - Number of hash tables (L).
-    /// * `seed` - RNG seed for reproducibility.
+    /// Safely guards `input_dim == 0` (no `1 / 0` normal-distribution panic)
+    /// and validates `k <= 64`.
     pub fn new(input_dim: usize, k: usize, num_tables: usize, seed: u64) -> Self {
+        assert!(
+            k <= MAX_HASH_BITS,
+            "MongooseHash: k ({k}) must be <= {MAX_HASH_BITS}"
+        );
+
         let mut rng = StdRng::seed_from_u64(seed);
-        let stddev = 1.0 / (input_dim as f64).sqrt();
+        let stddev = if input_dim > 0 {
+            1.0 / (input_dim as f64).sqrt()
+        } else {
+            1.0
+        };
         let normal = Normal::new(0.0, stddev).expect("invalid normal distribution params");
 
         let mut projections = Vec::with_capacity(num_tables);
@@ -80,48 +97,185 @@ impl MongooseHash {
             let data: Vec<f32> = (0..k * input_dim)
                 .map(|_| normal.sample(&mut rng) as f32)
                 .collect();
-            projections.push(
-                Array2::from_shape_vec((k, input_dim), data)
-                    .expect("shape mismatch building projection"),
-            );
+            let mut proj = Array2::from_shape_vec((k, input_dim), data)
+                .expect("shape mismatch building projection");
+            Self::normalize_rows(&mut proj);
+            projections.push(proj);
             grad_projections.push(Array2::zeros((k, input_dim)));
         }
 
         Self {
             projections,
             grad_projections,
+            table_grad_counts: vec![0; num_tables],
             k,
             input_dim,
             num_tables,
             loss_ema: 0.0,
-            grad_count: 0,
+            has_loss_ema: false,
             margin: 1.0,
+            beta: 2.0,
         }
     }
 
-    /// Compute the real-valued (pre-sign) projection for one table.
-    /// Returns an `Array1<f32>` of length `k`.
-    fn raw_projection(&self, input: &[f32], table: usize) -> Array1<f32> {
-        let input_arr = Array1::from_vec(input.to_vec());
-        self.projections[table].dot(&input_arr)
+    /// Set the triplet margin (must be non-negative).
+    pub fn with_margin(mut self, margin: f32) -> Self {
+        self.margin = margin.max(0.0);
+        self
     }
 
-    /// Convert raw projections into a binary hash code by taking the sign and
-    /// packing into a `u64`.
-    fn code_from_raw(raw: &Array1<f32>) -> u64 {
-        let mut hash = 0u64;
-        for (bit, &val) in raw.iter().enumerate() {
-            if val >= 0.0 {
-                hash |= 1u64 << bit;
-            }
-        }
-        hash
+    /// Set the smooth `tanh(beta * raw)` temperature/sharpness `beta > 0`.
+    pub fn with_beta(mut self, beta: f32) -> Self {
+        assert!(beta > 0.0 && beta.is_finite(), "beta must be finite and > 0");
+        self.beta = beta;
+        self
     }
 
-    /// Hamming distance between two codes, interpreted over `k` bits.
-    fn hamming(a: u64, b: u64, k: usize) -> u32 {
+    /// Current sharpness parameter `beta`.
+    pub fn beta(&self) -> f32 {
+        self.beta
+    }
+
+    /// Current triplet margin.
+    pub fn margin(&self) -> f32 {
+        self.margin
+    }
+
+    /// Hamming distance between two binary codes over `k` bits.
+    #[inline]
+    pub fn hamming(a: u64, b: u64, k: usize) -> u32 {
         let mask = if k >= 64 { u64::MAX } else { (1u64 << k) - 1 };
         ((a ^ b) & mask).count_ones()
+    }
+
+    /// Smooth triplet loss for a single table using `tanh(beta * raw)` relaxation.
+    pub fn smooth_triplet_loss_table(
+        &self,
+        table: usize,
+        anchor: &[f32],
+        positive: &[f32],
+        negative: &[f32],
+    ) -> f32 {
+        if self.input_dim == 0 || self.k == 0 || table >= self.num_tables {
+            return 0.0;
+        }
+        let a_view = ArrayView1::from(anchor);
+        let p_view = ArrayView1::from(positive);
+        let n_view = ArrayView1::from(negative);
+        let proj = &self.projections[table];
+
+        let mut dist_pos = 0.0f32;
+        let mut dist_neg = 0.0f32;
+        for bit in 0..self.k {
+            let row = proj.row(bit);
+            let ha = (self.beta * row.dot(&a_view)).tanh();
+            let hp = (self.beta * row.dot(&p_view)).tanh();
+            let hn = (self.beta * row.dot(&n_view)).tanh();
+            dist_pos += 0.5 * (1.0 - ha * hp);
+            dist_neg += 0.5 * (1.0 - ha * hn);
+        }
+        (dist_pos - dist_neg + self.margin).max(0.0)
+    }
+
+    /// Accumulate smooth `tanh(beta * raw)` triplet gradients for a single
+    /// `table` only, keeping different hash tables diverse!
+    ///
+    /// Returns the smooth triplet loss for this table.
+    pub fn triplet_gradient_table(
+        &mut self,
+        table: usize,
+        anchor: &[f32],
+        positive: &[f32],
+        negative: &[f32],
+    ) -> f64 {
+        if self.input_dim == 0 || self.k == 0 || table >= self.num_tables {
+            return 0.0;
+        }
+        let loss = self.accumulate_table_grad(table, anchor, positive, negative);
+        self.record_loss(loss);
+        loss
+    }
+
+    /// Core per-table smooth gradient accumulation without cloning input slices.
+    fn accumulate_table_grad(
+        &mut self,
+        table: usize,
+        anchor: &[f32],
+        positive: &[f32],
+        negative: &[f32],
+    ) -> f64 {
+        let a_view = ArrayView1::from(anchor);
+        let p_view = ArrayView1::from(positive);
+        let n_view = ArrayView1::from(negative);
+
+        let proj = &self.projections[table];
+        let beta = self.beta;
+
+        // Stack-allocated buffers since k <= 64 (zero heap allocations!).
+        let mut ha_buf = [0.0f32; MAX_HASH_BITS];
+        let mut hp_buf = [0.0f32; MAX_HASH_BITS];
+        let mut hn_buf = [0.0f32; MAX_HASH_BITS];
+
+        let mut dist_pos = 0.0f32;
+        let mut dist_neg = 0.0f32;
+
+        for bit in 0..self.k {
+            let row = proj.row(bit);
+            let ha = (beta * row.dot(&a_view)).tanh();
+            let hp = (beta * row.dot(&p_view)).tanh();
+            let hn = (beta * row.dot(&n_view)).tanh();
+            ha_buf[bit] = ha;
+            hp_buf[bit] = hp;
+            hn_buf[bit] = hn;
+            dist_pos += 0.5 * (1.0 - ha * hp);
+            dist_neg += 0.5 * (1.0 - ha * hn);
+        }
+
+        let loss = (dist_pos - dist_neg + self.margin).max(0.0);
+        self.table_grad_counts[table] += 1;
+
+        if loss <= 0.0 {
+            return 0.0;
+        }
+
+        // Exact analytical gradient of smooth relaxed triplet loss:
+        //   h_x = tanh(beta * (w . x)),  dh_x/d(w.x) = beta * (1 - h_x^2)
+        //   d(dist_pos)/dw = -0.5 * (ga * hp * a + ha * gp * p)
+        //   d(dist_neg)/dw = -0.5 * (ga * hn * a + ha * gn * n)
+        //   dL/dw = d(dist_pos)/dw - d(dist_neg)/dw
+        //         = -0.5 * ga * (hp - hn) * a - 0.5 * ha * gp * p + 0.5 * ha * gn * n
+        let grad_proj = &mut self.grad_projections[table];
+        for bit in 0..self.k {
+            let ha = ha_buf[bit];
+            let hp = hp_buf[bit];
+            let hn = hn_buf[bit];
+
+            let ga = beta * (1.0 - ha * ha);
+            let gp = beta * (1.0 - hp * hp);
+            let gn = beta * (1.0 - hn * hn);
+
+            let scale_a = -0.5 * ga * (hp - hn);
+            let scale_p = -0.5 * ha * gp;
+            let scale_n = 0.5 * ha * gn;
+
+            let mut grad_row = grad_proj.row_mut(bit);
+            for d in 0..self.input_dim {
+                grad_row[d] += scale_a * anchor[d] + scale_p * positive[d] + scale_n * negative[d];
+            }
+        }
+
+        loss as f64
+    }
+
+    #[inline]
+    fn record_loss(&mut self, sample_loss: f64) {
+        if !self.has_loss_ema {
+            self.loss_ema = sample_loss;
+            self.has_loss_ema = true;
+        } else {
+            const ALPHA: f64 = 0.1;
+            self.loss_ema = ALPHA * sample_loss + (1.0 - ALPHA) * self.loss_ema;
+        }
     }
 
     /// Normalize each row of a projection matrix to unit L2 norm.
@@ -131,7 +285,8 @@ impl MongooseHash {
             let mut row = proj.row_mut(r);
             let norm: f32 = row.iter().map(|x| x * x).sum::<f32>().sqrt();
             if norm > 1e-12 {
-                row.mapv_inplace(|x| x / norm);
+                let inv = 1.0 / norm;
+                row.mapv_inplace(|x| x * inv);
             }
         }
     }
@@ -144,22 +299,37 @@ impl MongooseHash {
 impl HashFamily for MongooseHash {
     fn hash_dense(&self, input: &[f32], table: usize) -> u64 {
         debug_assert_eq!(input.len(), self.input_dim);
-        let raw = self.raw_projection(input, table);
-        Self::code_from_raw(&raw)
+        if self.k == 0 || table >= self.num_tables {
+            return 0;
+        }
+        let input_view = ArrayView1::from(input);
+        let proj = &self.projections[table];
+        let mut hash = 0u64;
+        for bit in 0..self.k {
+            let dot = proj.row(bit).dot(&input_view);
+            if dot >= 0.0 {
+                hash |= 1u64 << bit;
+            }
+        }
+        hash
     }
 
     fn hash_sparse(&self, input: &SparseVector, table: usize) -> u64 {
-        // Iterate sparse entries against projection rows.
+        if self.k == 0 || table >= self.num_tables {
+            return 0;
+        }
         let proj = &self.projections[table];
-        let mut dots = vec![0.0f32; self.k];
+        let mut dots = [0.0f32; MAX_HASH_BITS];
         for (&idx, &val) in input.indices.iter().zip(input.values.iter()) {
             let col = idx as usize;
-            for row in 0..self.k {
-                dots[row] += proj[[row, col]] * val;
+            if col < self.input_dim {
+                for row in 0..self.k {
+                    dots[row] += proj[[row, col]] * val;
+                }
             }
         }
         let mut hash = 0u64;
-        for (bit, &dot) in dots.iter().enumerate() {
+        for (bit, &dot) in dots.iter().take(self.k).enumerate() {
             if dot >= 0.0 {
                 hash |= 1u64 << bit;
             }
@@ -185,135 +355,37 @@ impl HashFamily for MongooseHash {
 // ---------------------------------------------------------------------------
 
 impl LearnableHashFamily for MongooseHash {
-    fn triplet_gradient(
-        &mut self,
-        anchor: &[f32],
-        positive: &[f32],
-        negative: &[f32],
-    ) {
-        let anchor_arr = Array1::from_vec(anchor.to_vec());
-        let positive_arr = Array1::from_vec(positive.to_vec());
-        let negative_arr = Array1::from_vec(negative.to_vec());
-
+    fn triplet_gradient(&mut self, anchor: &[f32], positive: &[f32], negative: &[f32]) {
+        if self.input_dim == 0 || self.k == 0 || self.num_tables == 0 {
+            return;
+        }
         let mut total_loss = 0.0f64;
-
         for t in 0..self.num_tables {
-            let raw_a = self.projections[t].dot(&anchor_arr);
-            let raw_p = self.projections[t].dot(&positive_arr);
-            let raw_n = self.projections[t].dot(&negative_arr);
-
-            // Binary codes via sign
-            let code_a = Self::code_from_raw(&raw_a);
-            let code_p = Self::code_from_raw(&raw_p);
-            let code_n = Self::code_from_raw(&raw_n);
-
-            // Hamming distances
-            let dist_pos = Self::hamming(code_a, code_p, self.k) as f32;
-            let dist_neg = Self::hamming(code_a, code_n, self.k) as f32;
-
-            // Triplet loss: max(0, dist_pos - dist_neg + margin)
-            let loss = (dist_pos - dist_neg + self.margin).max(0.0);
-            total_loss += loss as f64;
-
-            if loss <= 0.0 {
-                // No gradient contribution from this table.
-                continue;
-            }
-
-            // Straight-through estimator: gradient of sign(x) ~ 1 if |x| < 1, else 0.
-            // We compute d(hamming)/d(projection) using the STE.
-            //
-            // hamming(a,p) = sum_bit [ sign(raw_a_bit) != sign(raw_p_bit) ]
-            //   = sum_bit 0.5 * (1 - sign(raw_a_bit) * sign(raw_p_bit))
-            //
-            // Gradient w.r.t. projection row_bit:
-            //   d(loss)/d(proj[bit]) = d(dist_pos)/d(proj[bit]) - d(dist_neg)/d(proj[bit])
-            //
-            // For the positive pair distance:
-            //   d(dist_pos)/d(proj[bit])
-            //     = -0.5 * STE(raw_a[bit]) * sign(raw_p[bit]) * anchor
-            //       -0.5 * sign(raw_a[bit]) * STE(raw_p[bit]) * positive
-            //
-            // For the negative pair distance:
-            //   d(dist_neg)/d(proj[bit])
-            //     = -0.5 * STE(raw_a[bit]) * sign(raw_n[bit]) * anchor
-            //       -0.5 * sign(raw_a[bit]) * STE(raw_n[bit]) * negative
-
-            for bit in 0..self.k {
-                let ra = raw_a[bit];
-                let rp = raw_p[bit];
-                let rn = raw_n[bit];
-
-                let sign_a = if ra >= 0.0 { 1.0f32 } else { -1.0 };
-                let sign_p = if rp >= 0.0 { 1.0f32 } else { -1.0 };
-                let sign_n = if rn >= 0.0 { 1.0f32 } else { -1.0 };
-
-                // STE mask: gradient passes through only when |pre-activation| < 1
-                let ste_a = if ra.abs() < 1.0 { 1.0f32 } else { 0.0 };
-                let ste_p = if rp.abs() < 1.0 { 1.0f32 } else { 0.0 };
-                let ste_n = if rn.abs() < 1.0 { 1.0f32 } else { 0.0 };
-
-                // Gradient of dist_pos w.r.t. projection row `bit`
-                // d(dist_pos)/d(proj[bit]) = -0.5 * (ste_a * sign_p * anchor + sign_a * ste_p * positive)
-                let d_pos_anchor_scale = -0.5 * ste_a * sign_p;
-                let d_pos_positive_scale = -0.5 * sign_a * ste_p;
-
-                // Gradient of dist_neg w.r.t. projection row `bit`
-                let d_neg_anchor_scale = -0.5 * ste_a * sign_n;
-                let d_neg_negative_scale = -0.5 * sign_a * ste_n;
-
-                // d(loss)/d(proj[bit]) = d(dist_pos)/d(proj[bit]) - d(dist_neg)/d(proj[bit])
-                // = (d_pos_anchor_scale - d_neg_anchor_scale) * anchor
-                //   + d_pos_positive_scale * positive
-                //   - d_neg_negative_scale * negative
-                let grad_anchor_scale = d_pos_anchor_scale - d_neg_anchor_scale;
-                let grad_positive_scale = d_pos_positive_scale;
-                let grad_negative_scale = -d_neg_negative_scale;
-
-                let mut grad_row = self.grad_projections[t].row_mut(bit);
-                for d in 0..self.input_dim {
-                    grad_row[d] += grad_anchor_scale * anchor_arr[d]
-                        + grad_positive_scale * positive_arr[d]
-                        + grad_negative_scale * negative_arr[d];
-                }
-            }
+            total_loss += self.accumulate_table_grad(t, anchor, positive, negative);
         }
-
-        // Update EMA of loss.
         let avg_loss = total_loss / self.num_tables as f64;
-        if self.grad_count == 0 {
-            self.loss_ema = avg_loss;
-        } else {
-            let alpha = 0.1;
-            self.loss_ema = alpha * avg_loss + (1.0 - alpha) * self.loss_ema;
-        }
-        self.grad_count += 1;
+        self.record_loss(avg_loss);
     }
 
     fn update_params(&mut self, learning_rate: f64) {
-        if self.grad_count == 0 {
-            return;
-        }
-
-        let scale = learning_rate as f32 / self.grad_count as f32;
-
         for t in 0..self.num_tables {
-            // Apply accumulated gradients: projection -= lr * grad / grad_count
+            let count = self.table_grad_counts[t];
+            if count == 0 {
+                continue;
+            }
+            let scale = learning_rate as f32 / count as f32;
             let grad = &self.grad_projections[t];
+            let proj = &mut self.projections[t];
             for r in 0..self.k {
                 for c in 0..self.input_dim {
-                    self.projections[t][[r, c]] -= scale * grad[[r, c]];
+                    proj[[r, c]] -= scale * grad[[r, c]];
                 }
             }
-
-            // Zero gradients.
             self.grad_projections[t].fill(0.0);
-
-            // Normalize projection rows to unit norm (prevents explosion).
             Self::normalize_rows(&mut self.projections[t]);
+            self.table_grad_counts[t] = 0;
         }
-
-        self.grad_count = 0;
+        // Note: `loss_ema` and `has_loss_ema` are intentionally preserved across updates!
     }
 
     fn current_loss(&self) -> f64 {
@@ -325,22 +397,42 @@ impl LearnableHashFamily for MongooseHash {
 // TripletMiner
 // ---------------------------------------------------------------------------
 
-/// Triplet mining utilities for selecting informative training examples.
+/// Hard triplet miner for learnable LSH.
+///
+/// Mines informative, margin-violating triplets **per table**:
+/// - **True positive**: highest cosine-similarity true neighbor of the anchor,
+///   prioritizing **false negatives** (true neighbors currently hashing to a
+///   *different* bucket / large Hamming distance).
+/// - **Hard negative**: lowest cosine-similarity (distant) item that
+///   **erroneously collided in the same bucket** (or within the Hamming margin
+///   `hamming(a, p) + margin > hamming(a, n)`), guaranteeing non-zero triplet
+///   gradients that pull true neighbors together and push colliding impostors
+///   apart.
 pub struct TripletMiner {
     margin: f32,
 }
 
 impl TripletMiner {
-    /// Create a new `TripletMiner` with the given margin.
+    /// Create a new `TripletMiner` with the given Hamming margin.
     pub fn new(margin: f32) -> Self {
-        Self { margin }
+        Self {
+            margin: margin.max(0.0),
+        }
     }
 
-    /// Given a set of `(neuron_id, weights)` pairs and their current hash
-    /// codes, mine hard triplets: find anchor-positive pairs in the same
-    /// bucket and anchor-negative pairs from different buckets.
+    /// Configured Hamming margin.
+    pub fn margin(&self) -> f32 {
+        self.margin
+    }
+
+    /// Mine informative hard triplets for a specific `table`.
     ///
-    /// Returns indices into `neurons` as `(anchor, positive, negative)` tuples.
+    /// Returns `(anchor_idx, positive_idx, negative_idx)` tuples into `neurons`
+    /// where `sim(a, p) > sim(a, n)` and `hamming(a, p) + margin > hamming(a, n)`.
+    ///
+    /// Uses single-pass hashing (no redundant re-hashing) and bounded neighbor
+    /// scanning (never `O(N^3 D)`). Anchor iteration order is seeded by `table`
+    /// so different tables mine diverse triplets.
     pub fn mine_triplets(
         &self,
         neurons: &[(u32, Vec<f32>)],
@@ -348,79 +440,177 @@ impl TripletMiner {
         table: usize,
         max_triplets: usize,
     ) -> Vec<(usize, usize, usize)> {
-        // Group neurons by hash code.
-        let mut bucket_map: HashMap<u64, Vec<usize>> = HashMap::new();
+        let n = neurons.len();
+        if n < 3 || max_triplets == 0 {
+            return Vec::new();
+        }
 
-        for (i, (_, weights)) in neurons.iter().enumerate() {
-            let code = hash_fn.hash_dense(weights, table);
+        let k = hash_fn.k();
+
+        // 1. Hash every neuron ONCE for this table and group into buckets.
+        let mut codes = Vec::with_capacity(n);
+        let mut bucket_map: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, (_, w)) in neurons.iter().enumerate() {
+            let code = hash_fn.hash_dense(w, table);
+            codes.push(code);
             bucket_map.entry(code).or_default().push(i);
         }
 
-        // Collect buckets with > 1 element (we need at least a pair for anchor-positive).
-        let multi_buckets: Vec<&Vec<usize>> =
-            bucket_map.values().filter(|v| v.len() > 1).collect();
+        // 2. Precompute L2 norms ONCE for fast cosine similarity.
+        let norms: Vec<f32> = neurons
+            .iter()
+            .map(|(_, w)| w.iter().map(|x| x * x).sum::<f32>().sqrt())
+            .collect();
 
-        // Collect all bucket values for finding negatives.
-        let all_buckets: Vec<(u64, &Vec<usize>)> =
-            bucket_map.iter().map(|(&k, v)| (k, v)).collect();
+        // 3. Permute anchor order deterministically per table for table diversity.
+        let mut anchors: Vec<usize> = (0..n).collect();
+        shuffle_with_seed(
+            &mut anchors,
+            0x9E37_79B9_7F4A_7C15u64 ^ ((table as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+        );
 
-        let mut triplets = Vec::new();
+        // Cap candidate pool for very large N so mining stays fast (never O(N^3 D)).
+        const MAX_POOL: usize = 256;
+        let pool_indices: Vec<usize> = if n <= MAX_POOL {
+            (0..n).collect()
+        } else {
+            anchors[..MAX_POOL].to_vec()
+        };
 
-        'outer: for bucket in &multi_buckets {
+        let mut triplets = Vec::with_capacity(max_triplets.min(n));
+        let top_pos_window = (pool_indices.len() / 8).clamp(1, 8);
+
+        for &a in &anchors {
             if triplets.len() >= max_triplets {
                 break;
             }
+            let code_a = codes[a];
 
-            // Hash code for this bucket (all members share it).
-            let bucket_code = hash_fn.hash_dense(&neurons[bucket[0]].1, table);
+            // Compute cosine similarity from anchor `a` to pool candidates.
+            let mut sims: Vec<(usize, f32)> = Vec::with_capacity(pool_indices.len());
+            for &j in &pool_indices {
+                if j == a {
+                    continue;
+                }
+                let s = cosine_sim(&neurons[a].1, norms[a], &neurons[j].1, norms[j]);
+                sims.push((j, s));
+            }
+            if sims.len() < 2 {
+                continue;
+            }
 
-            for i in 0..bucket.len() {
-                for j in (i + 1)..bucket.len() {
-                    if triplets.len() >= max_triplets {
-                        break 'outer;
+            // Sort descending by true cosine similarity.
+            sims.sort_by(|x, y| {
+                y.1.partial_cmp(&x.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| x.0.cmp(&y.0))
+            });
+
+            // Mine true positive `p`: among the top true nearest neighbors, pick the
+            // hardest false negative (largest Hamming distance / different bucket).
+            let pos_candidates = &sims[..top_pos_window.min(sims.len())];
+            let (pos_idx, pos_sim) = pos_candidates
+                .iter()
+                .copied()
+                .max_by(|&(i1, s1), &(i2, s2)| {
+                    let h1 = MongooseHash::hamming(code_a, codes[i1], k);
+                    let h2 = MongooseHash::hamming(code_a, codes[i2], k);
+                    h1.cmp(&h2)
+                        .then_with(|| s1.partial_cmp(&s2).unwrap_or(std::cmp::Ordering::Equal))
+                })
+                .unwrap();
+            let dist_pos = MongooseHash::hamming(code_a, codes[pos_idx], k) as f32;
+
+            // Mine hard negative `n`:
+            // Priority 1: distant item (`sim < pos_sim`) that erroneously COLLIDED
+            // in the SAME bucket as `a` (hamming == 0).
+            let mut best_neg: Option<(usize, u32, f32)> = None; // (idx, hamming, sim)
+            if let Some(same_bucket) = bucket_map.get(&code_a) {
+                for &j in same_bucket.iter().take(MAX_POOL) {
+                    if j == a || j == pos_idx {
+                        continue;
                     }
-
-                    let anchor_idx = bucket[i];
-                    let pos_idx = bucket[j];
-
-                    // Find a negative: pick from a different bucket.
-                    // For hard negatives, prefer the closest by L2 distance.
-                    let mut best_neg: Option<usize> = None;
-                    let mut best_dist = f32::MAX;
-
-                    for &(code, other_bucket) in &all_buckets {
-                        if code == bucket_code {
-                            continue;
+                    let sim_j = cosine_sim(&neurons[a].1, norms[a], &neurons[j].1, norms[j]);
+                    if sim_j < pos_sim - 1e-6 && dist_pos + self.margin > 0.0 {
+                        let replace = match best_neg {
+                            None => true,
+                            Some((_, _, cur_sim)) => sim_j < cur_sim,
+                        };
+                        if replace {
+                            best_neg = Some((j, 0, sim_j));
                         }
-                        for &neg_idx in other_bucket {
-                            let dist = l2_distance(
-                                &neurons[anchor_idx].1,
-                                &neurons[neg_idx].1,
-                            );
-                            if dist < best_dist {
-                                best_dist = dist;
-                                best_neg = Some(neg_idx);
-                            }
-                        }
-                    }
-
-                    if let Some(neg_idx) = best_neg {
-                        triplets.push((anchor_idx, pos_idx, neg_idx));
                     }
                 }
+            }
+
+            // Priority 2: if no colliding impostor in the same bucket, find a distant
+            // item (`sim < pos_sim`) whose Hamming distance violates `dist_pos + margin > dist_neg`,
+            // preferring smallest Hamming distance and lowest cosine similarity.
+            if best_neg.is_none() {
+                for &(j, sim_j) in sims.iter().rev() {
+                    if j == pos_idx || sim_j >= pos_sim - 1e-6 {
+                        continue;
+                    }
+                    let h_neg = MongooseHash::hamming(code_a, codes[j], k);
+                    if dist_pos - (h_neg as f32) + self.margin > 0.0 {
+                        let replace = match best_neg {
+                            None => true,
+                            Some((_, cur_h, cur_sim)) => {
+                                h_neg < cur_h || (h_neg == cur_h && sim_j < cur_sim)
+                            }
+                        };
+                        if replace {
+                            best_neg = Some((j, h_neg, sim_j));
+                        }
+                    }
+                }
+            }
+
+            if let Some((neg_idx, _, _)) = best_neg {
+                triplets.push((a, pos_idx, neg_idx));
             }
         }
 
         triplets
     }
+
+    /// Mine hard triplets independently for every table `0..hash_fn.num_tables()`.
+    pub fn mine_triplets_per_table(
+        &self,
+        neurons: &[(u32, Vec<f32>)],
+        hash_fn: &dyn HashFamily,
+        max_triplets_per_table: usize,
+    ) -> Vec<Vec<(usize, usize, usize)>> {
+        (0..hash_fn.num_tables())
+            .map(|t| self.mine_triplets(neurons, hash_fn, t, max_triplets_per_table))
+            .collect()
+    }
 }
 
-/// Squared L2 distance between two vectors.
-fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum()
+#[inline]
+fn cosine_sim(a: &[f32], norm_a: f32, b: &[f32], norm_b: f32) -> f32 {
+    let denom = norm_a * norm_b;
+    if denom <= 1e-12 {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    dot / denom
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn shuffle_with_seed(slice: &mut [usize], mut state: u64) {
+    for i in (1..slice.len()).rev() {
+        state = splitmix64(state);
+        let j = (state as usize) % (i + 1);
+        slice.swap(i, j);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -443,19 +633,13 @@ mod tests {
         (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect()
     }
 
-    // -- Determinism --------------------------------------------------------
-
     #[test]
     fn deterministic_with_same_seed() {
         let v = random_dense(99, DIM);
         let h1 = MongooseHash::new(DIM, K, L, SEED);
         let h2 = MongooseHash::new(DIM, K, L, SEED);
         for t in 0..L {
-            assert_eq!(
-                h1.hash_dense(&v, t),
-                h2.hash_dense(&v, t),
-                "table {t}: non-deterministic"
-            );
+            assert_eq!(h1.hash_dense(&v, t), h2.hash_dense(&v, t));
         }
     }
 
@@ -464,11 +648,17 @@ mod tests {
         let v = random_dense(99, DIM);
         let h1 = MongooseHash::new(DIM, K, L, SEED);
         let h2 = MongooseHash::new(DIM, K, L, SEED + 1);
-        let any_differ = (0..L).any(|t| h1.hash_dense(&v, t) != h2.hash_dense(&v, t));
-        assert!(any_differ, "different seeds should give different hashes");
+        assert!((0..L).any(|t| h1.hash_dense(&v, t) != h2.hash_dense(&v, t)));
     }
 
-    // -- Dense/Sparse agreement --------------------------------------------
+    #[test]
+    fn input_dim_zero_guarded() {
+        let mut h = MongooseHash::new(0, 4, 2, SEED);
+        assert_eq!(h.hash_dense(&[], 0), (1u64 << 4) - 1);
+        h.triplet_gradient(&[], &[], &[]);
+        h.update_params(0.01);
+        assert_eq!(h.current_loss(), 0.0);
+    }
 
     #[test]
     fn dense_sparse_agree() {
@@ -476,9 +666,7 @@ mod tests {
         let dense = random_dense(101, DIM);
         let sparse = SparseVector::from_dense(&dense);
         for t in 0..L {
-            let hd = h.hash_dense(&dense, t);
-            let hs = h.hash_sparse(&sparse, t);
-            assert_eq!(hd, hs, "table {t}: dense hash {hd} != sparse hash {hs}");
+            assert_eq!(h.hash_dense(&dense, t), h.hash_sparse(&sparse, t));
         }
     }
 
@@ -491,13 +679,9 @@ mod tests {
         dense[25] = 2.0;
         let sparse = SparseVector::from_dense(&dense);
         for t in 0..L {
-            let hd = h.hash_dense(&dense, t);
-            let hs = h.hash_sparse(&sparse, t);
-            assert_eq!(hd, hs, "table {t}: dense {hd} != sparse {hs}");
+            assert_eq!(h.hash_dense(&dense, t), h.hash_sparse(&sparse, t));
         }
     }
-
-    // -- Hash range ---------------------------------------------------------
 
     #[test]
     fn hash_in_range() {
@@ -505,172 +689,184 @@ mod tests {
         let v = random_dense(100, DIM);
         let max = 1u64 << K;
         for t in 0..L {
-            let hv = h.hash_dense(&v, t);
-            assert!(hv < max, "table {t}: hash {hv} >= {max}");
+            assert!(h.hash_dense(&v, t) < max);
         }
     }
 
-    // -- Triplet training improves collision rates --------------------------
+    #[test]
+    fn smooth_tanh_gradient_matches_finite_difference() {
+        // Verify exact analytical gradient of smooth tanh(beta * raw) triplet loss
+        // including for large-magnitude inputs where old hard STE (|raw| < 1) died!
+        let dim = 8;
+        let k = 4;
+        let mut h = MongooseHash::new(dim, k, 1, 123).with_beta(1.5).with_margin(2.0);
+
+        let anchor = vec![1.5, -1.2, 0.8, 0.4, -0.9, 1.1, -0.3, 0.7];
+        let positive = vec![1.2, -1.0, 0.7, 0.5, -0.7, 0.9, -0.4, 0.6];
+        let negative = vec![1.1, -0.9, 0.6, 0.3, -0.6, 0.8, -0.2, 0.5];
+
+        let loss = h.triplet_gradient_table(0, &anchor, &positive, &negative);
+        assert!(loss > 0.0, "expected active smooth triplet loss, got {loss}");
+
+        let grad_snapshot = h.grad_projections[0].clone();
+        let eps = 1e-3f32;
+        let mut any_nonzero = false;
+
+        for r in 0..k {
+            for c in 0..dim {
+                let orig = h.projections[0][[r, c]];
+                h.projections[0][[r, c]] = orig + eps;
+                let lp = h.smooth_triplet_loss_table(0, &anchor, &positive, &negative);
+                h.projections[0][[r, c]] = orig - eps;
+                let lm = h.smooth_triplet_loss_table(0, &anchor, &positive, &negative);
+                h.projections[0][[r, c]] = orig;
+
+                let num = (lp - lm) / (2.0 * eps);
+                let anal = grad_snapshot[[r, c]];
+                if anal.abs() > 1e-4 {
+                    any_nonzero = true;
+                }
+                assert!(
+                    (anal - num).abs() < 2e-3,
+                    "proj[{r},{c}]: analytical={anal} vs numeric={num}"
+                );
+            }
+        }
+        assert!(any_nonzero, "smooth tanh gradient should be non-zero");
+    }
 
     #[test]
-    fn triplet_training_improves_collision() {
-        // Create anchor, positive (close to anchor), and negative (far from anchor).
+    fn loss_ema_preserved_across_update_params() {
+        let mut h = MongooseHash::new(8, 4, 2, 42).with_margin(2.0);
+        let a = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let p = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let n = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; // deliberately high loss
+
+        h.triplet_gradient(&a, &p, &n);
+        let loss1 = h.current_loss();
+        assert!(loss1 > 0.5);
+        h.update_params(0.001);
+
+        // Next triplet has 0 loss (identical positive, opposite negative).
+        let p_easy = a.clone();
+        let n_easy = vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        h.triplet_gradient(&a, &p_easy, &n_easy);
+        let loss2 = h.current_loss();
+
+        // If loss_ema was wiped on update_params(), loss2 would drop straight to ~0.
+        // Preserving EMA means loss2 = 0.9 * loss1 + 0.1 * easy_loss > 0.5 * loss1!
+        assert!(
+            loss2 > 0.5 * loss1,
+            "loss_ema was wiped across update_params(): loss1={loss1}, loss2={loss2}"
+        );
+    }
+
+    #[test]
+    fn triplet_training_reduces_loss_and_improves_separation() {
         let mut rng = StdRng::seed_from_u64(777);
         let dim = 16;
         let k = 6;
         let num_tables = 8;
 
         let anchor: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
-
-        // Positive: small perturbation of anchor.
         let positive: Vec<f32> = anchor
             .iter()
-            .map(|&x| x + rng.gen_range(-0.05..0.05))
+            .map(|&x| x + rng.gen_range(-0.1..0.1))
+            .collect();
+        let negative: Vec<f32> = anchor
+            .iter()
+            .map(|&x| -x + rng.gen_range(-0.3..0.3))
             .collect();
 
-        // Negative: independent random vector.
-        let negative: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let mut h = MongooseHash::new(dim, k, num_tables, 12345).with_margin(2.0);
 
-        let mut h = MongooseHash::new(dim, k, num_tables, 12345);
+        let initial_smooth: f32 = (0..num_tables)
+            .map(|t| h.smooth_triplet_loss_table(t, &anchor, &positive, &negative))
+            .sum::<f32>()
+            / num_tables as f32;
 
-        // Measure pre-training collision rate.
-        let collision_rate_before = collision_rate(&h, &anchor, &positive, &negative);
-
-        // Train with many triplet steps.
-        for _ in 0..200 {
+        for _ in 0..100 {
             h.triplet_gradient(&anchor, &positive, &negative);
-            h.update_params(0.01);
+            h.update_params(0.05);
         }
 
-        // Measure post-training collision rate.
-        let collision_rate_after = collision_rate(&h, &anchor, &positive, &negative);
+        let final_smooth: f32 = (0..num_tables)
+            .map(|t| h.smooth_triplet_loss_table(t, &anchor, &positive, &negative))
+            .sum::<f32>()
+            / num_tables as f32;
 
-        // After training, anchor-positive should collide more often (lower hamming)
-        // and anchor-negative should collide less often (higher hamming).
-        // The ratio (pos_hamming / neg_hamming) should decrease.
         assert!(
-            collision_rate_after <= collision_rate_before + 0.01, // allow tiny tolerance
-            "Training should improve (or at least not worsen) collision quality: \
-             before={collision_rate_before:.4}, after={collision_rate_after:.4}"
+            final_smooth < initial_smooth,
+            "smooth triplet loss must decrease: initial={initial_smooth:.4}, final={final_smooth:.4}"
         );
     }
 
-    /// Compute a collision quality metric: avg(hamming(anchor, positive)) / avg(hamming(anchor, negative)).
-    /// Lower is better (positive pair closer, negative pair farther).
-    fn collision_rate(h: &MongooseHash, anchor: &[f32], positive: &[f32], negative: &[f32]) -> f64 {
-        let mut sum_pos = 0u32;
-        let mut sum_neg = 0u32;
-        for t in 0..h.num_tables() {
-            let ha = h.hash_dense(anchor, t);
-            let hp = h.hash_dense(positive, t);
-            let hn = h.hash_dense(negative, t);
-            sum_pos += MongooseHash::hamming(ha, hp, h.k());
-            sum_neg += MongooseHash::hamming(ha, hn, h.k());
-        }
-        if sum_neg == 0 {
-            return 0.0;
-        }
-        sum_pos as f64 / sum_neg as f64
-    }
-
     #[test]
-    fn loss_decreases_with_training() {
+    fn triplet_miner_mines_true_positives_and_hard_colliding_negatives() {
+        // Construct two well-separated clusters and a coarse hash (k=1) so distant
+        // items collide in the same bucket while true neighbors may split.
         let dim = 16;
-        let k = 6;
-        let num_tables = 4;
-
-        let mut rng = StdRng::seed_from_u64(888);
-        let anchor: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
-        let positive: Vec<f32> = anchor
-            .iter()
-            .map(|&x| x + rng.gen_range(-0.05..0.05))
-            .collect();
-        let negative: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
-
-        let mut h = MongooseHash::new(dim, k, num_tables, 555);
-
-        // Warm up loss EMA.
-        for _ in 0..10 {
-            h.triplet_gradient(&anchor, &positive, &negative);
-        }
-        h.update_params(0.01);
-        let initial_loss = h.current_loss();
-
-        // Train more.
-        for _ in 0..200 {
-            h.triplet_gradient(&anchor, &positive, &negative);
-            h.update_params(0.01);
-        }
-        let final_loss = h.current_loss();
-
-        assert!(
-            final_loss <= initial_loss + 0.1,
-            "Loss should generally decrease: initial={initial_loss:.4}, final={final_loss:.4}"
-        );
-    }
-
-    // -- TripletMiner -------------------------------------------------------
-
-    #[test]
-    fn triplet_miner_produces_valid_triplets() {
-        let dim = 16;
-        let k = 4;
-        let num_tables = 2;
-        let h = MongooseHash::new(dim, k, num_tables, 42);
-
-        // Create neurons that will likely share buckets (identical or near-identical).
+        let k = 2;
+        let h = MongooseHash::new(dim, k, 4, 42);
         let mut rng = StdRng::seed_from_u64(999);
-        let base: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
 
         let mut neurons: Vec<(u32, Vec<f32>)> = Vec::new();
-
-        // First group: near-copies of base (should hash together with k=4).
-        for i in 0..5 {
-            let weights: Vec<f32> = base
-                .iter()
-                .map(|&x| x + rng.gen_range(-0.001..0.001))
-                .collect();
-            neurons.push((i, weights));
-        }
-
-        // Second group: random vectors (should hash differently).
-        for i in 5..10 {
-            let weights: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
-            neurons.push((i, weights));
+        for cluster in 0..4 {
+            let mut center = vec![0.0f32; dim];
+            center[cluster * 4] = 1.0;
+            center[cluster * 4 + 1] = 1.0;
+            for j in 0..4 {
+                let w: Vec<f32> = center
+                    .iter()
+                    .map(|&x| x + rng.gen_range(-0.05..0.05))
+                    .collect();
+                neurons.push(((cluster * 4 + j) as u32, w));
+            }
         }
 
         let miner = TripletMiner::new(1.0);
-        let triplets = miner.mine_triplets(&neurons, &h, 0, 100);
+        let triplets = miner.mine_triplets(&neurons, &h, 0, 50);
+        assert!(!triplets.is_empty(), "should mine hard triplets");
 
-        // Verify all triplet indices are valid.
+        // Every mined triplet MUST have true similarity(a, p) > similarity(a, n)
+        // AND violate the Hamming margin so it yields non-zero gradient!
+        let mut h_train = MongooseHash::new(dim, k, 4, 42).with_margin(1.0);
+        let mut total_loss = 0.0;
         for &(a, p, n) in &triplets {
-            assert!(a < neurons.len(), "anchor index out of bounds");
-            assert!(p < neurons.len(), "positive index out of bounds");
-            assert!(n < neurons.len(), "negative index out of bounds");
-            assert_ne!(a, p, "anchor and positive should be different neurons");
-
-            // Anchor and positive should be in the same bucket.
-            let code_a = h.hash_dense(&neurons[a].1, 0);
-            let code_p = h.hash_dense(&neurons[p].1, 0);
-            assert_eq!(
-                code_a, code_p,
-                "anchor and positive should share bucket"
+            assert_ne!(a, p);
+            assert_ne!(a, n);
+            assert_ne!(p, n);
+            let na = neurons[a].1.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let np = neurons[p].1.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nn = neurons[n].1.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let sim_ap = cosine_sim(&neurons[a].1, na, &neurons[p].1, np);
+            let sim_an = cosine_sim(&neurons[a].1, na, &neurons[n].1, nn);
+            assert!(
+                sim_ap > sim_an,
+                "positive must be strictly closer than negative: sim_ap={sim_ap:.3} vs sim_an={sim_an:.3}"
             );
 
-            // Negative should be in a different bucket.
-            let code_n = h.hash_dense(&neurons[n].1, 0);
-            assert_ne!(
-                code_a, code_n,
-                "negative should be in a different bucket"
+            let ca = h.hash_dense(&neurons[a].1, 0);
+            let cp = h.hash_dense(&neurons[p].1, 0);
+            let cn = h.hash_dense(&neurons[n].1, 0);
+            let dp = MongooseHash::hamming(ca, cp, k) as f32;
+            let dn = MongooseHash::hamming(ca, cn, k) as f32;
+            assert!(
+                dp - dn + miner.margin() > 0.0,
+                "mined triplet must violate margin: dp={dp}, dn={dn}, margin={}",
+                miner.margin()
             );
+
+            total_loss += h_train.triplet_gradient_table(0, &neurons[a].1, &neurons[p].1, &neurons[n].1);
         }
+        assert!(total_loss > 0.0, "mined triplets must produce positive gradient signal");
     }
 
     #[test]
-    fn triplet_miner_respects_max_triplets() {
+    fn triplet_miner_respects_max_triplets_and_diversifies_tables() {
         let dim = 8;
-        let k = 2; // Very few bits => lots of collisions => lots of potential triplets.
-        let num_tables = 1;
+        let k = 2;
+        let num_tables = 4;
         let h = MongooseHash::new(dim, k, num_tables, 42);
 
         let mut rng = StdRng::seed_from_u64(123);
@@ -682,43 +878,14 @@ mod tests {
             .collect();
 
         let miner = TripletMiner::new(1.0);
-        let triplets = miner.mine_triplets(&neurons, &h, 0, 5);
-        assert!(
-            triplets.len() <= 5,
-            "should respect max_triplets: got {}",
-            triplets.len()
-        );
+        let per_table = miner.mine_triplets_per_table(&neurons, &h, 5);
+        assert_eq!(per_table.len(), num_tables);
+        for t_trips in &per_table {
+            assert!(t_trips.len() <= 5);
+        }
+        // Different tables should mine different anchor/triplet lists.
+        assert_ne!(per_table[0], per_table[1]);
     }
-
-    #[test]
-    fn triplet_miner_empty_when_no_collisions() {
-        // With high K and random vectors, buckets should each have at most 1 neuron
-        // (very low collision probability).
-        let dim = 32;
-        let k = 16;
-        let num_tables = 1;
-        let h = MongooseHash::new(dim, k, num_tables, 42);
-
-        let mut rng = StdRng::seed_from_u64(456);
-        let neurons: Vec<(u32, Vec<f32>)> = (0..4)
-            .map(|i| {
-                let w: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
-                (i as u32, w)
-            })
-            .collect();
-
-        let miner = TripletMiner::new(1.0);
-        let triplets = miner.mine_triplets(&neurons, &h, 0, 100);
-        // With 4 random vectors and k=16, collisions are extremely unlikely.
-        // This test is probabilistic but the chance of failure is negligible.
-        assert!(
-            triplets.is_empty(),
-            "with k=16 and only 4 random vectors, no collisions expected, got {} triplets",
-            triplets.len()
-        );
-    }
-
-    // -- Hamming helper -----------------------------------------------------
 
     #[test]
     fn hamming_distance_basic() {
@@ -727,8 +894,6 @@ mod tests {
         assert_eq!(MongooseHash::hamming(0b1010, 0b0101, 4), 4);
         assert_eq!(MongooseHash::hamming(0b1100, 0b1010, 4), 2);
     }
-
-    // -- Update with no gradients is a no-op --------------------------------
 
     #[test]
     fn update_with_no_gradients_is_noop() {
@@ -742,12 +907,8 @@ mod tests {
         }
     }
 
-    // -- Zero vector --------------------------------------------------------
-
     #[test]
     fn zero_vector_hashes_all_ones() {
-        // With projection * 0 = 0 for every row, all dots are 0.0,
-        // sign >= 0 => all bits set.
         let h = MongooseHash::new(DIM, K, L, SEED);
         let v = vec![0.0f32; DIM];
         let expected = (1u64 << K) - 1;

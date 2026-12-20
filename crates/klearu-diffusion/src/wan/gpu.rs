@@ -21,10 +21,12 @@ use crate::metal_backend::{
     flash_attention_best_f16_gpu, flush, gate_rows_add_f16_gpu, gelu_f16_gpu, layer_norm_f16_gpu,
     layer_norm_f16_gpu_out, layer_norm_modulate_f16_gpu_out, permute_hl_to_lh_f16_gpu,
     permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_pairs_f16_gpu, scoped_f32_sgemm,
-    scoped_sgemm_half_io, sgemm_f16_a_btrans_buf, sgemm_f16_buf, split_3_f16_gpu,
-    transpose_outer_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer, GpuDtype, GpuTensor,
-    ModLayout,
+    scoped_sgemm_half_io, sgemm_f16_a_btrans_buf, sgemm_f16_buf, sgemm_quant_epilogue_gpu,
+    split_3_f16_gpu, transpose_outer_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer,
+    GpuDtype, GpuQuantWeight, GpuTensor, ModLayout,
 };
+use crate::temporal_cache::{extrapolate_f32, TaylorOrder};
+use crate::weight::quant::WeightQuant;
 
 use super::config::WanDitConfig;
 use super::model::{
@@ -33,9 +35,11 @@ use super::model::{
 use super::rope::RopeTables;
 use crate::Result;
 
-/// Linear layer with its weight resident on the GPU as bf16.
+/// Linear layer with its weight resident on the GPU as dense half/bf16 or quantized
+/// (`Q8_0` / `Q4_0` / `SvdQ4_0` via `KLEARU_WEIGHT_QUANT`).
 pub struct GpuLinear {
-    pub weight: Buffer,
+    pub weight: Option<Buffer>,
+    pub quant_weight: Option<GpuQuantWeight>,
     pub bias: Option<Buffer>,
     pub in_f: usize,
     pub out_f: usize,
@@ -45,35 +49,61 @@ pub struct GpuLinear {
 
 impl GpuLinear {
     fn from_cpu(l: &Linear, tag: &'static str) -> Self {
-        Self {
-            weight: transpose_weight(&l.weight, l.out_features, l.in_features),
-            bias: l.bias.as_ref().map(|b| upload_dit_weight(b)),
-            in_f: l.in_features,
-            out_f: l.out_features,
-            tag,
+        let q = WeightQuant::from_env();
+        let use_quant = !dit_uses_half()
+            && tag != "patch"
+            && tag != "proj_out"
+            && q.applies_to(l.out_features, l.in_features);
+        if use_quant {
+            Self {
+                weight: None,
+                quant_weight: Some(GpuQuantWeight::from_f32(
+                    &l.weight,
+                    l.out_features,
+                    l.in_features,
+                    q,
+                )),
+                bias: l.bias.as_ref().map(|b| upload_dit_weight(b)),
+                in_f: l.in_features,
+                out_f: l.out_features,
+                tag,
+            }
+        } else {
+            Self {
+                weight: Some(transpose_weight(&l.weight, l.out_features, l.in_features)),
+                quant_weight: None,
+                bias: l.bias.as_ref().map(|b| upload_dit_weight(b)),
+                in_f: l.in_features,
+                out_f: l.out_features,
+                tag,
+            }
         }
     }
 
-    /// Load straight from the checkpoint into GPU bf16, with no f32
-    /// intermediate. For a bf16-native tensor this is mmap -> memcpy -> GPU;
-    /// the `Linear` + `from_cpu` route materialises the full f32 weight first,
-    /// which for the 5B DiT is ~20 GB of host memory that is then thrown away.
+    /// Load straight from the checkpoint into GPU half/bf16 or quantized (`KLEARU_WEIGHT_QUANT`),
+    /// with no f32 intermediate for dense/Q8/Q4 paths.
     fn load(
         comp: &ComponentTensors, p: &str, in_f: usize, out_f: usize, tag: &'static str,
     ) -> Result<Self> {
         let w = comp.get_bf16(&format!("{p}.weight"))?;
-        let weight = transpose_weight_bf16(&w, out_f, in_f);
+        let q = WeightQuant::from_env();
+        let use_quant =
+            !dit_uses_half() && tag != "patch" && tag != "proj_out" && q.applies_to(out_f, in_f);
+        let (weight, quant_weight) = if use_quant {
+            (None, Some(GpuQuantWeight::from_bf16_bytes(&w, out_f, in_f, q)))
+        } else {
+            (Some(transpose_weight_bf16(&w, out_f, in_f)), None)
+        };
         drop(w);
         let bias = {
             let b = comp.get_bf16(&format!("{p}.bias"))?;
             Some(upload_dit_bf16_bytes(&b))
         };
-        Ok(Self { weight, bias, in_f, out_f, tag })
+        Ok(Self { weight, quant_weight, bias, in_f, out_f, tag })
     }
 
     /// Fuse three CPU `Linear` layers sharing the same input width into a single
-    /// `[out0 + out1 + out2, in_f]` projection (transposed to `[in_f, total_out]`
-    /// when `dit_transpose_weights()` is enabled).
+    /// `[out0 + out1 + out2, in_f]` projection (quantized or transposed dense).
     fn from_cpu_fused3(l0: &Linear, l1: &Linear, l2: &Linear, tag: &'static str) -> Self {
         assert_eq!(l0.in_features, l1.in_features);
         assert_eq!(l0.in_features, l2.in_features);
@@ -83,7 +113,13 @@ impl GpuLinear {
         w.extend_from_slice(&l0.weight);
         w.extend_from_slice(&l1.weight);
         w.extend_from_slice(&l2.weight);
-        let weight = transpose_weight(&w, out_f, in_f);
+        let q = WeightQuant::from_env();
+        let use_quant = !dit_uses_half() && q.applies_to(out_f, in_f);
+        let (weight, quant_weight) = if use_quant {
+            (None, Some(GpuQuantWeight::from_f32(&w, out_f, in_f, q)))
+        } else {
+            (Some(transpose_weight(&w, out_f, in_f)), None)
+        };
         let bias = match (&l0.bias, &l1.bias, &l2.bias) {
             (None, None, None) => None,
             _ => {
@@ -98,7 +134,7 @@ impl GpuLinear {
                 Some(upload_dit_weight(&b))
             }
         };
-        Self { weight, bias, in_f, out_f, tag }
+        Self { weight, quant_weight, bias, in_f, out_f, tag }
     }
 
     /// Load and fuse three checkpoint linear layers directly into a single
@@ -120,17 +156,38 @@ impl GpuLinear {
         w.extend_from_slice(&comp.get_bf16(&format!("{p0}.weight"))?);
         w.extend_from_slice(&comp.get_bf16(&format!("{p1}.weight"))?);
         w.extend_from_slice(&comp.get_bf16(&format!("{p2}.weight"))?);
-        let weight = transpose_weight_bf16(&w, out_f, in_f);
+        let q = WeightQuant::from_env();
+        let use_quant = !dit_uses_half() && q.applies_to(out_f, in_f);
+        let (weight, quant_weight) = if use_quant {
+            (None, Some(GpuQuantWeight::from_bf16_bytes(&w, out_f, in_f, q)))
+        } else {
+            (Some(transpose_weight_bf16(&w, out_f, in_f)), None)
+        };
         drop(w);
         let mut b = Vec::with_capacity(out_f * 2);
         b.extend_from_slice(&comp.get_bf16(&format!("{p0}.bias"))?);
         b.extend_from_slice(&comp.get_bf16(&format!("{p1}.bias"))?);
         b.extend_from_slice(&comp.get_bf16(&format!("{p2}.bias"))?);
         let bias = Some(upload_dit_bf16_bytes(&b));
-        Ok(Self { weight, bias, in_f, out_f, tag })
+        Ok(Self { weight, quant_weight, bias, in_f, out_f, tag })
     }
 
     fn forward(&self, x: &GpuTensor, m: usize) -> GpuTensor {
+        if let Some(ref qw) = self.quant_weight {
+            let mut out = new_dit_tensor(vec![m, self.out_f]);
+            sgemm_quant_epilogue_gpu(
+                &mut out,
+                x,
+                qw,
+                self.bias.as_ref(),
+                false,
+                m,
+                self.out_f,
+                self.in_f,
+            );
+            prof::mag(self.tag, x, &out);
+            return out;
+        }
         let mut out = self.forward_no_bias(x, m);
         if let Some(b) = &self.bias {
             bias_add_f16_gpu(&mut out, b, 1, self.out_f);
@@ -140,12 +197,16 @@ impl GpuLinear {
     }
 
     fn forward_no_bias(&self, x: &GpuTensor, m: usize) -> GpuTensor {
-        let out = new_dit_tensor(vec![m, self.out_f]);
+        let mut out = new_dit_tensor(vec![m, self.out_f]);
+        if let Some(ref qw) = self.quant_weight {
+            sgemm_quant_epilogue_gpu(&mut out, x, qw, None, false, m, self.out_f, self.in_f);
+            return out;
+        }
+        let w = self.weight.as_ref().expect("dense weight missing");
         if dit_transpose_weights() {
-            sgemm_f16_buf(&out.buffer, &x.buffer, &self.weight, m, self.out_f, self.in_f);
+            sgemm_f16_buf(&out.buffer, &x.buffer, w, m, self.out_f, self.in_f);
         } else {
-            sgemm_f16_a_btrans_buf(
-                &out.buffer, &x.buffer, &self.weight, m, self.out_f, self.in_f);
+            sgemm_f16_a_btrans_buf(&out.buffer, &x.buffer, w, m, self.out_f, self.in_f);
         }
         out
     }
@@ -209,13 +270,11 @@ pub fn dit_transpose_weights() -> bool {
 }
 
 pub fn dit_uses_half() -> bool {
-    // Read ONCE. `std::env::var_os` calls `getenv`, which takes a process-wide
-    // lock; this is consulted on every tensor allocation, and calling it in
-    // that hot path collapsed a forward into `_os_unfair_lock_lock_slow` —
-    // 50 steps in 30 minutes became zero steps in 15. The rest of this backend
-    // caches env flags in thread_locals for exactly this reason.
+    // Read ONCE. Also automatically select BF16 when KLEARU_WEIGHT_QUANT is set,
+    // because quantized MMA kernels operate on bf16 activations.
     thread_local! {
-        static HALF: bool = std::env::var_os("KLEARU_WAN_BF16").is_none();
+        static HALF: bool = std::env::var_os("KLEARU_WAN_BF16").is_none()
+            && matches!(WeightQuant::from_env(), WeightQuant::Bf16);
     }
     HALF.with(|v| *v)
 }
@@ -819,6 +878,9 @@ pub struct GpuWanContext {
 pub struct WanTeaCache {
     pub prev_mod_in: Option<Vec<f32>>,
     pub prev_residual: Option<Vec<f32>>,
+    /// Newest-first ring of `(residual_f32, step_index)` for TaylorSeer 1st/2nd-order extrapolation.
+    pub history: Vec<(Vec<f32>, usize)>,
+    pub order: TaylorOrder,
     pub accum_dist: f32,
     pub thresh: f32,
     pub step: usize,
@@ -829,9 +891,16 @@ pub struct WanTeaCache {
 
 impl WanTeaCache {
     pub fn new(thresh: f32, num_steps: usize) -> Self {
+        let order = TaylorOrder::from_env_keys("KLEARU_WAN_TAYLOR_ORDER", TaylorOrder::Second);
+        Self::with_order(thresh, num_steps, order)
+    }
+
+    pub fn with_order(thresh: f32, num_steps: usize, order: TaylorOrder) -> Self {
         Self {
             prev_mod_in: None,
             prev_residual: None,
+            history: Vec::with_capacity(3),
+            order,
             accum_dist: 0.0,
             thresh,
             step: 0,
@@ -846,6 +915,7 @@ impl WanTeaCache {
     pub fn reset(&mut self, num_steps: usize) {
         self.prev_mod_in = None;
         self.prev_residual = None;
+        self.history.clear();
         self.accum_dist = 0.0;
         self.step = 0;
         self.num_steps = num_steps;
@@ -853,6 +923,45 @@ impl WanTeaCache {
 
     pub fn is_enabled(&self) -> bool {
         self.thresh > 0.0
+    }
+
+    /// Record a freshly computed residual for the step that just finished (`self.step - 1`).
+    pub fn store_residual(&mut self, residual: Vec<f32>) {
+        let step_idx = self.step.saturating_sub(1);
+        let max_hist = self.order.max_history();
+        if self
+            .history
+            .first()
+            .is_some_and(|(r, _)| r.len() != residual.len())
+        {
+            self.history.clear();
+        }
+        self.history.insert(0, (residual.clone(), step_idx));
+        if self.history.len() > max_hist {
+            self.history.truncate(max_hist);
+        }
+        self.prev_residual = Some(residual);
+    }
+
+    /// Extrapolate the residual for the skipped step (`self.step - 1`) using `self.order`.
+    pub fn predict_residual(&self) -> Vec<f32> {
+        let target_step = self.step.saturating_sub(1);
+        if self.order != TaylorOrder::Zero && self.history.len() >= 2 {
+            let refs: Vec<(&[f32], usize)> = self
+                .history
+                .iter()
+                .map(|(v, s)| (v.as_slice(), *s))
+                .collect();
+            let mut out = vec![0.0f32; refs[0].0.len()];
+            extrapolate_f32(&refs, target_step, self.order, &mut out);
+            out
+        } else if let Some((latest, _)) = self.history.first() {
+            latest.clone()
+        } else {
+            self.prev_residual
+                .clone()
+                .expect("teacache skip requires prev_residual")
+        }
     }
 
     /// Decide whether to skip the transformer blocks for the current step.
@@ -1173,9 +1282,9 @@ impl GpuWanDit {
         let cached_res_gpu = if tc_skip {
             let res = teacache
                 .as_deref()
-                .and_then(|tc| tc.prev_residual.as_deref())
+                .map(|tc| tc.predict_residual())
                 .expect("teacache skip requires prev_residual");
-            Some(upload_dit(vec![seq, d], res))
+            Some(upload_dit(vec![seq, d], &res))
         } else {
             None
         };
@@ -1234,7 +1343,7 @@ impl GpuWanDit {
                     .map(|(&a, &b)| a - b)
                     .collect();
                 if let Some(tc) = teacache.as_deref_mut() {
-                    tc.prev_residual = Some(residual);
+                    tc.store_residual(residual);
                 }
                 if !prof::on() && !nan_check {
                     begin_batch();

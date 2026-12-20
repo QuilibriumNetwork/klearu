@@ -315,6 +315,46 @@ impl Attention {
         causal: bool,
         out: &mut [f32],
     ) {
+        self.forward_with_grid(q_in, kv_in, n, l_q, l_kv, causal, None, out);
+    }
+
+    /// Like [`Self::forward`], accepting an optional 2D spatial grid `(h, w)`
+    /// (`h * w == l_q`) so opt-in `KLEARU_EXOTIC_ATTN=fmm...` uses the exact
+    /// spatial geometry during non-causal self-attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_grid(
+        &self,
+        q_in: &[f32],
+        kv_in: &[f32],
+        n: usize,
+        l_q: usize,
+        l_kv: usize,
+        causal: bool,
+        grid_hw: Option<(usize, usize)>,
+        out: &mut [f32],
+    ) {
+        let mode = if !causal && l_q == l_kv && l_q >= 64 {
+            crate::exotic_attn::ExoticAttnMode::from_env()
+        } else {
+            crate::exotic_attn::ExoticAttnMode::None
+        };
+        self.forward_with_exotic_mode(q_in, kv_in, n, l_q, l_kv, causal, grid_hw, mode, out);
+    }
+
+    /// Internal CPU forward accepting an explicit [`crate::exotic_attn::ExoticAttnMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_exotic_mode(
+        &self,
+        q_in: &[f32],
+        kv_in: &[f32],
+        n: usize,
+        l_q: usize,
+        l_kv: usize,
+        causal: bool,
+        grid_hw: Option<(usize, usize)>,
+        exotic_mode: crate::exotic_attn::ExoticAttnMode,
+        out: &mut [f32],
+    ) {
         let inner = self.num_heads * self.head_dim;
         let h = self.num_heads;
         let d = self.head_dim;
@@ -351,6 +391,69 @@ impl Attention {
         };
 
         let mut head_out = vec![0.0f32; n * l_q * inner];
+
+        // Opt-in sub-quadratic exotic self-attention (`KLEARU_EXOTIC_ATTN=maxvol|fmm`).
+        // Zero overhead when `ExoticAttnMode::None` (default).
+        let is_self_attn = !causal
+            && !has_cache
+            && l_q == l_kv
+            && l_q >= 64
+            && (std::ptr::eq(q_in.as_ptr(), kv_in.as_ptr()) || grid_hw.is_some());
+        if is_self_attn {
+            match exotic_mode {
+                crate::exotic_attn::ExoticAttnMode::None => {}
+                crate::exotic_attn::ExoticAttnMode::MaxVolAca(cfg) => {
+                    let stride = l_q * inner;
+                    for bi in 0..n {
+                        let off = bi * stride;
+                        crate::exotic_attn::maxvol_aca_attention_forward(
+                            &q[off..off + stride],
+                            &k[off..off + stride],
+                            &v[off..off + stride],
+                            l_q,
+                            h,
+                            h,
+                            d,
+                            &cfg,
+                            &mut head_out[off..off + stride],
+                        );
+                    }
+                    self.to_out.forward_batch(&head_out, out);
+                    return;
+                }
+                crate::exotic_attn::ExoticAttnMode::Fmm(base_cfg) => {
+                    let stride = l_q * inner;
+                    let resolved = grid_hw
+                        .filter(|&(gh, gw)| gh > 0 && gw > 0 && gh * gw == l_q)
+                        .or_else(|| infer_grid_2d(l_q));
+                    if let Some((gh, gw)) = resolved {
+                        let fmm_cfg = crate::exotic_attn::FmmConfig::image_2d(
+                            gh,
+                            gw,
+                            base_cfg.leaf_h,
+                            base_cfg.leaf_w,
+                        );
+                        let plan = crate::exotic_attn::FmmTreePlan::build(fmm_cfg);
+                        for bi in 0..n {
+                            let off = bi * stride;
+                            crate::exotic_attn::fmm_attention_forward(
+                                &q[off..off + stride],
+                                &k[off..off + stride],
+                                &v[off..off + stride],
+                                h,
+                                h,
+                                d,
+                                &plan,
+                                &mut head_out[off..off + stride],
+                            );
+                        }
+                        self.to_out.forward_batch(&head_out, out);
+                        return;
+                    }
+                }
+            }
+        }
+
         let scale = self.scale;
 
         // Two paths:
@@ -779,7 +882,7 @@ impl Attention {
         x_in: &crate::metal_backend::GpuTensor,
         n: usize, l: usize,
     ) -> crate::metal_backend::GpuTensor {
-        self.forward_gpu_self_impl(x_in, None, n, l)
+        self.forward_gpu_self_impl(x_in, None, n, l, None)
             .expect("returns Some when dst is None")
     }
 
@@ -792,7 +895,21 @@ impl Attention {
         dst: &mut crate::metal_backend::GpuTensor,
         n: usize, l: usize,
     ) {
-        self.forward_gpu_self_impl(x_in, Some(dst), n, l);
+        self.forward_gpu_self_impl(x_in, Some(dst), n, l, None);
+    }
+
+    /// Like [`Self::forward_gpu_self_add_into`], carrying explicit 2D spatial
+    /// grid dimensions `(h, w)` (`h * w == l`) for `KLEARU_EXOTIC_ATTN=fmm...`.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_self_add_into_with_grid(
+        &self,
+        x_in: &crate::metal_backend::GpuTensor,
+        dst: &mut crate::metal_backend::GpuTensor,
+        n: usize,
+        l: usize,
+        grid_hw: Option<(usize, usize)>,
+    ) {
+        self.forward_gpu_self_impl(x_in, Some(dst), n, l, grid_hw);
     }
 
     #[cfg(feature = "metal")]
@@ -800,7 +917,9 @@ impl Attention {
         &self,
         x_in: &crate::metal_backend::GpuTensor,
         dst: Option<&mut crate::metal_backend::GpuTensor>,
-        n: usize, l: usize,
+        n: usize,
+        l: usize,
+        grid_hw: Option<(usize, usize)>,
     ) -> Option<crate::metal_backend::GpuTensor> {
         use crate::metal_backend::*;
         debug_assert_eq!(self.to_q.in_features, self.to_k.in_features,
@@ -853,19 +972,117 @@ impl Attention {
         );
         drop(cw);
 
-        // Zero-permute strided FlashAttention when d == 64 (eliminates 4 permute
-        // dispatches + 4 temp buffers per self-attention block).
-        let o = if d == 64 && !prefer_mpsgraph_sdpa() {
-            let mut o_direct = GpuTensor::new_f16(vec![n_rows, inner]);
-            if flash_attention_qkv_self_f16_gpu(&qkv, &mut o_direct, n, h, l, d, self.scale) {
-                drop(qkv);
-                o_direct
-            } else {
-                drop(o_direct);
-                self.sdpa_from_qkv_permuted(qkv, n, l, h, d, inner)
-            }
+        // Opt-in sub-quadratic GPU self-attention (`KLEARU_EXOTIC_ATTN=maxvol|fmm`).
+        let exotic_mode = if l >= 64 {
+            crate::exotic_attn::ExoticAttnMode::from_env()
         } else {
-            self.sdpa_from_qkv_permuted(qkv, n, l, h, d, inner)
+            crate::exotic_attn::ExoticAttnMode::None
+        };
+        let o = match exotic_mode {
+            crate::exotic_attn::ExoticAttnMode::MaxVolAca(cfg) => {
+                let (q, k, v) = split_3_f16_gpu(&qkv, n_rows, inner, inner, inner);
+                drop(qkv);
+                let out = if n == 1 {
+                    crate::exotic_attn::maxvol_aca_attention_gpu(&q, &k, &v, l, h, h, d, &cfg)
+                } else {
+                    let o_all = GpuTensor::new_f16(vec![n_rows, inner]);
+                    let qb = GpuTensor::new_f16(vec![l, inner]);
+                    let kb = GpuTensor::new_f16(vec![l, inner]);
+                    let vb = GpuTensor::new_f16(vec![l, inner]);
+                    let stride = l * inner;
+                    for bi in 0..n {
+                        let off = bi * stride;
+                        blit_copy_f16(&q.buffer, off, &qb.buffer, 0, stride);
+                        blit_copy_f16(&k.buffer, off, &kb.buffer, 0, stride);
+                        blit_copy_f16(&v.buffer, off, &vb.buffer, 0, stride);
+                        let ob = crate::exotic_attn::maxvol_aca_attention_gpu(
+                            &qb, &kb, &vb, l, h, h, d, &cfg,
+                        );
+                        blit_copy_f16(&ob.buffer, 0, &o_all.buffer, off, stride);
+                    }
+                    o_all
+                };
+                begin_batch();
+                out
+            }
+            crate::exotic_attn::ExoticAttnMode::Fmm(base_cfg) => {
+                let (q, k, v) = split_3_f16_gpu(&qkv, n_rows, inner, inner, inner);
+                drop(qkv);
+                let resolved = grid_hw
+                    .filter(|&(gh, gw)| gh > 0 && gw > 0 && gh * gw == l)
+                    .or_else(|| infer_grid_2d(l));
+                let out = if let Some((gh, gw)) = resolved {
+                    let fmm_cfg = crate::exotic_attn::FmmConfig::image_2d(
+                        gh,
+                        gw,
+                        base_cfg.leaf_h,
+                        base_cfg.leaf_w,
+                    );
+                    let plan = crate::exotic_attn::FmmTreePlan::build(fmm_cfg);
+                    if n == 1 {
+                        crate::exotic_attn::fmm_attention_gpu(&q, &k, &v, h, h, d, &plan)
+                    } else {
+                        let o_all = GpuTensor::new_f16(vec![n_rows, inner]);
+                        let qb = GpuTensor::new_f16(vec![l, inner]);
+                        let kb = GpuTensor::new_f16(vec![l, inner]);
+                        let vb = GpuTensor::new_f16(vec![l, inner]);
+                        let stride = l * inner;
+                        for bi in 0..n {
+                            let off = bi * stride;
+                            blit_copy_f16(&q.buffer, off, &qb.buffer, 0, stride);
+                            blit_copy_f16(&k.buffer, off, &kb.buffer, 0, stride);
+                            blit_copy_f16(&v.buffer, off, &vb.buffer, 0, stride);
+                            let ob = crate::exotic_attn::fmm_attention_gpu(
+                                &qb, &kb, &vb, h, h, d, &plan,
+                            );
+                            blit_copy_f16(&ob.buffer, 0, &o_all.buffer, off, stride);
+                        }
+                        o_all
+                    }
+                } else {
+                    let fallback = crate::exotic_attn::MaxVolAcaConfig::default();
+                    if n == 1 {
+                        crate::exotic_attn::maxvol_aca_attention_gpu(
+                            &q, &k, &v, l, h, h, d, &fallback,
+                        )
+                    } else {
+                        let o_all = GpuTensor::new_f16(vec![n_rows, inner]);
+                        let qb = GpuTensor::new_f16(vec![l, inner]);
+                        let kb = GpuTensor::new_f16(vec![l, inner]);
+                        let vb = GpuTensor::new_f16(vec![l, inner]);
+                        let stride = l * inner;
+                        for bi in 0..n {
+                            let off = bi * stride;
+                            blit_copy_f16(&q.buffer, off, &qb.buffer, 0, stride);
+                            blit_copy_f16(&k.buffer, off, &kb.buffer, 0, stride);
+                            blit_copy_f16(&v.buffer, off, &vb.buffer, 0, stride);
+                            let ob = crate::exotic_attn::maxvol_aca_attention_gpu(
+                                &qb, &kb, &vb, l, h, h, d, &fallback,
+                            );
+                            blit_copy_f16(&ob.buffer, 0, &o_all.buffer, off, stride);
+                        }
+                        o_all
+                    }
+                };
+                begin_batch();
+                out
+            }
+            crate::exotic_attn::ExoticAttnMode::None => {
+                // Zero-permute strided FlashAttention when d == 64 (eliminates 4 permute
+                // dispatches + 4 temp buffers per self-attention block).
+                if d == 64 && !prefer_mpsgraph_sdpa() {
+                    let mut o_direct = GpuTensor::new_f16(vec![n_rows, inner]);
+                    if flash_attention_qkv_self_f16_gpu(&qkv, &mut o_direct, n, h, l, d, self.scale) {
+                        drop(qkv);
+                        o_direct
+                    } else {
+                        drop(o_direct);
+                        self.sdpa_from_qkv_permuted(qkv, n, l, h, d, inner)
+                    }
+                } else {
+                    self.sdpa_from_qkv_permuted(qkv, n, l, h, d, inner)
+                }
+            }
         };
 
         match dst {
@@ -905,6 +1122,21 @@ impl Attention {
 
         permute_hl_to_lh_f16_gpu(&o_perm, n, l, h, d)
     }
+}
+
+/// Infer the closest-to-square 2D factor pair `(h, w)` with `h * w == seq_len`.
+#[inline]
+pub(crate) fn infer_grid_2d(seq_len: usize) -> Option<(usize, usize)> {
+    if seq_len == 0 {
+        return None;
+    }
+    let r = (seq_len as f64).sqrt().floor() as usize;
+    for h in (1..=r).rev() {
+        if seq_len % h == 0 {
+            return Some((h, seq_len / h));
+        }
+    }
+    None
 }
 
 /// Permute [N, L, H*D] → [N, H, L, D] (move head-dim from interleaved fastest
@@ -955,7 +1187,7 @@ fn permute_lh_to_hl_bf16(src: &[f32], n: usize, l: usize, h: usize, d: usize) ->
 
 /// Permute [N, H, L, D] → [N, L, H*D] in-place over the destination.
 #[inline]
-fn permute_hl_to_lh_into(src: &[f32], dst: &mut [f32], n: usize, l: usize, h: usize, d: usize) {
+fn permute_hl_to_lh_into(src: &[f32], dst: &mut [f32], _n: usize, l: usize, h: usize, d: usize) {
     let inner = h * d;
     use rayon::prelude::*;
     dst.par_chunks_mut(l * inner).enumerate().for_each(|(ni, dst_n)| {
@@ -1396,5 +1628,84 @@ mod tests {
         let out_refresh = a.forward_cross_cached_gpu(&q_gpu, &kv2_gpu, n, l_q, l_kv, key2).download_to_f32();
         assert_eq!(out_refresh, ref2, "refreshed cache call must match new prompt bit-for-bit");
         assert_eq!(a.cached_kv_gpu.borrow().as_ref().and_then(|c| c.key), Some(key2));
+    }
+
+    #[test]
+    fn attention_exotic_cpu_maxvol_and_fmm_match_dense() {
+        use crate::exotic_attn::{ExoticAttnMode, FmmConfig, MaxVolAcaConfig};
+
+        // Keep n*h*l = 1*2*64 = 128 < 256 and scores_total = 8192 < 16384 so
+        // the dense baseline stays 100% pure-CPU even when `--features metal` is built.
+        let (n, h, d) = (1usize, 2usize, 16usize);
+        let (gh, gw) = (8usize, 8usize);
+        let l = gh * gw;
+        let dim = h * d;
+        let mut a = Attention::new(dim, dim, h, d, false);
+        for row in 0..dim {
+            a.to_q.weight[row * dim + row] = 1.0;
+            a.to_k.weight[row * dim + row] = 1.0;
+            a.to_v.weight[row * dim + row] = 1.0;
+            a.to_out.weight[row * dim + row] = 1.0;
+        }
+
+        // Smooth 2D spatial field so both MaxVol-ACA and FMM approximate dense softmax tightly.
+        let mut x = vec![0.0_f32; l * dim];
+        for y in 0..gh {
+            for xi in 0..gw {
+                let tok = y * gw + xi;
+                let fy = (y as f32) / (gh as f32);
+                let fx = (xi as f32) / (gw as f32);
+                for c in 0..dim {
+                    let ph = 2.0 * (fy * (1.0 + 0.05 * c as f32) + fx * (1.0 - 0.03 * c as f32))
+                        + 0.2 * c as f32;
+                    x[tok * dim + c] = ph.sin();
+                }
+            }
+        }
+
+        let mut out_dense = vec![0.0_f32; l * dim];
+        a.forward_with_exotic_mode(&x, &x, n, l, l, false, Some((gh, gw)), ExoticAttnMode::None, &mut out_dense);
+
+        let mut out_maxvol = vec![0.0_f32; l * dim];
+        a.forward_with_exotic_mode(
+            &x,
+            &x,
+            n,
+            l,
+            l,
+            false,
+            Some((gh, gw)),
+            ExoticAttnMode::MaxVolAca(MaxVolAcaConfig::new(24, 32)),
+            &mut out_maxvol,
+        );
+
+        let mut out_fmm = vec![0.0_f32; l * dim];
+        a.forward_with_exotic_mode(
+            &x,
+            &x,
+            n,
+            l,
+            l,
+            false,
+            Some((gh, gw)),
+            ExoticAttnMode::Fmm(FmmConfig::image_2d(0, 0, 2, 2)),
+            &mut out_fmm,
+        );
+
+        let cos = |u: &[f32], v: &[f32]| -> f64 {
+            let (mut dot, mut nu, mut nv) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (&a, &b) in u.iter().zip(v.iter()) {
+                dot += a as f64 * b as f64;
+                nu += a as f64 * a as f64;
+                nv += b as f64 * b as f64;
+            }
+            dot / (nu.sqrt() * nv.sqrt()).max(1e-12)
+        };
+        let cos_mv = cos(&out_maxvol, &out_dense);
+        let cos_fmm = cos(&out_fmm, &out_dense);
+        assert!(out_maxvol.iter().all(|v| v.is_finite()));
+        assert!(out_fmm.iter().all(|v| v.is_finite()));
+        assert!(cos_mv > 0.995, "Attention MaxVol-ACA cosine too low: {cos_mv}");
+        assert!(cos_fmm > 0.99, "Attention FMM cosine too low: {cos_fmm}");
     }
 }

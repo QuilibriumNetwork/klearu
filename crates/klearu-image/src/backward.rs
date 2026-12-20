@@ -27,20 +27,27 @@ use crate::model::{
 /// Per-layer cached activations.
 pub struct LayerCache {
     pub x_in: Vec<f32>,         // input to the layer
-    pub xn1: Vec<f32>,          // RMSNorm output before attention
+    pub xn1: Vec<f32>,          // RMSNorm (+ optional Compact WY Q) output before Q/K/V
     pub q: Vec<f32>,            // [n, d]
     pub k: Vec<f32>,
     pub v: Vec<f32>,
     /// Softmax-attention weights. Shape `[h, n, n]` row-major. Only the
     /// causal-valid entries (j ≤ i for head h) are populated; the rest
-    /// are zero (and skipped during backward).
+    /// are zero (and skipped during backward). Empty when `tropical_attn` is `Some`.
     pub attn_weights: Vec<f32>,
-    pub attn_out_pre_o: Vec<f32>, // [n, d], output of SDPA before o_proj
-    pub attn_residual: Vec<f32>,  // x_in + o_proj(attn_out_pre_o)
+    /// Optional tropical-pruned attention cache (`tropical_attn_topk > 0 && n > top_k`).
+    pub tropical_attn: Option<crate::sparse_attention::SparseAttnOut>,
+    pub attn_out_pre_o: Vec<f32>, // [n, d], output of SDPA before o_proj / o_proj_ldr
+    /// Pre-rotor `o_proj` output (populated only when `cayley_rotor` is active).
+    pub cayley_in: Vec<f32>,
+    pub attn_residual: Vec<f32>,  // x_in + rotor(o_proj(attn_out_pre_o))
     pub xn2: Vec<f32>,            // RMSNorm output before MLP
-    pub mlp_gate: Vec<f32>,       // [n, m] pre-SiLU
-    pub mlp_up: Vec<f32>,         // [n, m]
-    pub mlp_silu_x_up: Vec<f32>,  // [n, m] post-SwiGLU mul
+    pub mlp_gate: Vec<f32>,       // [n, m] pre-SiLU (empty for ETF / Symplectic)
+    pub mlp_up: Vec<f32>,         // [n, m] (empty for ETF / Symplectic)
+    pub mlp_silu_x_up: Vec<f32>,  // [n, m] post-SwiGLU mul (empty for ETF / Symplectic)
+    /// Final output of reversible `SymplecticStack` (`[n, d]`, ONLY final state —
+    /// zero intermediate symplectic activations cached for true `O(1)`-memory backprop!).
+    pub symplectic_out: Vec<f32>,
 }
 
 /// Forward cache for one training-sequence pass through the model.
@@ -135,14 +142,15 @@ pub fn forward_train(
     let x_after_embed = x.clone();
 
     // 2. Per-layer forward.
+    let pinned_prefix = token_ids
+        .iter()
+        .position(|&t| t == cfg.sep_image_token)
+        .map(|pos| pos + 1)
+        .unwrap_or(n);
     let mut layers = Vec::with_capacity(model.blocks.len());
     for blk in &model.blocks {
-        let cache = layer_forward(blk, &x, n, cfg, rope_cs.as_ref());
-        x = cache.attn_residual.clone();
-        // mlp output goes into x via residual.
-        let mut mlp_down_out = vec![0.0_f32; n * d];
-        linear_forward(&blk.mlp_down, &cache.mlp_silu_x_up, n, &mut mlp_down_out);
-        for i in 0..x.len() { x[i] = cache.attn_residual[i] + mlp_down_out[i]; }
+        let (cache, x_next) = layer_forward(blk, &x, n, cfg, rope_cs.as_ref(), pinned_prefix);
+        x = x_next;
         layers.push(cache);
     }
 
@@ -171,11 +179,17 @@ fn layer_forward(
     n: usize,
     cfg: &ImageTransformerConfig,
     rope_cs: Option<&(Vec<f32>, Vec<f32>)>,
-) -> LayerCache {
+    pinned_prefix: usize,
+) -> (LayerCache, Vec<f32>) {
     let d = cfg.hidden_size;
-    // Pre-attention norm.
+    // Pre-attention norm (+ optional Compact WY input rotation X' = X Q).
     let mut xn1 = x_in.to_vec();
     let _ = rms_norm_forward_collect_inv(&mut xn1, &blk.norm_attn, n);
+    if let Some(ref wy) = blk.attn_wy {
+        let mut rot = vec![0.0_f32; n * d];
+        wy.apply_inverse(&xn1, n, &mut rot);
+        xn1 = rot;
+    }
 
     // Q, K, V (+ optional 2D RoPE on Q and K).
     let mut q = vec![0.0_f32; n * d];
@@ -190,32 +204,96 @@ fn layer_forward(
         apply_rope_pairs_inplace(&mut k, cos, sin, n, cfg.num_heads, dh);
     }
 
-    let (attn_weights, attn_out_pre_o) = crate::attention::forward(cfg, &q, &k, &v, n);
+    let (attn_weights, tropical_attn, attn_out_pre_o) =
+        if cfg.tropical_attn_topk > 0 && n > cfg.tropical_attn_topk {
+            let trop = crate::sparse_attention::tropical_causal_attention_forward(
+                &q,
+                &k,
+                &v,
+                n,
+                cfg,
+                cfg.tropical_attn_topk,
+                pinned_prefix,
+            );
+            let pre_o = trop.out_pre_o.clone();
+            (Vec::new(), Some(trop), pre_o)
+        } else {
+            let (aw, pre_o) = crate::attention::forward(cfg, &q, &k, &v, n);
+            (aw, None, pre_o)
+        };
 
-    // Output projection and residual.
+    // Output projection (dense or LDR FFT) + optional non-Abelian SO(d) Cayley rotor.
     let mut o_out = vec![0.0_f32; n * d];
-    linear_forward(&blk.o_proj, &attn_out_pre_o, n, &mut o_out);
+    if let Some(ref ldr) = blk.o_proj_ldr {
+        ldr.forward_batch(&attn_out_pre_o, n, &mut o_out);
+    } else {
+        linear_forward(&blk.o_proj, &attn_out_pre_o, n, &mut o_out);
+    }
+    let (cayley_in, o_final) = if let Some(ref rotor) = blk.cayley_rotor {
+        let mut rotated = vec![0.0_f32; n * d];
+        rotor.forward(&o_out, n, &mut rotated);
+        (o_out, rotated)
+    } else {
+        (Vec::new(), o_out)
+    };
     let mut attn_residual = vec![0.0_f32; n * d];
-    for i in 0..attn_residual.len() { attn_residual[i] = x_in[i] + o_out[i]; }
+    for i in 0..attn_residual.len() {
+        attn_residual[i] = x_in[i] + o_final[i];
+    }
 
     // Pre-MLP norm.
     let mut xn2 = attn_residual.clone();
     let _ = rms_norm_forward_collect_inv(&mut xn2, &blk.norm_mlp, n);
 
-    // SwiGLU MLP: gate, up, silu * up. mlp_down lives outside the cache
-    // (the caller does it). We cache pre-down values.
-    let mp = cfg.mlp_intermediate;
-    let mut mlp_gate = vec![0.0_f32; n * mp];
-    let mut mlp_up = vec![0.0_f32; n * mp];
-    linear_forward(&blk.mlp_gate, &xn2, n, &mut mlp_gate);
-    linear_forward(&blk.mlp_up, &xn2, n, &mut mlp_up);
-    let mut mlp_silu_x_up = vec![0.0_f32; n * mp];
-    for i in 0..mlp_silu_x_up.len() {
-        mlp_silu_x_up[i] = silu(mlp_gate[i]) * mlp_up[i];
+    // MLP branch: ZeroWeightEtf, Symplectic (O(1) activation memory), or dense SwiGLU.
+    let (mlp_gate, mlp_up, mlp_silu_x_up, symplectic_out, mlp_out) =
+        if let Some(ref etf) = blk.etf_mlp {
+            let mut out = vec![0.0_f32; n * d];
+            etf.forward_batch(&xn2, n, &mut out);
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), out)
+        } else if let Some(ref symp) = blk.symplectic {
+            let y_final = symp.forward_final_only(&xn2, n);
+            (Vec::new(), Vec::new(), Vec::new(), y_final.clone(), y_final)
+        } else {
+            let mp = cfg.mlp_intermediate;
+            let mut mlp_gate = vec![0.0_f32; n * mp];
+            let mut mlp_up = vec![0.0_f32; n * mp];
+            linear_forward(&blk.mlp_gate, &xn2, n, &mut mlp_gate);
+            linear_forward(&blk.mlp_up, &xn2, n, &mut mlp_up);
+            let mut mlp_silu_x_up = vec![0.0_f32; n * mp];
+            for i in 0..mlp_silu_x_up.len() {
+                mlp_silu_x_up[i] = silu(mlp_gate[i]) * mlp_up[i];
+            }
+            let mut mlp_down_out = vec![0.0_f32; n * d];
+            linear_forward(&blk.mlp_down, &mlp_silu_x_up, n, &mut mlp_down_out);
+            (mlp_gate, mlp_up, mlp_silu_x_up, Vec::new(), mlp_down_out)
+        };
+
+    let mut x_out = vec![0.0_f32; n * d];
+    for i in 0..x_out.len() {
+        x_out[i] = attn_residual[i] + mlp_out[i];
     }
 
-    LayerCache { x_in: x_in.to_vec(), xn1, q, k, v, attn_weights,
-        attn_out_pre_o, attn_residual, xn2, mlp_gate, mlp_up, mlp_silu_x_up }
+    (
+        LayerCache {
+            x_in: x_in.to_vec(),
+            xn1,
+            q,
+            k,
+            v,
+            attn_weights,
+            tropical_attn,
+            attn_out_pre_o,
+            cayley_in,
+            attn_residual,
+            xn2,
+            mlp_gate,
+            mlp_up,
+            mlp_silu_x_up,
+            symplectic_out,
+        },
+        x_out,
+    )
 }
 
 // ============================================================================
@@ -316,38 +394,57 @@ fn backward_layer(
     grad_x_layer_out: Vec<f32>,
 ) -> Vec<f32> {
     let d = cfg.hidden_size;
-    let mp = cfg.mlp_intermediate;
 
-    // --- 4a. mlp_down backward.
-    let mut grad_mlp_silu_x_up = vec![0.0_f32; n * mp];
-    linear_backward(
-        &blk.mlp_down,
-        &grad_x_layer_out,
-        &lc.mlp_silu_x_up,
-        n,
-        &mut bg.mlp_down_w,
-        &mut grad_mlp_silu_x_up,
-    );
-
-    // --- 4b. SwiGLU backward: silu_x_up = silu(gate) * up
-    let mut grad_gate = vec![0.0_f32; n * mp];
-    let mut grad_up = vec![0.0_f32; n * mp];
-    for i in 0..(n * mp) {
-        let g = lc.mlp_gate[i];
-        let sigm = sigmoid(g);
-        let silu_g = g * sigm;
-        let silu_prime = sigm + g * sigm * (1.0 - sigm);
-        grad_gate[i] = grad_mlp_silu_x_up[i] * lc.mlp_up[i] * silu_prime;
-        grad_up[i] = grad_mlp_silu_x_up[i] * silu_g;
-    }
-
-    // --- 4c. mlp_gate / mlp_up backward (both consume xn2).
+    // --- 4a–4c. MLP backward (ZeroWeightEtf, Symplectic O(1)-memory, or SwiGLU) -> grad_xn2.
     let mut grad_xn2 = vec![0.0_f32; n * d];
-    let mut grad_xn2_from_up = vec![0.0_f32; n * d];
-    linear_backward(&blk.mlp_gate, &grad_gate, &lc.xn2, n, &mut bg.mlp_gate_w, &mut grad_xn2);
-    linear_backward(&blk.mlp_up, &grad_up, &lc.xn2, n, &mut bg.mlp_up_w, &mut grad_xn2_from_up);
-    for i in 0..grad_xn2.len() {
-        grad_xn2[i] += grad_xn2_from_up[i];
+    if let Some(ref etf) = blk.etf_mlp {
+        let etf_g = bg
+            .etf_mlp
+            .as_mut()
+            .expect("BlockGrad missing etf_mlp buffer");
+        etf.backward_batch(&lc.xn2, &grad_x_layer_out, n, &mut grad_xn2, etf_g);
+    } else if let Some(ref symp) = blk.symplectic {
+        let (dx, s_grads) = symp.backward_o1_memory(&lc.symplectic_out, &grad_x_layer_out, n);
+        grad_xn2 = dx;
+        let dst_symp = bg
+            .symplectic
+            .as_mut()
+            .expect("BlockGrad missing symplectic buffer");
+        for (dst, src) in dst_symp.iter_mut().zip(s_grads.iter()) {
+            for (a, &b) in dst.dw_v.iter_mut().zip(src.dw_v.iter()) { *a += b; }
+            for (a, &b) in dst.db_v.iter_mut().zip(src.db_v.iter()) { *a += b; }
+            for (a, &b) in dst.dw_t.iter_mut().zip(src.dw_t.iter()) { *a += b; }
+            for (a, &b) in dst.db_t.iter_mut().zip(src.db_t.iter()) { *a += b; }
+        }
+    } else {
+        let mp = cfg.mlp_intermediate;
+        let mut grad_mlp_silu_x_up = vec![0.0_f32; n * mp];
+        linear_backward(
+            &blk.mlp_down,
+            &grad_x_layer_out,
+            &lc.mlp_silu_x_up,
+            n,
+            &mut bg.mlp_down_w,
+            &mut grad_mlp_silu_x_up,
+        );
+
+        let mut grad_gate = vec![0.0_f32; n * mp];
+        let mut grad_up = vec![0.0_f32; n * mp];
+        for i in 0..(n * mp) {
+            let g = lc.mlp_gate[i];
+            let sigm = sigmoid(g);
+            let silu_g = g * sigm;
+            let silu_prime = sigm + g * sigm * (1.0 - sigm);
+            grad_gate[i] = grad_mlp_silu_x_up[i] * lc.mlp_up[i] * silu_prime;
+            grad_up[i] = grad_mlp_silu_x_up[i] * silu_g;
+        }
+
+        let mut grad_xn2_from_up = vec![0.0_f32; n * d];
+        linear_backward(&blk.mlp_gate, &grad_gate, &lc.xn2, n, &mut bg.mlp_gate_w, &mut grad_xn2);
+        linear_backward(&blk.mlp_up, &grad_up, &lc.xn2, n, &mut bg.mlp_up_w, &mut grad_xn2_from_up);
+        for i in 0..grad_xn2.len() {
+            grad_xn2[i] += grad_xn2_from_up[i];
+        }
     }
 
     // --- 4d. norm_mlp backward.
@@ -367,43 +464,89 @@ fn backward_layer(
         grad_attn_residual[i] += grad_attn_residual_from_mlp_norm[i];
     }
 
-    // --- 4f. o_proj backward (borrow grad_attn_residual so we avoid cloning it).
-    let mut grad_attn_out_pre_o = vec![0.0_f32; n * d];
-    linear_backward(
-        &blk.o_proj,
-        &grad_attn_residual,
-        &lc.attn_out_pre_o,
-        n,
-        &mut bg.o_proj_w,
-        &mut grad_attn_out_pre_o,
-    );
+    // --- 4e. Optional non-Abelian SO(d) Cayley rotor backward.
+    let grad_o_pre_rotor = if let Some(ref rotor) = blk.cayley_rotor {
+        let (dx, du, dv) = rotor.backward(&lc.cayley_in, &grad_attn_residual, n);
+        let dst_du = bg.cayley_du.as_mut().expect("BlockGrad missing cayley_du");
+        let dst_dv = bg.cayley_dv.as_mut().expect("BlockGrad missing cayley_dv");
+        for (a, &b) in dst_du.iter_mut().zip(du.iter()) { *a += b; }
+        for (a, &b) in dst_dv.iter_mut().zip(dv.iter()) { *a += b; }
+        Some(dx)
+    } else {
+        None
+    };
+    let grad_o_in: &[f32] = grad_o_pre_rotor.as_deref().unwrap_or(&grad_attn_residual);
 
-    // --- 4g. Attention SDPA backward (per head) + optional 2D RoPE transpose.
-    let (mut grad_q, mut grad_k, grad_v) = crate::attention::backward(
-        cfg,
-        &lc.q,
-        &lc.k,
-        &lc.v,
-        &lc.attn_weights,
-        &grad_attn_out_pre_o,
-        n,
-    );
+    // --- 4f. o_proj / o_proj_ldr backward.
+    let mut grad_attn_out_pre_o = vec![0.0_f32; n * d];
+    if let Some(ref ldr) = blk.o_proj_ldr {
+        let dg = bg.o_proj_ldr_dg.as_mut().expect("BlockGrad missing o_proj_ldr_dg");
+        let dh = bg.o_proj_ldr_dh.as_mut().expect("BlockGrad missing o_proj_ldr_dh");
+        ldr.backward_batch(
+            &lc.attn_out_pre_o,
+            grad_o_in,
+            n,
+            &mut grad_attn_out_pre_o,
+            dg,
+            dh,
+        );
+    } else {
+        linear_backward(
+            &blk.o_proj,
+            grad_o_in,
+            &lc.attn_out_pre_o,
+            n,
+            &mut bg.o_proj_w,
+            &mut grad_attn_out_pre_o,
+        );
+    }
+
+    // --- 4g. Attention SDPA backward (dense or tropical sparse) + optional 2D RoPE transpose.
+    let (mut grad_q, mut grad_k, grad_v) = if let Some(ref trop_cache) = lc.tropical_attn {
+        crate::sparse_attention::tropical_causal_attention_backward(
+            &lc.q,
+            &lc.k,
+            &lc.v,
+            trop_cache,
+            &grad_attn_out_pre_o,
+            n,
+            cfg,
+        )
+    } else {
+        crate::attention::backward(
+            cfg,
+            &lc.q,
+            &lc.k,
+            &lc.v,
+            &lc.attn_weights,
+            &grad_attn_out_pre_o,
+            n,
+        )
+    };
     if let Some((cos, sin)) = rope_cs {
         let dh = cfg.head_dim();
         apply_rope_pairs_backward_inplace(&mut grad_q, cos, sin, n, cfg.num_heads, dh);
         apply_rope_pairs_backward_inplace(&mut grad_k, cos, sin, n, cfg.num_heads, dh);
     }
 
-    // --- 4h. Q/K/V projections backward (all consume xn1).
-    let mut grad_xn1 = vec![0.0_f32; n * d];
+    // --- 4h. Q/K/V projections backward (all consume xn1) + optional Compact WY transpose.
+    let mut grad_xn1_qkv = vec![0.0_f32; n * d];
     let mut grad_xn1_from_k = vec![0.0_f32; n * d];
     let mut grad_xn1_from_v = vec![0.0_f32; n * d];
-    linear_backward(&blk.q_proj, &grad_q, &lc.xn1, n, &mut bg.q_proj_w, &mut grad_xn1);
+    linear_backward(&blk.q_proj, &grad_q, &lc.xn1, n, &mut bg.q_proj_w, &mut grad_xn1_qkv);
     linear_backward(&blk.k_proj, &grad_k, &lc.xn1, n, &mut bg.k_proj_w, &mut grad_xn1_from_k);
     linear_backward(&blk.v_proj, &grad_v, &lc.xn1, n, &mut bg.v_proj_w, &mut grad_xn1_from_v);
-    for i in 0..grad_xn1.len() {
-        grad_xn1[i] += grad_xn1_from_k[i] + grad_xn1_from_v[i];
+    for i in 0..grad_xn1_qkv.len() {
+        grad_xn1_qkv[i] += grad_xn1_from_k[i] + grad_xn1_from_v[i];
     }
+    let grad_xn1 = if let Some(ref wy) = blk.attn_wy {
+        // Forward applied X' = X Q (`apply_inverse`), so exact adjoint is dL/dX = (dL/dX') Q^T (`apply`).
+        let mut unrot = vec![0.0_f32; n * d];
+        wy.apply(&grad_xn1_qkv, n, &mut unrot);
+        unrot
+    } else {
+        grad_xn1_qkv
+    };
 
     // --- 4i. norm_attn backward.
     let mut grad_x_in_from_attn_norm = vec![0.0_f32; n * d];
@@ -725,14 +868,17 @@ pub fn forward_train_checkpointed(
     }
     let x_after_embed = x.clone();
 
+    let pinned_prefix = token_ids
+        .iter()
+        .position(|&t| t == cfg.sep_image_token)
+        .map(|pos| pos + 1)
+        .unwrap_or(n);
     let mut layer_inputs: Vec<Vec<f32>> = Vec::with_capacity(model.blocks.len());
     for blk in &model.blocks {
         layer_inputs.push(x.clone()); // Save input only.
-        let cache = layer_forward(blk, &x, n, cfg, rope_cs.as_ref());
-        let mut mlp_down_out = vec![0.0_f32; n * d];
-        linear_forward(&blk.mlp_down, &cache.mlp_silu_x_up, n, &mut mlp_down_out);
-        x = cache.attn_residual;
-        for i in 0..x.len() { x[i] += mlp_down_out[i]; }
+        let (cache, x_next) = layer_forward(blk, &x, n, cfg, rope_cs.as_ref(), pinned_prefix);
+        drop(cache);
+        x = x_next;
         // The full layer cache is dropped here — that's the memory win.
     }
 
@@ -783,9 +929,15 @@ pub fn backward_checkpointed(
         grad,
     )?;
 
+    let pinned_prefix = cache
+        .token_ids
+        .iter()
+        .position(|&t| t == cfg.sep_image_token)
+        .map(|pos| pos + 1)
+        .unwrap_or(n);
     for li in (0..model.blocks.len()).rev() {
         let blk = &model.blocks[li];
-        let lc = layer_forward(blk, &cache.layer_inputs[li], n, cfg, rope_cs.as_ref());
+        let (lc, _) = layer_forward(blk, &cache.layer_inputs[li], n, cfg, rope_cs.as_ref(), pinned_prefix);
         grad_x_layer_out = backward_layer(
             blk,
             &lc,
@@ -866,6 +1018,7 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 
@@ -1023,5 +1176,208 @@ mod tests {
             check(&format!("b{li}.up"), &ba.mlp_up_w, &bb.mlp_up_w);
             check(&format!("b{li}.down"), &ba.mlp_down_w, &bb.mlp_down_w);
         }
+    }
+
+    #[test]
+    fn exotic_etf_cayley_ldr_finite_diff_train_and_checkpoint_roundtrip() {
+        use crate::checkpoint::{load_with_optimizer, save_with_optimizer};
+        use crate::model::ExoticMlpType;
+        use crate::train::cross_entropy_loss;
+
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 2;
+        cfg.mlp_type = ExoticMlpType::ZeroWeightEtf { num_bases: 4, top_k: 0 };
+        cfg.cayley_rotor_rank = 2;
+        cfg.ldr_proj_rank = 2;
+
+        let mut model = ImageTransformer::from_config(cfg.clone());
+        model.init_random(314);
+
+        let ex = TrainExample {
+            text_tokens: vec![5, 6],
+            image_tokens: vec![3, 7, 11, 5],
+        };
+        let batch = assemble_batch(&cfg, &ex).unwrap();
+
+        // 1. Finite-difference gradient check through ETF + CayleyRotor + LDR + dense QKV.
+        let cache = forward_train(&model, &batch.token_ids).unwrap();
+        let mut grad = Gradients::zeros_for(&model);
+        let loss0 = backward(&model, &cache, &batch.predict_at, &batch.targets, &mut grad).unwrap();
+
+        // Also verify checkpointed backward matches standard backward on exotic blocks.
+        let ck_cache = forward_train_checkpointed(&model, &batch.token_ids).unwrap();
+        let mut ck_grad = Gradients::zeros_for(&model);
+        let ck_loss =
+            backward_checkpointed(&model, &ck_cache, &batch.predict_at, &batch.targets, &mut ck_grad)
+                .unwrap();
+        assert!((loss0 - ck_loss).abs() < 1e-5);
+        for (a, b) in crate::distributed::flatten_grad(&grad)
+            .iter()
+            .zip(crate::distributed::flatten_grad(&ck_grad))
+        {
+            assert!((a - b).abs() < 2e-5, "exotic checkpointed grad mismatch: {a} vs {b}");
+        }
+
+        let eval_ce = |m: &ImageTransformer| -> f64 {
+            let logits = m.forward(&batch.token_ids).unwrap();
+            cross_entropy_loss(m, &logits, &batch).unwrap().0 as f64
+        };
+        let eps = 2e-3_f32;
+        macro_rules! fd_check {
+            ($name:expr, $slice:expr, $analyt:expr) => {{
+                let len = $slice.len();
+                let step = (len / 4).max(1);
+                let mut max_mag = 0.0_f64;
+                for idx in (0..len).step_by(step).take(4) {
+                    let orig = $slice[idx];
+                    $slice[idx] = orig + eps;
+                    let lp = eval_ce(&model);
+                    $slice[idx] = orig - eps;
+                    let lm = eval_ce(&model);
+                    $slice[idx] = orig;
+                    let num = (lp - lm) / (2.0 * eps as f64);
+                    let ana = $analyt[idx] as f64;
+                    let abs_err = (num - ana).abs();
+                    let rel_err = abs_err / num.abs().max(ana.abs()).max(1e-4);
+                    max_mag = max_mag.max(ana.abs());
+                    assert!(
+                        abs_err < 2e-3 || rel_err < 2e-2,
+                        "FD mismatch {}[{idx}]: ana={ana:.6}, num={num:.6}",
+                        $name
+                    );
+                }
+                assert!(max_mag > 1e-7, "{} got zero gradient", $name);
+            }};
+        }
+
+        fd_check!("b0.etf.gate_scale", model.blocks[0].etf_mlp.as_mut().unwrap().gate_scale_mut(), &grad.blocks[0].etf_mlp.as_ref().unwrap().d_gate_scale);
+        fd_check!("b0.etf.gate_bias", model.blocks[0].etf_mlp.as_mut().unwrap().gate_bias_mut(), &grad.blocks[0].etf_mlp.as_ref().unwrap().d_gate_bias);
+        fd_check!("b0.etf.out_scale", model.blocks[0].etf_mlp.as_mut().unwrap().out_scale_mut(), &grad.blocks[0].etf_mlp.as_ref().unwrap().d_out_scale);
+        fd_check!("b0.cayley.u", model.blocks[0].cayley_rotor.as_mut().unwrap().u, grad.blocks[0].cayley_du.as_ref().unwrap());
+        fd_check!("b0.cayley.v", model.blocks[0].cayley_rotor.as_mut().unwrap().v, grad.blocks[0].cayley_dv.as_ref().unwrap());
+        fd_check!("b0.ldr.g", model.blocks[0].o_proj_ldr.as_mut().unwrap().g_mut(), grad.blocks[0].o_proj_ldr_dg.as_ref().unwrap());
+        fd_check!("b0.ldr.h", model.blocks[0].o_proj_ldr.as_mut().unwrap().h_mut(), grad.blocks[0].o_proj_ldr_dh.as_ref().unwrap());
+
+        // 2. AdamW training reduces loss sharply.
+        let mut opt = AdamW::new(&model, AdamWConfig { lr: 1e-2, weight_decay: 0.01, ..Default::default() });
+        let mut last_loss = loss0;
+        for _ in 0..25 {
+            last_loss = train_step(&mut model, &mut opt, &mut grad, &batch).unwrap();
+        }
+        assert!(last_loss < loss0 * 0.5, "ETF+Cayley+LDR failed to learn: {loss0} -> {last_loss}");
+
+        // 3. Full .safetensors checkpoint + optimizer round-trip!
+        let path = std::env::temp_dir().join(format!(
+            "klearu_exotic_etf_ckpt_{}.safetensors",
+            std::process::id()
+        ));
+        save_with_optimizer(&model, &opt, &path).unwrap();
+        let (loaded_m, loaded_opt) = load_with_optimizer(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("optim.safetensors")).ok();
+
+        assert_eq!(loaded_m.config, model.config);
+        assert_eq!(loaded_opt.step, opt.step);
+        assert_eq!(
+            model.forward(&batch.token_ids).unwrap(),
+            loaded_m.forward(&batch.token_ids).unwrap()
+        );
+    }
+
+    #[test]
+    fn exotic_symplectic_o1_tropical_wy_finite_diff_train_and_checkpoint() {
+        use crate::checkpoint::{load_with_optimizer, save_with_optimizer};
+        use crate::model::ExoticMlpType;
+        use crate::train::cross_entropy_loss;
+
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 2;
+        cfg.mlp_intermediate = 20;
+        cfg.mlp_type = ExoticMlpType::Symplectic { num_layers: 3, dt: 0.25 };
+        cfg.wy_precond_rank = 3;
+
+        let mut model = ImageTransformer::from_config(cfg.clone());
+        model.init_random(512);
+        assert!(model.blocks[0].attn_wy.is_some());
+
+        let ex = TrainExample {
+            text_tokens: vec![5, 6],
+            image_tokens: vec![3, 7, 11, 5],
+        };
+        let batch = assemble_batch(&cfg, &ex).unwrap();
+
+        // 1. Finite-difference gradient check through Symplectic O(1)-memory stack & Compact WY!
+        let cache = forward_train(&model, &batch.token_ids).unwrap();
+        let mut grad = Gradients::zeros_for(&model);
+        let loss0 = backward(&model, &cache, &batch.predict_at, &batch.targets, &mut grad).unwrap();
+
+        let eval_ce = |m: &ImageTransformer| -> f64 {
+            let logits = m.forward(&batch.token_ids).unwrap();
+            cross_entropy_loss(m, &logits, &batch).unwrap().0 as f64
+        };
+        let eps = 2e-3_f32;
+        macro_rules! fd_check {
+            ($name:expr, $slice:expr, $analyt:expr) => {{
+                let len = $slice.len();
+                let step = (len / 4).max(1);
+                let mut max_mag = 0.0_f64;
+                for idx in (0..len).step_by(step).take(4) {
+                    let orig = $slice[idx];
+                    $slice[idx] = orig + eps;
+                    let lp = eval_ce(&model);
+                    $slice[idx] = orig - eps;
+                    let lm = eval_ce(&model);
+                    $slice[idx] = orig;
+                    let num = (lp - lm) / (2.0 * eps as f64);
+                    let ana = $analyt[idx] as f64;
+                    let abs_err = (num - ana).abs();
+                    let rel_err = abs_err / num.abs().max(ana.abs()).max(1e-4);
+                    max_mag = max_mag.max(ana.abs());
+                    assert!(
+                        abs_err < 2e-3 || rel_err < 2e-2,
+                        "FD mismatch {}[{idx}]: ana={ana:.6}, num={num:.6}",
+                        $name
+                    );
+                }
+                assert!(max_mag > 1e-7, "{} got zero gradient", $name);
+            }};
+        }
+
+        // Verify exact O(1)-memory gradients across symplectic sub-layers AND WY-preconditioned norm_attn/q_proj!
+        fd_check!("b0.norm_attn", model.blocks[0].norm_attn.gamma, &grad.blocks[0].norm_attn_gamma);
+        fd_check!("b0.q_proj", model.blocks[0].q_proj.weight, &grad.blocks[0].q_proj_w);
+        for l in 0..3 {
+            fd_check!(format!("b0.symp.{l}.w_v"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].w_v, &grad.blocks[0].symplectic.as_ref().unwrap()[l].dw_v);
+            fd_check!(format!("b0.symp.{l}.b_v"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].b_v, &grad.blocks[0].symplectic.as_ref().unwrap()[l].db_v);
+            fd_check!(format!("b0.symp.{l}.w_t"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].w_t, &grad.blocks[0].symplectic.as_ref().unwrap()[l].dw_t);
+            fd_check!(format!("b0.symp.{l}.b_t"), model.blocks[0].symplectic.as_mut().unwrap().blocks[l].b_t, &grad.blocks[0].symplectic.as_ref().unwrap()[l].db_t);
+        }
+
+        // 2. Enable Tropical attention pruning (seq_len=9 > top_k=5) and train with AdamW.
+        model.config.tropical_attn_topk = 5;
+        let mut opt = AdamW::new(&model, AdamWConfig { lr: 1e-2, weight_decay: 0.0, ..Default::default() });
+        let mut last_loss = loss0;
+        for _ in 0..25 {
+            last_loss = train_step(&mut model, &mut opt, &mut grad, &batch).unwrap();
+        }
+        assert!(last_loss < loss0 * 0.5, "Symplectic+Tropical+WY failed to learn: {loss0} -> {last_loss}");
+
+        // 3. Full .safetensors checkpoint + optimizer round-trip (preserving attn_wy, symp, tropical_attn_topk)!
+        let path = std::env::temp_dir().join(format!(
+            "klearu_exotic_symp_ckpt_{}.safetensors",
+            std::process::id()
+        ));
+        save_with_optimizer(&model, &opt, &path).unwrap();
+        let (loaded_m, loaded_opt) = load_with_optimizer(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("optim.safetensors")).ok();
+
+        assert_eq!(loaded_m.config, model.config);
+        assert_eq!(loaded_opt.step, opt.step);
+        assert!(loaded_m.blocks[0].attn_wy.is_some());
+        assert_eq!(
+            model.forward(&batch.token_ids).unwrap(),
+            loaded_m.forward(&batch.token_ids).unwrap()
+        );
     }
 }

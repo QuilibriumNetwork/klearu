@@ -19,8 +19,9 @@ use std::path::Path;
 use safetensors::{SafeTensors, tensor::TensorView, Dtype};
 
 use crate::error::{ImageGenError, Result};
-use crate::model::{ImageTransformer, ImageTransformerConfig};
+use crate::model::{ExoticMlpType, ImageTransformer, ImageTransformerConfig};
 use crate::optim::{AdamW, LrSchedule};
+use klearu_accel::wy::CompactWy;
 
 // ---- Config serialization (manual to avoid pulling serde into model) ----
 
@@ -44,6 +45,16 @@ struct ConfigJson {
     stable_image_positions: bool,
     #[serde(default)]
     use_rope_2d: bool,
+    #[serde(default)]
+    mlp_type: ExoticMlpType,
+    #[serde(default)]
+    cayley_rotor_rank: usize,
+    #[serde(default)]
+    ldr_proj_rank: usize,
+    #[serde(default)]
+    wy_precond_rank: usize,
+    #[serde(default)]
+    tropical_attn_topk: usize,
 }
 
 impl From<&ImageTransformerConfig> for ConfigJson {
@@ -65,6 +76,11 @@ impl From<&ImageTransformerConfig> for ConfigJson {
             rope_theta: c.rope_theta,
             stable_image_positions: c.stable_image_positions,
             use_rope_2d: c.use_rope_2d,
+            mlp_type: c.mlp_type,
+            cayley_rotor_rank: c.cayley_rotor_rank,
+            ldr_proj_rank: c.ldr_proj_rank,
+            wy_precond_rank: c.wy_precond_rank,
+            tropical_attn_topk: c.tropical_attn_topk,
         }
     }
 }
@@ -88,6 +104,11 @@ impl From<ConfigJson> for ImageTransformerConfig {
             rope_theta: c.rope_theta,
             stable_image_positions: c.stable_image_positions,
             use_rope_2d: c.use_rope_2d,
+            mlp_type: c.mlp_type,
+            cayley_rotor_rank: c.cayley_rotor_rank,
+            ldr_proj_rank: c.ldr_proj_rank,
+            wy_precond_rank: c.wy_precond_rank,
+            tropical_attn_topk: c.tropical_attn_topk,
         }
     }
 }
@@ -133,11 +154,39 @@ pub fn save_model(model: &ImageTransformer, path: &Path) -> Result<()> {
         storage.insert(format!("{p}q_proj.weight"), f32_to_bytes(&b.q_proj.weight));
         storage.insert(format!("{p}k_proj.weight"), f32_to_bytes(&b.k_proj.weight));
         storage.insert(format!("{p}v_proj.weight"), f32_to_bytes(&b.v_proj.weight));
-        storage.insert(format!("{p}o_proj.weight"), f32_to_bytes(&b.o_proj.weight));
+        if let Some(ref ldr) = b.o_proj_ldr {
+            storage.insert(format!("{p}o_proj_ldr.g"), f32_to_bytes(ldr.g()));
+            storage.insert(format!("{p}o_proj_ldr.h"), f32_to_bytes(ldr.h()));
+        } else {
+            storage.insert(format!("{p}o_proj.weight"), f32_to_bytes(&b.o_proj.weight));
+        }
+        if let Some(ref rotor) = b.cayley_rotor {
+            storage.insert(format!("{p}cayley.u"), f32_to_bytes(&rotor.u));
+            storage.insert(format!("{p}cayley.v"), f32_to_bytes(&rotor.v));
+        }
+        if let Some(ref wy) = b.attn_wy {
+            if wy.k > 0 {
+                storage.insert(format!("{p}attn_wy.y"), f32_to_bytes(&wy.y));
+                storage.insert(format!("{p}attn_wy.t"), f32_to_bytes(&wy.t));
+            }
+        }
         storage.insert(format!("{p}norm_mlp.gamma"), f32_to_bytes(&b.norm_mlp.gamma));
-        storage.insert(format!("{p}mlp_gate.weight"), f32_to_bytes(&b.mlp_gate.weight));
-        storage.insert(format!("{p}mlp_up.weight"), f32_to_bytes(&b.mlp_up.weight));
-        storage.insert(format!("{p}mlp_down.weight"), f32_to_bytes(&b.mlp_down.weight));
+        if let Some(ref etf) = b.etf_mlp {
+            storage.insert(format!("{p}etf.gate_scale"), f32_to_bytes(etf.gate_scale()));
+            storage.insert(format!("{p}etf.gate_bias"), f32_to_bytes(etf.gate_bias()));
+            storage.insert(format!("{p}etf.out_scale"), f32_to_bytes(etf.out_scale()));
+        } else if let Some(ref symp) = b.symplectic {
+            for (l, sb) in symp.blocks.iter().enumerate() {
+                storage.insert(format!("{p}symp.{l}.w_v"), f32_to_bytes(&sb.w_v));
+                storage.insert(format!("{p}symp.{l}.b_v"), f32_to_bytes(&sb.b_v));
+                storage.insert(format!("{p}symp.{l}.w_t"), f32_to_bytes(&sb.w_t));
+                storage.insert(format!("{p}symp.{l}.b_t"), f32_to_bytes(&sb.b_t));
+            }
+        } else {
+            storage.insert(format!("{p}mlp_gate.weight"), f32_to_bytes(&b.mlp_gate.weight));
+            storage.insert(format!("{p}mlp_up.weight"), f32_to_bytes(&b.mlp_up.weight));
+            storage.insert(format!("{p}mlp_down.weight"), f32_to_bytes(&b.mlp_down.weight));
+        }
     }
     write_safetensors(model, storage, path)
 }
@@ -167,11 +216,43 @@ pub fn save_with_optimizer(
         dump(&mut storage, format!("{p}q_proj.weight"), &mb.q_proj_w, &vb.q_proj_w);
         dump(&mut storage, format!("{p}k_proj.weight"), &mb.k_proj_w, &vb.k_proj_w);
         dump(&mut storage, format!("{p}v_proj.weight"), &mb.v_proj_w, &vb.v_proj_w);
-        dump(&mut storage, format!("{p}o_proj.weight"), &mb.o_proj_w, &vb.o_proj_w);
+        if let (Some(mg), Some(vg), Some(mh), Some(vh)) = (
+            mb.o_proj_ldr_dg.as_ref(),
+            vb.o_proj_ldr_dg.as_ref(),
+            mb.o_proj_ldr_dh.as_ref(),
+            vb.o_proj_ldr_dh.as_ref(),
+        ) {
+            dump(&mut storage, format!("{p}o_proj_ldr.g"), mg, vg);
+            dump(&mut storage, format!("{p}o_proj_ldr.h"), mh, vh);
+        } else {
+            dump(&mut storage, format!("{p}o_proj.weight"), &mb.o_proj_w, &vb.o_proj_w);
+        }
+        if let (Some(mu), Some(vu), Some(mv), Some(vv)) = (
+            mb.cayley_du.as_ref(),
+            vb.cayley_du.as_ref(),
+            mb.cayley_dv.as_ref(),
+            vb.cayley_dv.as_ref(),
+        ) {
+            dump(&mut storage, format!("{p}cayley.u"), mu, vu);
+            dump(&mut storage, format!("{p}cayley.v"), mv, vv);
+        }
         dump(&mut storage, format!("{p}norm_mlp.gamma"), &mb.norm_mlp_gamma, &vb.norm_mlp_gamma);
-        dump(&mut storage, format!("{p}mlp_gate.weight"), &mb.mlp_gate_w, &vb.mlp_gate_w);
-        dump(&mut storage, format!("{p}mlp_up.weight"), &mb.mlp_up_w, &vb.mlp_up_w);
-        dump(&mut storage, format!("{p}mlp_down.weight"), &mb.mlp_down_w, &vb.mlp_down_w);
+        if let (Some(me), Some(ve)) = (mb.etf_mlp.as_ref(), vb.etf_mlp.as_ref()) {
+            dump(&mut storage, format!("{p}etf.gate_scale"), &me.d_gate_scale, &ve.d_gate_scale);
+            dump(&mut storage, format!("{p}etf.gate_bias"), &me.d_gate_bias, &ve.d_gate_bias);
+            dump(&mut storage, format!("{p}etf.out_scale"), &me.d_out_scale, &ve.d_out_scale);
+        } else if let (Some(ms), Some(vs)) = (mb.symplectic.as_ref(), vb.symplectic.as_ref()) {
+            for (l, (msb, vsb)) in ms.iter().zip(vs.iter()).enumerate() {
+                dump(&mut storage, format!("{p}symp.{l}.w_v"), &msb.dw_v, &vsb.dw_v);
+                dump(&mut storage, format!("{p}symp.{l}.b_v"), &msb.db_v, &vsb.db_v);
+                dump(&mut storage, format!("{p}symp.{l}.w_t"), &msb.dw_t, &vsb.dw_t);
+                dump(&mut storage, format!("{p}symp.{l}.b_t"), &msb.db_t, &vsb.db_t);
+            }
+        } else {
+            dump(&mut storage, format!("{p}mlp_gate.weight"), &mb.mlp_gate_w, &vb.mlp_gate_w);
+            dump(&mut storage, format!("{p}mlp_up.weight"), &mb.mlp_up_w, &vb.mlp_up_w);
+            dump(&mut storage, format!("{p}mlp_down.weight"), &mb.mlp_down_w, &vb.mlp_down_w);
+        }
     }
     // Optimizer step counter and optional LR schedule go in metadata.
     let mut metadata: HashMap<String, String> = vec![
@@ -266,17 +347,50 @@ fn fill_model_from_st(model: &mut ImageTransformer, st: &SafeTensors) -> Result<
     fill_vec(st, "pos_embed", &mut model.pos_embed)?;
     fill_vec(st, "final_norm.gamma", &mut model.final_norm.gamma)?;
     fill_vec(st, "lm_head.weight", &mut model.lm_head.weight)?;
+    let d = model.config.hidden_size;
     for (i, b) in model.blocks.iter_mut().enumerate() {
         let p = format!("blocks.{i}.");
         fill_vec(st, &format!("{p}norm_attn.gamma"), &mut b.norm_attn.gamma)?;
         fill_vec(st, &format!("{p}q_proj.weight"), &mut b.q_proj.weight)?;
         fill_vec(st, &format!("{p}k_proj.weight"), &mut b.k_proj.weight)?;
         fill_vec(st, &format!("{p}v_proj.weight"), &mut b.v_proj.weight)?;
-        fill_vec(st, &format!("{p}o_proj.weight"), &mut b.o_proj.weight)?;
+        if let Some(ref mut ldr) = b.o_proj_ldr {
+            fill_slice(st, &format!("{p}o_proj_ldr.g"), ldr.g_mut())?;
+            fill_slice(st, &format!("{p}o_proj_ldr.h"), ldr.h_mut())?;
+        } else {
+            fill_vec(st, &format!("{p}o_proj.weight"), &mut b.o_proj.weight)?;
+        }
+        if let Some(ref mut rotor) = b.cayley_rotor {
+            fill_vec(st, &format!("{p}cayley.u"), &mut rotor.u)?;
+            fill_vec(st, &format!("{p}cayley.v"), &mut rotor.v)?;
+        }
+        if let Ok(ty) = st.tensor(&format!("{p}attn_wy.y")) {
+            let n_y = ty.data().len() / 4;
+            if d > 0 && n_y % d == 0 && n_y > 0 {
+                let k = n_y / d;
+                let y = bytes_to_f32(ty.data(), ty.dtype(), n_y)?;
+                let mut t = vec![0.0_f32; k * k];
+                fill_vec(st, &format!("{p}attn_wy.t"), &mut t)?;
+                b.attn_wy = Some(CompactWy { y, t, dim: d, k });
+            }
+        }
         fill_vec(st, &format!("{p}norm_mlp.gamma"), &mut b.norm_mlp.gamma)?;
-        fill_vec(st, &format!("{p}mlp_gate.weight"), &mut b.mlp_gate.weight)?;
-        fill_vec(st, &format!("{p}mlp_up.weight"), &mut b.mlp_up.weight)?;
-        fill_vec(st, &format!("{p}mlp_down.weight"), &mut b.mlp_down.weight)?;
+        if let Some(ref mut etf) = b.etf_mlp {
+            fill_slice(st, &format!("{p}etf.gate_scale"), etf.gate_scale_mut())?;
+            fill_slice(st, &format!("{p}etf.gate_bias"), etf.gate_bias_mut())?;
+            fill_slice(st, &format!("{p}etf.out_scale"), etf.out_scale_mut())?;
+        } else if let Some(ref mut symp) = b.symplectic {
+            for (l, sb) in symp.blocks.iter_mut().enumerate() {
+                fill_vec(st, &format!("{p}symp.{l}.w_v"), &mut sb.w_v)?;
+                fill_vec(st, &format!("{p}symp.{l}.b_v"), &mut sb.b_v)?;
+                fill_vec(st, &format!("{p}symp.{l}.w_t"), &mut sb.w_t)?;
+                fill_vec(st, &format!("{p}symp.{l}.b_t"), &mut sb.b_t)?;
+            }
+        } else {
+            fill_vec(st, &format!("{p}mlp_gate.weight"), &mut b.mlp_gate.weight)?;
+            fill_vec(st, &format!("{p}mlp_up.weight"), &mut b.mlp_up.weight)?;
+            fill_vec(st, &format!("{p}mlp_down.weight"), &mut b.mlp_down.weight)?;
+        }
     }
     Ok(())
 }
@@ -294,21 +408,57 @@ fn fill_optimizer_from_st(opt: &mut AdamW, st: &SafeTensors) -> Result<()> {
         fill_pair(st, &format!("{p}q_proj.weight"), &mut mb.q_proj_w, &mut vb.q_proj_w)?;
         fill_pair(st, &format!("{p}k_proj.weight"), &mut mb.k_proj_w, &mut vb.k_proj_w)?;
         fill_pair(st, &format!("{p}v_proj.weight"), &mut mb.v_proj_w, &mut vb.v_proj_w)?;
-        fill_pair(st, &format!("{p}o_proj.weight"), &mut mb.o_proj_w, &mut vb.o_proj_w)?;
+        if let (Some(mg), Some(vg), Some(mh), Some(vh)) = (
+            mb.o_proj_ldr_dg.as_mut(),
+            vb.o_proj_ldr_dg.as_mut(),
+            mb.o_proj_ldr_dh.as_mut(),
+            vb.o_proj_ldr_dh.as_mut(),
+        ) {
+            fill_pair(st, &format!("{p}o_proj_ldr.g"), mg, vg)?;
+            fill_pair(st, &format!("{p}o_proj_ldr.h"), mh, vh)?;
+        } else {
+            fill_pair(st, &format!("{p}o_proj.weight"), &mut mb.o_proj_w, &mut vb.o_proj_w)?;
+        }
+        if let (Some(mu), Some(vu), Some(mv), Some(vv)) = (
+            mb.cayley_du.as_mut(),
+            vb.cayley_du.as_mut(),
+            mb.cayley_dv.as_mut(),
+            vb.cayley_dv.as_mut(),
+        ) {
+            fill_pair(st, &format!("{p}cayley.u"), mu, vu)?;
+            fill_pair(st, &format!("{p}cayley.v"), mv, vv)?;
+        }
         fill_pair(st, &format!("{p}norm_mlp.gamma"), &mut mb.norm_mlp_gamma, &mut vb.norm_mlp_gamma)?;
-        fill_pair(st, &format!("{p}mlp_gate.weight"), &mut mb.mlp_gate_w, &mut vb.mlp_gate_w)?;
-        fill_pair(st, &format!("{p}mlp_up.weight"), &mut mb.mlp_up_w, &mut vb.mlp_up_w)?;
-        fill_pair(st, &format!("{p}mlp_down.weight"), &mut mb.mlp_down_w, &mut vb.mlp_down_w)?;
+        if let (Some(me), Some(ve)) = (mb.etf_mlp.as_mut(), vb.etf_mlp.as_mut()) {
+            fill_pair(st, &format!("{p}etf.gate_scale"), &mut me.d_gate_scale, &mut ve.d_gate_scale)?;
+            fill_pair(st, &format!("{p}etf.gate_bias"), &mut me.d_gate_bias, &mut ve.d_gate_bias)?;
+            fill_pair(st, &format!("{p}etf.out_scale"), &mut me.d_out_scale, &mut ve.d_out_scale)?;
+        } else if let (Some(ms), Some(vs)) = (mb.symplectic.as_mut(), vb.symplectic.as_mut()) {
+            for (l, (msb, vsb)) in ms.iter_mut().zip(vs.iter_mut()).enumerate() {
+                fill_pair(st, &format!("{p}symp.{l}.w_v"), &mut msb.dw_v, &mut vsb.dw_v)?;
+                fill_pair(st, &format!("{p}symp.{l}.b_v"), &mut msb.db_v, &mut vsb.db_v)?;
+                fill_pair(st, &format!("{p}symp.{l}.w_t"), &mut msb.dw_t, &mut vsb.dw_t)?;
+                fill_pair(st, &format!("{p}symp.{l}.b_t"), &mut msb.db_t, &mut vsb.db_t)?;
+            }
+        } else {
+            fill_pair(st, &format!("{p}mlp_gate.weight"), &mut mb.mlp_gate_w, &mut vb.mlp_gate_w)?;
+            fill_pair(st, &format!("{p}mlp_up.weight"), &mut mb.mlp_up_w, &mut vb.mlp_up_w)?;
+            fill_pair(st, &format!("{p}mlp_down.weight"), &mut mb.mlp_down_w, &mut vb.mlp_down_w)?;
+        }
     }
     Ok(())
 }
 
-fn fill_vec(st: &SafeTensors, name: &str, dst: &mut Vec<f32>) -> Result<()> {
+fn fill_slice(st: &SafeTensors, name: &str, dst: &mut [f32]) -> Result<()> {
     let t = st.tensor(name)
         .map_err(|_| ImageGenError::MissingTensor(name.to_string()))?;
     let parsed = bytes_to_f32(t.data(), t.dtype(), dst.len())?;
     dst.copy_from_slice(&parsed);
     Ok(())
+}
+
+fn fill_vec(st: &SafeTensors, name: &str, dst: &mut Vec<f32>) -> Result<()> {
+    fill_slice(st, name, dst.as_mut_slice())
 }
 
 fn fill_pair(st: &SafeTensors, base: &str, m: &mut Vec<f32>, v: &mut Vec<f32>) -> Result<()> {
@@ -367,17 +517,29 @@ mod tests {
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
             use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 
     #[test]
     fn legacy_config_defaults_to_absolute_positions() {
         let mut json = serde_json::to_value(ConfigJson::from(&tiny_cfg())).unwrap();
-        json.as_object_mut().unwrap().remove("stable_image_positions");
-        json.as_object_mut().unwrap().remove("use_rope_2d");
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("stable_image_positions");
+        obj.remove("use_rope_2d");
+        obj.remove("mlp_type");
+        obj.remove("cayley_rotor_rank");
+        obj.remove("ldr_proj_rank");
+        obj.remove("wy_precond_rank");
+        obj.remove("tropical_attn_topk");
         let parsed: ConfigJson = serde_json::from_value(json).unwrap();
         assert!(!parsed.stable_image_positions);
         assert!(!parsed.use_rope_2d);
+        assert_eq!(parsed.mlp_type, ExoticMlpType::SwiGlu);
+        assert_eq!(parsed.cayley_rotor_rank, 0);
+        assert_eq!(parsed.ldr_proj_rank, 0);
+        assert_eq!(parsed.wy_precond_rank, 0);
+        assert_eq!(parsed.tropical_attn_topk, 0);
     }
 
     #[test]

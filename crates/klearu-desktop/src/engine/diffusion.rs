@@ -88,7 +88,46 @@ pub struct DiffusionConfig {
     /// separate from the AnimateDiff one above: different model family,
     /// different loader, and it supports start/end frame conditioning.
     pub wan_root: Option<PathBuf>,
+
+    // ---- exotic linear algebra & acceleration ------------------------------
+    /// Weight quantization (`image.weight_quant`):
+    /// `"bf16"` | `"q8"` | `"q4"` | `"svdq4"` | `"e8"` | `"svde8"` |
+    /// `"leech2.5"` | `"leech1.5"` | `"svdleech2.5"` | `"svdleech1.5"`.
+    #[serde(default)]
+    pub weight_quant: Option<String>,
+    /// Compact WY Householder outlier-alignment rank (`image.wy_rank`: `0` = off).
+    #[serde(default)]
+    pub wy_rank: usize,
+    /// Text encoder quantization (`image.text_encoder_quant`):
+    /// `"none"` | `"leech2.5"` | `"leech1.5"` | `"e8-3"` | `"e8-2"`.
+    #[serde(default)]
+    pub text_encoder_quant: Option<String>,
+    /// Sub-quadratic attention acceleration (`image.exotic_attn`):
+    /// `"none"` | `"maxvol"` | `"fmm"` | `"hss"`.
+    #[serde(default)]
+    pub exotic_attn: Option<String>,
+    /// Rank for MaxVol/ACA, leaf size for FMM, or tile size for HSS (`image.exotic_attn_param`).
+    #[serde(default)]
+    pub exotic_attn_param: Option<usize>,
+    /// AMG V-Cycle multi-frequency denoiser (`image.amg_denoise`):
+    /// `"none"` or `"<levels>[:<blend>]"`, e.g. `"3:0.15"`.
+    #[serde(default)]
+    pub amg_denoise: Option<String>,
+    /// SD/SDXL DeepCache skip-branch reuse interval (`image.deepcache`: `0` = off, `2` / `3`).
+    #[serde(default)]
+    pub deepcache_interval: usize,
+    /// Token Merging (ToMeSD) ratio (`image.tome_ratio`: e.g. `0.25`, `0.5`).
+    #[serde(default)]
+    pub tome_ratio: Option<f32>,
 }
+
+/// Process-wide tracker for `KLEARU_*` environment variables mutated by
+/// [`DiffusionConfig::apply_runtime_env`], so clearing a Desktop UI setting
+/// removes only variables previously set by Desktop (or explicitly set to off)
+/// without races.
+static DESKTOP_DIFFUSION_ENV_OWNED: std::sync::OnceLock<
+    Mutex<std::collections::HashSet<&'static str>>,
+> = std::sync::OnceLock::new();
 
 impl DiffusionConfig {
     /// Load every `image.*` setting from SQLite, normalizing blank strings to
@@ -124,8 +163,218 @@ impl DiffusionConfig {
             output_dir: get("image.output_dir").map(PathBuf::from),
             motion_adapter: get("image.motion_adapter").map(PathBuf::from),
             wan_root: get("image.wan_root").map(PathBuf::from),
+            weight_quant: get("image.weight_quant"),
+            wy_rank: get("image.wy_rank")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0),
+            text_encoder_quant: get("image.text_encoder_quant"),
+            exotic_attn: get("image.exotic_attn"),
+            exotic_attn_param: get("image.exotic_attn_param")
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0),
+            amg_denoise: get("image.amg_denoise"),
+            deepcache_interval: get("image.deepcache")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0),
+            tome_ratio: get("image.tome_ratio")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&r| r.is_finite() && r > 0.0),
         }
     }
+
+    /// Canonical resident-cache signature fragment for load-time quantization
+    /// settings (`weight_quant`, `wy_rank`, `text_encoder_quant`).
+    ///
+    /// Runtime-only knobs (`exotic_attn`, `amg_denoise`, `deepcache_interval`,
+    /// `tome_ratio`) are deliberately excluded so changing them takes effect
+    /// immediately without triggering a multi-GB resident reload.
+    pub fn quant_signature(&self) -> String {
+        let wq = self
+            .weight_quant
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "bf16" | "none" | "off"))
+            .unwrap_or_else(|| "bf16".to_string());
+        let teq = self
+            .text_encoder_quant
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "none" | "off"))
+            .unwrap_or_else(|| "none".to_string());
+        format!("wq={wq}|wy={}|teq={teq}", self.wy_rank)
+    }
+
+    /// Apply this config's exotic linear-algebra & acceleration knobs to the
+    /// `KLEARU_*` process environment variables read by `klearu-diffusion`
+    /// loaders and runtime kernels.
+    ///
+    /// Explicitly configured off-values (`"bf16"`, `"none"`, `"off"`, `"0"`)
+    /// remove the corresponding env var; unset (`None` / `0`) fields only clear
+    /// variables previously set by Desktop so CLI launch env vars still work.
+    pub fn apply_runtime_env(&self) {
+        let owned_lock = DESKTOP_DIFFUSION_ENV_OWNED
+            .get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let mut owned = owned_lock.lock();
+
+        let set_env = |owned: &mut std::collections::HashSet<&'static str>,
+                       key: &'static str,
+                       val: &str| {
+            std::env::set_var(key, val);
+            owned.insert(key);
+        };
+        let clear_env = |owned: &mut std::collections::HashSet<&'static str>,
+                         key: &'static str,
+                         force: bool| {
+            if owned.remove(key) || force {
+                std::env::remove_var(key);
+            }
+        };
+
+        // 1. Transformer / UNet weight quantization (`KLEARU_WEIGHT_QUANT`)
+        match self.weight_quant.as_deref() {
+            Some(raw) => {
+                let t = raw.trim().to_ascii_lowercase();
+                if t.is_empty() || matches!(t.as_str(), "bf16" | "none" | "off") {
+                    clear_env(&mut owned, "KLEARU_WEIGHT_QUANT", true);
+                } else {
+                    set_env(&mut owned, "KLEARU_WEIGHT_QUANT", &t);
+                }
+            }
+            None => clear_env(&mut owned, "KLEARU_WEIGHT_QUANT", false),
+        }
+
+        // 2. Compact WY outlier-alignment rank (`KLEARU_WEIGHT_QUANT_WY`, `KLEARU_TEXT_ENCODER_WY`)
+        if self.wy_rank > 0 {
+            let s = self.wy_rank.to_string();
+            set_env(&mut owned, "KLEARU_WEIGHT_QUANT_WY", &s);
+            set_env(&mut owned, "KLEARU_TEXT_ENCODER_WY", &s);
+        } else {
+            clear_env(&mut owned, "KLEARU_WEIGHT_QUANT_WY", false);
+            clear_env(&mut owned, "KLEARU_TEXT_ENCODER_WY", false);
+        }
+
+        // 3. Text encoder lattice quantization (`KLEARU_TEXT_ENCODER_LEECH`, `KLEARU_TEXT_ENCODER_E8`)
+        match self.text_encoder_quant.as_deref() {
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "leech2.5" | "leech_2_5" | "leech-2.5" | "leech25" | "2.5" => {
+                    set_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", "2.5");
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", true);
+                }
+                "leech1.5" | "leech_1_5" | "leech-1.5" | "leech15" | "1.5" => {
+                    set_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", "1.5");
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", true);
+                }
+                "e8-3" | "e8_3" | "e83" | "3" => {
+                    set_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", "3");
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", true);
+                }
+                "e8-2" | "e8_2" | "e82" | "2" => {
+                    set_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", "2");
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", true);
+                }
+                "" | "none" | "off" => {
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", true);
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", true);
+                }
+                _ => {
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", false);
+                    clear_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", false);
+                }
+            },
+            None => {
+                clear_env(&mut owned, "KLEARU_TEXT_ENCODER_LEECH", false);
+                clear_env(&mut owned, "KLEARU_TEXT_ENCODER_E8", false);
+            }
+        }
+
+        // 4. Exotic sub-quadratic / hierarchical attention (`KLEARU_EXOTIC_ATTN`, `KLEARU_HSS_ATTN`)
+        match self.exotic_attn.as_deref() {
+            Some(raw) => {
+                let lower = raw.trim().to_ascii_lowercase();
+                if lower.is_empty() || matches!(lower.as_str(), "none" | "off" | "0" | "false") {
+                    clear_env(&mut owned, "KLEARU_EXOTIC_ATTN", true);
+                    clear_env(&mut owned, "KLEARU_HSS_ATTN", true);
+                } else if lower == "hss" {
+                    let hss_val = match self.exotic_attn_param {
+                        Some(tile) if tile > 0 => format!("{tile}:1"),
+                        _ => "1".to_string(),
+                    };
+                    set_env(&mut owned, "KLEARU_HSS_ATTN", &hss_val);
+                    clear_env(&mut owned, "KLEARU_EXOTIC_ATTN", true);
+                } else if let Some(rest) = lower.strip_prefix("hss:") {
+                    set_env(&mut owned, "KLEARU_HSS_ATTN", rest);
+                    clear_env(&mut owned, "KLEARU_EXOTIC_ATTN", true);
+                } else if matches!(lower.as_str(), "maxvol" | "maxvol_aca" | "aca") {
+                    let mv_val = match self.exotic_attn_param {
+                        Some(rank) if rank > 0 => format!("maxvol:{rank}"),
+                        _ => "maxvol".to_string(),
+                    };
+                    set_env(&mut owned, "KLEARU_EXOTIC_ATTN", &mv_val);
+                    clear_env(&mut owned, "KLEARU_HSS_ATTN", true);
+                } else if lower == "fmm" {
+                    let fmm_val = match self.exotic_attn_param {
+                        Some(leaf) if leaf > 0 => format!("fmm:{leaf}"),
+                        _ => "fmm".to_string(),
+                    };
+                    set_env(&mut owned, "KLEARU_EXOTIC_ATTN", &fmm_val);
+                    clear_env(&mut owned, "KLEARU_HSS_ATTN", true);
+                } else {
+                    set_env(&mut owned, "KLEARU_EXOTIC_ATTN", &lower);
+                    clear_env(&mut owned, "KLEARU_HSS_ATTN", true);
+                }
+            }
+            None => {
+                clear_env(&mut owned, "KLEARU_EXOTIC_ATTN", false);
+                clear_env(&mut owned, "KLEARU_HSS_ATTN", false);
+            }
+        }
+
+        // 5. AMG V-Cycle multi-frequency latent denoiser (`KLEARU_AMG_DENOISE`)
+        match self.amg_denoise.as_deref() {
+            Some(raw) => {
+                let t = raw.trim().to_ascii_lowercase();
+                if t.is_empty() || matches!(t.as_str(), "none" | "off" | "0" | "false") {
+                    clear_env(&mut owned, "KLEARU_AMG_DENOISE", true);
+                } else {
+                    set_env(&mut owned, "KLEARU_AMG_DENOISE", &t);
+                }
+            }
+            None => clear_env(&mut owned, "KLEARU_AMG_DENOISE", false),
+        }
+
+        // 6. SD/SDXL DeepCache skip-branch reuse interval (`KLEARU_SD_DEEPCACHE`)
+        if self.deepcache_interval >= 2 {
+            let s = self.deepcache_interval.to_string();
+            set_env(&mut owned, "KLEARU_SD_DEEPCACHE", &s);
+        } else {
+            clear_env(&mut owned, "KLEARU_SD_DEEPCACHE", false);
+        }
+
+        // 7. Token Merging ratio (`KLEARU_TOME_RATIO`)
+        if let Some(r) = self.tome_ratio.filter(|&r| r.is_finite() && r > 0.0) {
+            let s = format!("{r}");
+            set_env(&mut owned, "KLEARU_TOME_RATIO", &s);
+        } else {
+            clear_env(&mut owned, "KLEARU_TOME_RATIO", false);
+        }
+    }
+}
+
+/// Build the resident cache signature for SD/SDXL checkpoints, including
+/// load-time quantization settings so changing quantization triggers reload.
+pub fn sd_resident_signature(
+    checkpoint: &Path,
+    tokenizer_l: &Path,
+    tokenizer_g: Option<&Path>,
+    cfg: &DiffusionConfig,
+) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        checkpoint.display(),
+        tokenizer_l.display(),
+        tokenizer_g.map(|p| p.display().to_string()).unwrap_or_default(),
+        cfg.quant_signature(),
+    )
 }
 
 /// Parse a comma-, semicolon-, or newline-separated Krea 2 LoRA setting into
@@ -773,6 +1022,7 @@ impl DiffusionEngine {
         }
 
         let cfg = self.config.lock().clone();
+        cfg.apply_runtime_env();
         let binary = resolve_binary(cfg.sd_generate_path.as_deref())?;
         let checkpoint = cfg
             .checkpoint
@@ -987,6 +1237,7 @@ impl DiffusionEngine {
         }
 
         let cfg = self.config.lock().clone();
+        cfg.apply_runtime_env();
         let checkpoint = cfg
             .checkpoint
             .clone()
@@ -1005,12 +1256,15 @@ impl DiffusionEngine {
             pid: None,
         });
 
+        #[cfg(target_os = "macos")]
+        let quant_sig = cfg.quant_signature();
+
         // HiDream-O1 is a directory model (Qwen3-VL, no VAE, self-contained
         // tokenizer) — detect and dispatch to its own runner before the
         // SD/SDXL CLIP-tokenizer requirement.
         #[cfg(target_os = "macos")]
         if klearu_diffusion::hidream::runner::is_hidream_dir(&checkpoint) {
-            let signature = checkpoint.display().to_string();
+            let signature = format!("{}|{quant_sig}", checkpoint.display());
             return self
                 .generate_hidream_in_process(
                     checkpoint,
@@ -1044,8 +1298,8 @@ impl DiffusionEngine {
                 variant,
                 offload_text_encoder: cfg.krea2_offload_text_encoder,
             };
-            // Component, LoRA, offload, and variant changes invalidate the resident runner too.
-            let signature = format!("krea2|{spec:?}");
+            // Component, LoRA, offload, variant, and quantization changes invalidate the resident runner.
+            let signature = format!("krea2|{spec:?}|{quant_sig}");
             return self
                 .generate_krea2_in_process(spec, signature, req, job_id, events)
                 .await;
@@ -1067,7 +1321,7 @@ impl DiffusionEngine {
             };
             let pd = |p: &Option<PathBuf>| p.as_ref().map(|x| x.display().to_string()).unwrap_or_default();
             let signature = format!(
-                "flux|{}|{}|{}|{}|{}|{}",
+                "flux|{}|{}|{}|{}|{}|{}|{quant_sig}",
                 checkpoint.display(), clip_tok.display(), t5_tok.display(),
                 pd(&comps.vae), pd(&comps.clip_l), pd(&comps.t5),
             );
@@ -1089,11 +1343,11 @@ impl DiffusionEngine {
             force_variant: None,
             gpu_residence: true,
         };
-        let signature = format!(
-            "{}|{}|{}",
-            checkpoint.display(),
-            tokenizer_l.display(),
-            tokenizer_g.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        let signature = sd_resident_signature(
+            &checkpoint,
+            &tokenizer_l,
+            tokenizer_g.as_deref(),
+            &cfg,
         );
 
         let residents_handle = self.residents.clone();
@@ -1452,6 +1706,7 @@ impl DiffusionEngine {
             return Err(DesktopError::engine("another generation is already running"));
         }
         let cfg = self.config.lock().clone();
+        cfg.apply_runtime_env();
         let checkpoint = cfg.checkpoint.clone()
             .ok_or_else(|| DesktopError::bad_input("image.checkpoint not configured"))?;
         let tokenizer_l = cfg.tokenizer_l.clone()
@@ -1465,9 +1720,12 @@ impl DiffusionEngine {
             force_variant: None,
             gpu_residence: true, // per-frame GPU spatial via proven image-gen path
         };
-        let signature = format!("{}|{}|{}",
-            checkpoint.display(), tokenizer_l.display(),
-            tokenizer_g.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+        let signature = sd_resident_signature(
+            &checkpoint,
+            &tokenizer_l,
+            tokenizer_g.as_deref(),
+            &cfg,
+        );
 
         let job_id = { let mut n = self.next_id.lock(); *n += 1; *n };
         self.in_proc_abort.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1580,9 +1838,9 @@ impl DiffusionEngine {
         if self.busy() {
             return Err(DesktopError::engine("another generation is already running"));
         }
-        let root = self
-            .config
-            .lock()
+        let cfg = self.config.lock().clone();
+        cfg.apply_runtime_env();
+        let root = cfg
             .wan_root
             .clone()
             .ok_or_else(|| DesktopError::bad_input("image.wan_root not configured"))?;
@@ -1592,7 +1850,7 @@ impl DiffusionEngine {
                 root.display()
             )));
         }
-        let signature = root.display().to_string();
+        let signature = format!("{}|{}", root.display(), cfg.quant_signature());
 
         let job_id = { let mut n = self.next_id.lock(); *n += 1; *n };
         self.in_proc_abort.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2015,6 +2273,119 @@ mod tests {
             assert!(info_aio.lora_error.as_deref().unwrap_or("").contains("not found"));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diffusion_config_from_memory_signature_and_env() {
+        let dir = std::env::temp_dir().join(format!(
+            "klearu-desktop-diff-cfg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::memory::MemoryStore::open(&dir.join("test.sqlite")).unwrap();
+
+        let env_keys = [
+            "KLEARU_WEIGHT_QUANT",
+            "KLEARU_WEIGHT_QUANT_WY",
+            "KLEARU_TEXT_ENCODER_WY",
+            "KLEARU_TEXT_ENCODER_LEECH",
+            "KLEARU_TEXT_ENCODER_E8",
+            "KLEARU_EXOTIC_ATTN",
+            "KLEARU_HSS_ATTN",
+            "KLEARU_AMG_DENOISE",
+            "KLEARU_SD_DEEPCACHE",
+            "KLEARU_TOME_RATIO",
+        ];
+        let saved: Vec<(&str, Option<String>)> = env_keys
+            .iter()
+            .map(|&k| (k, std::env::var(k).ok()))
+            .collect();
+        for &k in &env_keys {
+            std::env::remove_var(k);
+        }
+
+        store.settings_set("image.weight_quant", "leech2.5").unwrap();
+        store.settings_set("image.wy_rank", "16").unwrap();
+        store.settings_set("image.text_encoder_quant", "leech1.5").unwrap();
+        store.settings_set("image.exotic_attn", "maxvol").unwrap();
+        store.settings_set("image.exotic_attn_param", "48").unwrap();
+        store.settings_set("image.amg_denoise", "3:0.15").unwrap();
+        store.settings_set("image.deepcache", "2").unwrap();
+        store.settings_set("image.tome_ratio", "0.25").unwrap();
+
+        let cfg = DiffusionConfig::from_memory(&store);
+        assert_eq!(cfg.weight_quant.as_deref(), Some("leech2.5"));
+        assert_eq!(cfg.wy_rank, 16);
+        assert_eq!(cfg.text_encoder_quant.as_deref(), Some("leech1.5"));
+        assert_eq!(cfg.exotic_attn.as_deref(), Some("maxvol"));
+        assert_eq!(cfg.exotic_attn_param, Some(48));
+        assert_eq!(cfg.amg_denoise.as_deref(), Some("3:0.15"));
+        assert_eq!(cfg.deepcache_interval, 2);
+        assert!((cfg.tome_ratio.unwrap() - 0.25).abs() < 1e-6);
+
+        // Resident cache signature changes when load-time quant/WY/text-encoder changes,
+        // but remains identical when runtime-only knobs change.
+        let ck = Path::new("/models/sdxl.safetensors");
+        let tok = Path::new("/models/clip_l.json");
+        let sig1 = sd_resident_signature(ck, tok, None, &cfg);
+
+        let mut cfg_runtime_change = cfg.clone();
+        cfg_runtime_change.exotic_attn = Some("fmm".into());
+        cfg_runtime_change.amg_denoise = Some("none".into());
+        cfg_runtime_change.deepcache_interval = 3;
+        cfg_runtime_change.tome_ratio = Some(0.5);
+        assert_eq!(sig1, sd_resident_signature(ck, tok, None, &cfg_runtime_change));
+
+        let mut cfg_quant_change = cfg.clone();
+        cfg_quant_change.weight_quant = Some("svdleech2.5".into());
+        assert_ne!(sig1, sd_resident_signature(ck, tok, None, &cfg_quant_change));
+
+        let mut cfg_wy_change = cfg.clone();
+        cfg_wy_change.wy_rank = 32;
+        assert_ne!(sig1, sd_resident_signature(ck, tok, None, &cfg_wy_change));
+
+        let mut cfg_te_change = cfg.clone();
+        cfg_te_change.text_encoder_quant = Some("e8-3".into());
+        assert_ne!(sig1, sd_resident_signature(ck, tok, None, &cfg_te_change));
+
+        // Applying runtime env sets every configured KLEARU_* variable.
+        cfg.apply_runtime_env();
+        assert_eq!(std::env::var("KLEARU_WEIGHT_QUANT").ok().as_deref(), Some("leech2.5"));
+        assert_eq!(std::env::var("KLEARU_WEIGHT_QUANT_WY").ok().as_deref(), Some("16"));
+        assert_eq!(std::env::var("KLEARU_TEXT_ENCODER_WY").ok().as_deref(), Some("16"));
+        assert_eq!(std::env::var("KLEARU_TEXT_ENCODER_LEECH").ok().as_deref(), Some("1.5"));
+        assert!(std::env::var("KLEARU_TEXT_ENCODER_E8").is_err());
+        assert_eq!(std::env::var("KLEARU_EXOTIC_ATTN").ok().as_deref(), Some("maxvol:48"));
+        assert!(std::env::var("KLEARU_HSS_ATTN").is_err());
+        assert_eq!(std::env::var("KLEARU_AMG_DENOISE").ok().as_deref(), Some("3:0.15"));
+        assert_eq!(std::env::var("KLEARU_SD_DEEPCACHE").ok().as_deref(), Some("2"));
+        assert_eq!(std::env::var("KLEARU_TOME_RATIO").ok().as_deref(), Some("0.25"));
+
+        // Switching to HSS + E8 text encoder swaps mutually exclusive env vars.
+        let mut cfg_hss = cfg.clone();
+        cfg_hss.exotic_attn = Some("hss".into());
+        cfg_hss.exotic_attn_param = None;
+        cfg_hss.text_encoder_quant = Some("e8-3".into());
+        cfg_hss.apply_runtime_env();
+        assert_eq!(std::env::var("KLEARU_HSS_ATTN").ok().as_deref(), Some("1"));
+        assert!(std::env::var("KLEARU_EXOTIC_ATTN").is_err());
+        assert_eq!(std::env::var("KLEARU_TEXT_ENCODER_E8").ok().as_deref(), Some("3"));
+        assert!(std::env::var("KLEARU_TEXT_ENCODER_LEECH").is_err());
+
+        // Resetting everything clears Desktop-owned env vars cleanly.
+        DiffusionConfig::default().apply_runtime_env();
+        for &k in &env_keys {
+            assert!(std::env::var(k).is_err(), "expected {k} to be cleared");
+        }
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
