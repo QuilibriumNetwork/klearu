@@ -1,3 +1,4 @@
+use klearu_accel::simd::{scatter_add_simd, sparse_dot_dense_simd};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -29,28 +30,36 @@ impl SparseVector {
 
     /// Build a sparse vector from `(index, value)` pairs.
     ///
-    /// The pairs are sorted by index.  If duplicate indices appear their
-    /// values are summed.  Zero-valued entries that result from cancellation
-    /// are *not* pruned so that the caller can reason about which indices
-    /// were explicitly provided.
+    /// The pairs are sorted by index. If duplicate indices appear their values
+    /// are summed. Zero-valued entries (including those that cancel to zero)
+    /// are stripped so that `indices` only stores genuine non-zeros.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any index is `>= dim`.
     pub fn from_pairs(dim: usize, mut pairs: Vec<(u32, f32)>) -> Self {
         pairs.sort_by_key(|&(idx, _)| idx);
 
         let mut indices: Vec<u32> = Vec::with_capacity(pairs.len());
         let mut values: Vec<f32> = Vec::with_capacity(pairs.len());
 
-        for (idx, val) in pairs {
-            debug_assert!((idx as usize) < dim, "index {idx} out of bounds for dim {dim}");
-            if let Some(last) = indices.last() {
-                if *last == idx {
-                    // Duplicate index -- accumulate.
-                    let v = values.last_mut().unwrap();
-                    *v += val;
-                    continue;
-                }
+        let mut i = 0;
+        while i < pairs.len() {
+            let idx = pairs[i].0;
+            assert!(
+                (idx as usize) < dim,
+                "SparseVector::from_pairs: index {idx} out of bounds for dim {dim}"
+            );
+            let mut acc = pairs[i].1;
+            i += 1;
+            while i < pairs.len() && pairs[i].0 == idx {
+                acc += pairs[i].1;
+                i += 1;
             }
-            indices.push(idx);
-            values.push(val);
+            if acc != 0.0 {
+                indices.push(idx);
+                values.push(acc);
+            }
         }
 
         Self { indices, values, dim }
@@ -74,30 +83,43 @@ impl SparseVector {
     }
 
     /// Expand the sparse representation into a full dense vector.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `indices.len() != values.len()` or any index is `>= self.dim`.
     pub fn to_dense(&self) -> Vec<f32> {
+        assert_eq!(self.indices.len(), self.values.len());
         let mut dense = vec![0.0_f32; self.dim];
         for (&idx, &val) in self.indices.iter().zip(self.values.iter()) {
-            dense[idx as usize] = val;
+            let i = idx as usize;
+            assert!(
+                i < self.dim,
+                "SparseVector::to_dense: index {idx} out of bounds for dim {}",
+                self.dim
+            );
+            dense[i] = val;
         }
         dense
     }
 
-    /// Gather-based dot product with a dense vector.
+    /// Gather-based dot product with a dense vector (SIMD-accelerated).
     ///
     /// Only the indices stored in `self` are touched in `dense`, making this
     /// O(nnz) rather than O(dim).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `indices.len() != values.len()`, `dense.len() < self.dim`,
+    /// or any index is out of bounds.
     pub fn dot_dense(&self, dense: &[f32]) -> f32 {
-        debug_assert!(
+        assert_eq!(self.indices.len(), self.values.len());
+        assert!(
             dense.len() >= self.dim,
-            "dense vector length {} < sparse dim {}",
+            "SparseVector::dot_dense: dense vector length {} < sparse dim {}",
             dense.len(),
             self.dim,
         );
-        self.indices
-            .iter()
-            .zip(self.values.iter())
-            .map(|(&idx, &val)| val * dense[idx as usize])
-            .sum()
+        sparse_dot_dense_simd(&self.indices, &self.values, dense)
     }
 
     /// Merge-based intersection dot product between two sparse vectors.
@@ -126,11 +148,14 @@ impl SparseVector {
     }
 
     /// Scatter-add into a dense vector: `dense[idx] += scale * val` for every
-    /// stored `(idx, val)`.
+    /// stored `(idx, val)` (SIMD-accelerated & bounds-checked).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `indices.len() != values.len()` or any index is `>= dense.len()`.
     pub fn add_to_dense(&self, dense: &mut [f32], scale: f32) {
-        for (&idx, &val) in self.indices.iter().zip(self.values.iter()) {
-            dense[idx as usize] += scale * val;
-        }
+        assert_eq!(self.indices.len(), self.values.len());
+        scatter_add_simd(&self.indices, &self.values, dense, scale);
     }
 
     /// Number of stored (non-zero) entries.
@@ -448,6 +473,44 @@ mod tests {
         let v = SparseVector::from_pairs(1, vec![(0, 42.0)]);
         assert_eq!(v.to_dense(), vec![42.0]);
         assert_eq!(v.dot_dense(&[2.0]), 84.0);
+    }
+
+    #[test]
+    fn test_from_pairs_strips_zero_and_cancelled_entries() {
+        let v = SparseVector::from_pairs(
+            6,
+            vec![(1, 0.0), (2, 3.0), (2, -3.0), (4, 1.5), (4, -1.5), (4, 2.0)],
+        );
+        assert_eq!(v.indices, vec![4]);
+        assert_eq!(v.values, vec![2.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn test_from_pairs_oob_panics() {
+        let _ = SparseVector::from_pairs(4, vec![(4, 1.0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn test_to_dense_oob_panics() {
+        let v = SparseVector {
+            indices: vec![5],
+            values: vec![1.0],
+            dim: 4,
+        };
+        let _ = v.to_dense();
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_dot_dense_oob_panics() {
+        let v = SparseVector {
+            indices: vec![5],
+            values: vec![1.0],
+            dim: 4,
+        };
+        let _ = v.dot_dense(&[1.0; 4]);
     }
 
     #[test]

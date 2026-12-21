@@ -41,7 +41,9 @@ pub fn load_swin_model(model_dir: &Path, config: SwinConfig) -> Result<SwinModel
         }
     }
 
-    Ok(model)
+    Err(VisionError::WeightLoad(
+        "load_swin_model is incomplete: stage block & downsample weights are not yet mapped; refusing to return a zero-initialized backbone".into(),
+    ))
 }
 
 fn load_swin_weight(

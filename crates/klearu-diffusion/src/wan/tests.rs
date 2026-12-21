@@ -612,8 +612,13 @@ fn start_and_end_conditioning_zero_both_ends_of_the_timesteps() {
 #[test]
 fn cfg_interval_selects_the_expected_steps() {
     use super::pipeline::WanGenConfig;
-    let base = WanGenConfig { num_steps: 10, flow_shift: 5.0, guidance_scale: 5.0,
-                              cfg_interval: (0.0, 1.0) };
+    let base = WanGenConfig {
+        num_steps: 10,
+        flow_shift: 5.0,
+        guidance_scale: 5.0,
+        cfg_interval: (0.0, 1.0),
+        teacache_thresh: 0.0,
+    };
     // Default: guidance on every step, so two forwards each.
     assert!((0..10).all(|i| base.cfg_applies_at(i, 10)));
     assert_eq!(base.forward_count(), 20);
@@ -889,7 +894,7 @@ fn tiny_pipeline_runs_end_to_end() {
     let mut negative = vec![0.0_f32; n_ctx * dit_cfg.text_dim];
     fill(&mut negative, 7.0);
 
-    let cfg = WanGenConfig { num_steps: 3, flow_shift: 5.0, guidance_scale: 5.0 , cfg_interval: (0.0, 1.0) };
+    let cfg = WanGenConfig { num_steps: 3, flow_shift: 5.0, guidance_scale: 5.0, cfg_interval: (0.0, 1.0), teacache_thresh: 0.0 };
     let mask = vec![1.0_f32; dims.0 * dims.1 * dims.2];
 
     let mut seen = 0usize;
@@ -950,7 +955,7 @@ fn guidance_scale_of_one_skips_the_negative_pass() {
     fill(&mut negative, 7.0);
     let mask = vec![1.0_f32; dims.0 * dims.1 * dims.2];
 
-    let cfg = WanGenConfig { num_steps: 2, flow_shift: 5.0, guidance_scale: 1.0 , cfg_interval: (0.0, 1.0) };
+    let cfg = WanGenConfig { num_steps: 2, flow_shift: 5.0, guidance_scale: 1.0, cfg_interval: (0.0, 1.0), teacache_thresh: 0.0 };
     let with_neg =
         pipe.denoise(latents.clone(), dims, &prompt, Some(&negative), n_ctx, &mask, None, &cfg, |_, _, _| {});
     let without =
@@ -1212,7 +1217,7 @@ fn gpu_pipeline_matches_cpu_end_to_end() {
     let mut prompt = vec![0.0_f32; n_ctx * dit_cfg.text_dim];
     fill(&mut prompt, 102.0);
     let mask = vec![1.0_f32; dims.0 * dims.1 * dims.2];
-    let cfg = WanGenConfig { num_steps: 2, flow_shift: 5.0, guidance_scale: 1.0 , cfg_interval: (0.0, 1.0) };
+    let cfg = WanGenConfig { num_steps: 2, flow_shift: 5.0, guidance_scale: 1.0, cfg_interval: (0.0, 1.0), teacache_thresh: 0.0 };
 
     let cpu = WanPipeline::new(dit, vae);
     let cpu_latents =
@@ -1660,6 +1665,10 @@ fn real_text_to_video() {
                 Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
             })
             .unwrap_or((0.0, 1.0)),
+        teacache_thresh: std::env::var("KLEARU_WAN_TEACACHE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0.0),
     };
     println!(
         "      sampling: steps={} flow_shift={} guidance={} cfg_interval={:?} \
@@ -1938,6 +1947,7 @@ fn denoise_loop_matches_diffusers() {
         // The reference applies guidance on every step, so this comparison
         // must too.
         cfg_interval: (0.0, 1.0),
+        teacache_thresh: 0.0,
     };
     println!(
         "t={t} h={h} w={w} steps={} shift={} guidance={}",
@@ -2539,4 +2549,190 @@ fn dit_gpu_vs_cpu_real_weights() {
         "gpu vs cpu DiT: cos_sim={:.8} max_abs_diff={worst:.4e} cpu_absmax={absmax:.3e}",
         dot / (na.sqrt() * nb.sqrt() + 1e-12)
     );
+}
+
+/// Verify fused `attn1` QKV + `split_3`, fused `layer_norm_modulate`, and
+/// precomputed `cross_kv` in `GpuWanContext` all agree with the CPU `WanDit`
+/// oracle across repeated prepared forwards (both `PerSample` and `PerToken`).
+#[cfg(feature = "metal")]
+#[test]
+fn gpu_dit_fused_ops_and_cross_kv_cache_match_cpu() {
+    use super::gpu::{GpuQkvProj, GpuWanDit};
+
+    let c = tiny();
+    let mut cpu = WanDit::new(c.clone());
+    randomize(&mut cpu);
+    let gpu = GpuWanDit::from_cpu(&cpu);
+
+    // Confirm structural invariants: attn1 is fused (no separate to_q/to_k/to_v),
+    // attn2 stays separate so cross-attn doesn't waste VRAM.
+    for b in &gpu.blocks {
+        assert!(
+            matches!(b.attn1.proj, GpuQkvProj::Fused { .. }),
+            "attn1 must use fused QKV projection"
+        );
+        assert!(
+            matches!(b.attn2.proj, GpuQkvProj::Separate { .. }),
+            "attn2 must use separate Q/K/V projections"
+        );
+    }
+
+    let (z, enc, n_ctx) = tiny_inputs(&c);
+    let dims = (2usize, 4usize, 4usize);
+    let seq = 8usize;
+    let d = c.inner_dim();
+
+    let ctx = gpu.prepare(dims, &enc, n_ctx);
+    assert_eq!(ctx.cross_kv.len(), c.num_layers, "one cached (kh, vh) per block");
+
+    // Direct check: attn2.forward_cross_cached matches uncached attn2.forward.
+    {
+        let _half_guard =
+            crate::metal_backend::scoped_sgemm_half_io(super::gpu::dit_uses_half());
+        let mut h_host = vec![0.0_f32; seq * d];
+        fill(&mut h_host, 12.3);
+        let h_gpu = if super::gpu::dit_uses_half() {
+            crate::metal_backend::GpuTensor::upload_f32_as_half(vec![seq, d], &h_host)
+        } else {
+            crate::metal_backend::GpuTensor::upload_f32_as_f16(vec![seq, d], &h_host)
+        };
+        let uncached = gpu.blocks[0]
+            .attn2
+            .forward(&h_gpu, seq, &ctx.enc, n_ctx, None)
+            .download_to_f32();
+        let (ref kh, ref vh) = ctx.cross_kv[0];
+        let cached = gpu.blocks[0]
+            .attn2
+            .forward_cross_cached(&h_gpu, kh, vh, seq, n_ctx)
+            .download_to_f32();
+        let worst = uncached
+            .iter()
+            .zip(&cached)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            worst < 1e-4,
+            "cached cross-attention diverged from uncached: max_abs_diff={worst:.3e}"
+        );
+    }
+
+    // Reuse the single prepared context across multiple denoising steps and
+    // both modulation layouts (PerSample and mixed PerToken for I2V).
+    let mut mixed = vec![500.0_f32; seq];
+    for t in mixed.iter_mut().take(seq / 2) {
+        *t = 0.0;
+    }
+    let cases: [(&str, Vec<f32>, f32); 3] = [
+        ("step0_persample", vec![900.0], 3.0),
+        ("step1_persample", vec![600.0], 3.5),
+        ("step2_pertoken_i2v", mixed, 4.0),
+    ];
+    for (label, ts, seed) in &cases {
+        let mut z_step = vec![0.0_f32; z.len()];
+        fill(&mut z_step, *seed);
+        let want = cpu.forward(&z_step, dims, ts, &enc, n_ctx);
+        let got = gpu.forward_prepared(&z_step, dims, ts, &ctx);
+        let dot: f64 = got.iter().zip(&want).map(|(a, b)| *a as f64 * *b as f64).sum();
+        let na: f64 = got.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum::<f64>().sqrt();
+        let cos = dot / (na * nb + 1e-12);
+        assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite output");
+        assert!(cos > 0.999, "{label}: cos_sim {cos} too low");
+    }
+}
+
+/// Verify opt-in TeaCache:
+/// - `thresh == 0.0` skips 0 steps and matches exact output bit-for-bit.
+/// - High `thresh` always computes step `0` and step `num_steps - 1` while
+///   skipping intermediate steps and producing finite outputs.
+/// - `reset()` clears state cleanly (for Wan 2.2 MoE expert transitions).
+/// - `GpuWanPipeline::denoise` runs with CFG + opt-in TeaCache cleanly.
+#[cfg(feature = "metal")]
+#[test]
+fn gpu_dit_teacache_behavior() {
+    use super::gpu::{GpuWanDit, WanTeaCache};
+    use super::pipeline::GpuWanPipeline;
+    use crate::vae3d::{WanVae, WanVaeConfig};
+
+    let c = tiny();
+    let mut cpu = WanDit::new(c.clone());
+    randomize(&mut cpu);
+    let gpu = GpuWanDit::from_cpu(&cpu);
+
+    let (z, enc, n_ctx) = tiny_inputs(&c);
+    let dims = (2usize, 4usize, 4usize);
+    let ctx = gpu.prepare(dims, &enc, n_ctx);
+
+    let steps = [900.0_f32, 850.0, 800.0, 750.0, 200.0];
+    let exact: Vec<Vec<f32>> = steps
+        .iter()
+        .map(|&t| gpu.forward_prepared(&z, dims, &[t], &ctx))
+        .collect();
+
+    // 1. thresh == 0.0: 100% lossless, zero skips, exact match.
+    let mut tc_off = WanTeaCache::new(0.0, steps.len());
+    for (i, &t) in steps.iter().enumerate() {
+        let got = gpu.forward_prepared_with_teacache(&z, dims, &[t], &ctx, Some(&mut tc_off));
+        assert_eq!(got, exact[i], "thresh=0.0 must match exact output at step {i}");
+    }
+    assert_eq!(tc_off.skipped_steps, 0);
+    assert_eq!(tc_off.computed_steps, steps.len());
+
+    // 2. High threshold: computes boundary steps 0 and 4, skips 1, 2, 3.
+    let mut tc_hi = WanTeaCache::new(10.0, steps.len());
+    let mut cached_outs = Vec::with_capacity(steps.len());
+    for &t in &steps {
+        let got = gpu.forward_prepared_with_teacache(&z, dims, &[t], &ctx, Some(&mut tc_hi));
+        assert!(got.iter().all(|v| v.is_finite()), "teacache produced non-finite output");
+        cached_outs.push(got);
+    }
+    assert_eq!(tc_hi.computed_steps, 2, "only boundary steps 0 and last should compute");
+    assert_eq!(tc_hi.skipped_steps, 3, "intermediate steps 1..=3 should be skipped");
+    assert_eq!(cached_outs[0], exact[0], "step 0 must be exact");
+    assert_eq!(cached_outs[4], exact[4], "final step must be exact");
+
+    // 3. Reset clears state for MoE expert switch.
+    tc_hi.reset(3);
+    assert!(tc_hi.prev_mod_in.is_none());
+    assert!(tc_hi.prev_residual.is_none());
+    assert_eq!(tc_hi.accum_dist, 0.0);
+    assert_eq!(tc_hi.step, 0);
+    assert_eq!(tc_hi.num_steps, 3);
+
+    // 4. End-to-end GpuWanPipeline::denoise with CFG + opt-in TeaCache.
+    let vae_cfg = WanVaeConfig::from_json(
+        r#"{"base_dim":4,"decoder_base_dim":4,"z_dim":4,"dim_mult":[1,2,4,4],
+            "num_res_blocks":1,"attn_scales":[],
+            "temperal_downsample":[false,true,true],"in_channels":12,
+            "out_channels":12,"patch_size":2,"is_residual":true}"#,
+    )
+    .unwrap();
+    let vae = WanVae::new(vae_cfg);
+    let pipe = GpuWanPipeline::new(cpu, vae);
+    let mut neg = vec![0.0_f32; enc.len()];
+    fill(&mut neg, 8.0);
+    let mask = vec![1.0_f32; dims.0 * dims.1 * dims.2];
+
+    let cfg_exact = WanGenConfig {
+        num_steps: 4,
+        flow_shift: 5.0,
+        guidance_scale: 5.0,
+        cfg_interval: (0.0, 1.0),
+        teacache_thresh: 0.0,
+    };
+    let cfg_tc = cfg_exact.clone().with_teacache(10.0);
+
+    let out_exact = pipe.denoise(
+        z.clone(), dims, &enc, Some(&neg), n_ctx, &mask, None, &cfg_exact, |_, _, _| {},
+    );
+    let out_tc = pipe.denoise(
+        z, dims, &enc, Some(&neg), n_ctx, &mask, None, &cfg_tc, |_, _, _| {},
+    );
+    assert_eq!(out_exact.len(), out_tc.len());
+    assert!(out_tc.iter().all(|v| v.is_finite()));
+    let dot: f64 = out_exact.iter().zip(&out_tc).map(|(a, b)| *a as f64 * *b as f64).sum();
+    let na: f64 = out_exact.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = out_tc.iter().map(|b| (*b as f64).powi(2)).sum::<f64>().sqrt();
+    let cos = dot / (na * nb + 1e-12);
+    assert!(cos > 0.9, "pipeline teacache diverged excessively: cos_sim={cos}");
 }

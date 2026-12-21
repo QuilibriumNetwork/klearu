@@ -43,6 +43,144 @@ pub struct JobProgress {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Launch parameters for standalone `img_train` training runs (shared between
+/// Tauri commands and the embedded LAN server).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TrainImageArgs {
+    pub manifest: String,
+    pub out: String,
+    pub steps: u64,
+    #[serde(default = "default_img_train_lr")]
+    pub lr: f32,
+    #[serde(default = "default_img_train_log_every")]
+    pub log_every: u64,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub resume: Option<String>,
+    #[serde(default)]
+    pub bpe: Option<String>,
+    /// Path to the `img_train` binary. Falls back to `target/{release,debug}/img_train`.
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    /// Optional user-supplied label for the jobs list.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// MLP architecture: `"swiglu"` (default) | `"etf"` | `"symplectic"`.
+    #[serde(default)]
+    pub mlp_type: Option<String>,
+    /// Orthonormal MUB bases for `--mlp-type etf` (default 8).
+    #[serde(default)]
+    pub etf_bases: Option<usize>,
+    /// Top-k active atoms cap for `--mlp-type etf` (`0` = dense).
+    #[serde(default)]
+    pub etf_topk: Option<usize>,
+    /// Leapfrog layers per block for `--mlp-type symplectic` (default 4).
+    #[serde(default)]
+    pub symplectic_layers: Option<usize>,
+    /// Leapfrog step size `dt` for `--mlp-type symplectic` (default 0.25).
+    #[serde(default)]
+    pub symplectic_dt: Option<f32>,
+    /// Half-rank for non-Abelian SO(d) Cayley rotor (`0` = off).
+    #[serde(default)]
+    pub cayley_rank: Option<usize>,
+    /// Displacement rank for LDR FFT attention `o_proj` (`0` = dense).
+    #[serde(default)]
+    pub ldr_rank: Option<usize>,
+    /// Compact WY Householder preconditioner rank (`0` = off).
+    #[serde(default)]
+    pub wy_rank: Option<usize>,
+    /// Tropical (max, +) attention candidate top-k cap (`0` = dense).
+    #[serde(default)]
+    pub tropical_topk: Option<usize>,
+}
+
+/// Backward-compatible alias for [`TrainImageArgs`].
+pub type ImgTrainArgs = TrainImageArgs;
+
+fn default_img_train_lr() -> f32 { 3e-4 }
+fn default_img_train_log_every() -> u64 { 100 }
+
+impl TrainImageArgs {
+    /// Build CLI arguments for spawning `img_train`, forwarding non-default
+    /// exotic linear-algebra architecture flags.
+    pub fn to_cli_args(&self) -> Vec<String> {
+        let mut argv = vec![
+            "--manifest".to_string(),
+            self.manifest.clone(),
+            "--out".to_string(),
+            self.out.clone(),
+            "--steps".to_string(),
+            self.steps.to_string(),
+            "--lr".to_string(),
+            self.lr.to_string(),
+            "--log-every".to_string(),
+            self.log_every.to_string(),
+        ];
+        if let Some(s) = self.seed {
+            argv.push("--seed".to_string());
+            argv.push(s.to_string());
+        }
+        if let Some(r) = self.resume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--resume".to_string());
+            argv.push(r.to_string());
+        }
+        if let Some(b) = self.bpe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            argv.push("--bpe".to_string());
+            argv.push(b.to_string());
+        }
+        if let Some(mlp) = self.mlp_type.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            if !mlp.is_empty() && mlp != "swiglu" {
+                argv.push("--mlp-type".to_string());
+                argv.push(mlp);
+            }
+        }
+        if let Some(bases) = self.etf_bases.filter(|&n| n > 0 && n != 8) {
+            argv.push("--etf-bases".to_string());
+            argv.push(bases.to_string());
+        }
+        if let Some(topk) = self.etf_topk.filter(|&n| n > 0) {
+            argv.push("--etf-topk".to_string());
+            argv.push(topk.to_string());
+        }
+        if let Some(layers) = self.symplectic_layers.filter(|&n| n > 0 && n != 4) {
+            argv.push("--symplectic-layers".to_string());
+            argv.push(layers.to_string());
+        }
+        if let Some(dt) = self
+            .symplectic_dt
+            .filter(|&v| v.is_finite() && v != 0.0 && (v - 0.25).abs() > 1e-6)
+        {
+            argv.push("--symplectic-dt".to_string());
+            argv.push(dt.to_string());
+        }
+        if let Some(r) = self.cayley_rank.filter(|&n| n > 0) {
+            argv.push("--cayley-rank".to_string());
+            argv.push(r.to_string());
+        }
+        if let Some(r) = self.ldr_rank.filter(|&n| n > 0) {
+            argv.push("--ldr-rank".to_string());
+            argv.push(r.to_string());
+        }
+        if let Some(r) = self.wy_rank.filter(|&n| n > 0) {
+            argv.push("--wy-rank".to_string());
+            argv.push(r.to_string());
+        }
+        if let Some(k) = self.tropical_topk.filter(|&n| n > 0) {
+            argv.push("--tropical-topk".to_string());
+            argv.push(k.to_string());
+        }
+        argv
+    }
+
+    /// Build a `tokio::process::Command` ready for [`JobManager::spawn`].
+    pub fn build_command(&self, binary: &Path) -> Command {
+        let mut cmd = Command::new(binary);
+        cmd.args(self.to_cli_args());
+        cmd
+    }
+}
+
 /// One pluggable parser per job kind. Each call gets a stderr/stdout line
 /// and updates the shared progress struct in place.
 pub type ParseFn = fn(&str, &mut JobProgress);
@@ -331,5 +469,55 @@ mod tests {
         let mut p = JobProgress::default();
         parse_img_train("[img_train] saving checkpoint…", &mut p);
         assert_eq!(p.step, None);
+    }
+
+    #[test]
+    fn train_image_args_exotic_cli_flags() {
+        // Default SwiGLU omits all exotic flags.
+        let base: TrainImageArgs = serde_json::from_str(
+            r#"{"manifest":"/data/m.jsonl","out":"/tmp/o.safetensors","steps":500}"#,
+        )
+        .unwrap();
+        let base_argv = base.to_cli_args();
+        assert!(base_argv.contains(&"--manifest".to_string()));
+        assert!(!base_argv.iter().any(|a| a == "--mlp-type"));
+        assert!(!base_argv.iter().any(|a| a == "--cayley-rank"));
+        assert!(!base_argv.iter().any(|a| a == "--tropical-topk"));
+
+        // Non-default exotic options are forwarded verbatim.
+        let exotic = TrainImageArgs {
+            manifest: "/data/m.jsonl".into(),
+            out: "/tmp/o.safetensors".into(),
+            steps: 1000,
+            lr: 3e-4,
+            log_every: 50,
+            seed: Some(7),
+            resume: None,
+            bpe: Some("/data/bpe.json".into()),
+            binary_path: None,
+            label: None,
+            mlp_type: Some("etf".into()),
+            etf_bases: Some(16),
+            etf_topk: Some(32),
+            symplectic_layers: Some(6),
+            symplectic_dt: Some(0.15),
+            cayley_rank: Some(8),
+            ldr_rank: Some(4),
+            wy_rank: Some(16),
+            tropical_topk: Some(64),
+        };
+        let argv = exotic.to_cli_args();
+        let has_pair = |flag: &str, val: &str| {
+            argv.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+        assert!(has_pair("--mlp-type", "etf"));
+        assert!(has_pair("--etf-bases", "16"));
+        assert!(has_pair("--etf-topk", "32"));
+        assert!(has_pair("--symplectic-layers", "6"));
+        assert!(has_pair("--symplectic-dt", "0.15"));
+        assert!(has_pair("--cayley-rank", "8"));
+        assert!(has_pair("--ldr-rank", "4"));
+        assert!(has_pair("--wy-rank", "16"));
+        assert!(has_pair("--tropical-topk", "64"));
     }
 }

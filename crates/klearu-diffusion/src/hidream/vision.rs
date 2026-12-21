@@ -110,9 +110,9 @@ impl VisionBlock {
         let mut attn = vec![0.0_f32; n * h];
         use rayon::prelude::*;
         attn.par_chunks_mut(h).enumerate().for_each(|(qi, out_row)| {
+            let mut scores = vec![0.0_f32; n];
             for hh in 0..nh {
                 let q_off = (qi * nh + hh) * dh;
-                let mut scores = vec![0.0_f32; n];
                 let mut max = f32::NEG_INFINITY;
                 for (ki, sc) in scores.iter_mut().enumerate() {
                     let k_off = (ki * nh + hh) * dh;
@@ -441,12 +441,11 @@ fn apply_rope_vision(x: &mut [f32], n: usize, nh: usize, dh: usize, cos: &[f32],
         for hh in 0..nh {
             let off = (t * nh + hh) * dh;
             let row = &mut x[off..off + dh];
-            // rotate_half: out[i<half] = x[i]·c[i] - x[i+half]·s[i];
-            //              out[i>=half] = x[i]·c[i] + x[i-half]·s[i].
-            let orig: Vec<f32> = row.to_vec();
             for i in 0..half {
-                row[i] = orig[i] * c[i] - orig[i + half] * s[i];
-                row[i + half] = orig[i + half] * c[i + half] + orig[i] * s[i + half];
+                let a = row[i];
+                let b = row[i + half];
+                row[i] = a * c[i] - b * s[i];
+                row[i + half] = b * c[i + half] + a * s[i + half];
             }
         }
     }

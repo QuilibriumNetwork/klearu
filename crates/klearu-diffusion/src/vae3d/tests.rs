@@ -1366,6 +1366,106 @@ fn gpu_decoder_matches_cpu() {
     assert!(cos > 0.995, "gpu decoder cos_sim {cos} too low");
 }
 
+/// Regression test for `T = 5` latent frames (17 decoded frames): exercises
+/// `GpuResample` (`Upsample3d`) cache backfill on chunks `ti = 3, 4` which
+/// `T = 3` never reached.
+#[cfg(feature = "metal")]
+#[test]
+fn gpu_decoder_matches_cpu_five_latent_frames() {
+    use super::gpu::GpuDecoder3d;
+    use super::model::Decoder3d;
+
+    let cfg = tiny_cfg();
+    let mut d = Decoder3d::new(&cfg);
+    let mut seed = 140.0_f32;
+    let mut next = || {
+        seed += 0.41;
+        seed
+    };
+    fill_slice(&mut d.conv_in.weight, next());
+    if let Some(b) = d.conv_in.bias.as_mut() { fill_slice(b, next()); }
+    fill_slice(&mut d.norm_out.gamma, next());
+    fill_slice(&mut d.conv_out.weight, next());
+    if let Some(b) = d.conv_out.bias.as_mut() { fill_slice(b, next()); }
+    let fill_res = |r: &mut super::blocks::ResidualBlock, n: &mut dyn FnMut() -> f32| {
+        fill_slice(&mut r.norm1.gamma, n());
+        fill_slice(&mut r.norm2.gamma, n());
+        fill_slice(&mut r.conv1.weight, n());
+        fill_slice(&mut r.conv2.weight, n());
+        if let Some(b) = r.conv1.bias.as_mut() { fill_slice(b, n()); }
+        if let Some(b) = r.conv2.bias.as_mut() { fill_slice(b, n()); }
+        if let Some(sc) = r.shortcut.as_mut() {
+            fill_slice(&mut sc.weight, n());
+            if let Some(b) = sc.bias.as_mut() { fill_slice(b, n()); }
+        }
+    };
+    for r in d.mid_block.resnets.iter_mut() { fill_res(r, &mut next); }
+    for a in d.mid_block.attentions.iter_mut() {
+        fill_slice(&mut a.norm.gamma, next());
+        fill_slice(&mut a.to_qkv.weight, next());
+        fill_slice(&mut a.proj.weight, next());
+    }
+    for b in d.up_blocks.iter_mut() {
+        for r in b.resnets.iter_mut() { fill_res(r, &mut next); }
+        if let Some(u) = b.upsampler.as_mut() {
+            fill_slice(&mut u.conv.weight, next());
+            if let Some(bi) = u.conv.bias.as_mut() { fill_slice(bi, next()); }
+            if let Some(tc) = u.time_conv.as_mut() {
+                fill_slice(&mut tc.weight, next());
+                if let Some(bi) = tc.bias.as_mut() { fill_slice(bi, next()); }
+            }
+        }
+    }
+
+    let (t, h, w) = (5usize, 2usize, 2usize);
+    let mut z = Vol::zeros(cfg.z_dim, t, h, w);
+    fill(&mut z, 77.0);
+
+    let mut cache = FeatCache::new(d.convs());
+    let mut want: Option<Vol> = None;
+    for ti in 0..t {
+        cache.rewind();
+        let mut frame = Vol::zeros(z.c, 1, z.h, z.w);
+        for c in 0..z.c {
+            for hh in 0..z.h {
+                for ww in 0..z.w {
+                    let v = z.at(c, ti, hh, ww);
+                    let i = frame.idx(c, 0, hh, ww);
+                    frame.data[i] = v;
+                }
+            }
+        }
+        let dec = d.forward(&frame, &mut cache, ti == 0);
+        want = Some(match want {
+            None => dec,
+            Some(prev) => Vol::concat_time(&prev, &dec),
+        });
+    }
+    let want = want.unwrap();
+
+    let g = GpuDecoder3d::from_cpu(&d);
+    let got = g.decode_all(&z);
+    assert_eq!((got.c, got.t, got.h, got.w), (want.c, want.t, want.h, want.w));
+    assert_eq!(want.t, 17, "5 latent frames -> 1 + 4*(5-1) = 17 decoded frames");
+
+    let plane = got.h * got.w;
+    for f in 0..got.t {
+        let mut fd = 0.0_f64;
+        let mut fa = 0.0_f64;
+        let mut fb = 0.0_f64;
+        for c in 0..got.c {
+            for i in 0..plane {
+                let k = (c * got.t + f) * plane + i;
+                fd += got.data[k] as f64 * want.data[k] as f64;
+                fa += (got.data[k] as f64).powi(2);
+                fb += (want.data[k] as f64).powi(2);
+            }
+        }
+        let fc = fd / (fa.sqrt() * fb.sqrt() + 1e-12);
+        assert!(fc > 0.995, "T=5 frame {f} diverged (Upsample3d cache bug?): cos_sim={fc}");
+    }
+}
+
 /// Load the **real** Wan 2.2 VAE and decode with it.
 ///
 /// Everything else in this file uses miniature models; this is the only test

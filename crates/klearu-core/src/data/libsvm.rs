@@ -26,6 +26,18 @@ pub struct LibSvmDataset {
     num_labels: usize,
 }
 
+/// Controls how LibSVM feature indices are interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibSvmIndexBase {
+    /// Auto-detect: 0-based if index 0 appears anywhere; 1-based if no index 0
+    /// appears and either index 1 appears or an index equals `feature_dim`.
+    Auto,
+    /// Force 0-based feature indices (`0..feature_dim`).
+    ZeroBased,
+    /// Force 1-based feature indices (`1..=feature_dim`), shifting down by 1.
+    OneBased,
+}
+
 impl LibSvmDataset {
     /// Load a LibSVM-format file from disk.
     pub fn load(path: &str, feature_dim: usize, num_labels: usize) -> Result<Self> {
@@ -40,7 +52,19 @@ impl LibSvmDataset {
         feature_dim: usize,
         num_labels: usize,
     ) -> Result<Self> {
+        Self::load_from_reader_with_base(reader, feature_dim, num_labels, LibSvmIndexBase::Auto)
+    }
+
+    /// Load from any `BufRead` source with explicit 0-based, 1-based, or auto
+    /// index detection.
+    pub fn load_from_reader_with_base<R: BufRead>(
+        reader: R,
+        feature_dim: usize,
+        num_labels: usize,
+        index_base: LibSvmIndexBase,
+    ) -> Result<Self> {
         let mut min_feature_idx: Option<u32> = None;
+        let mut max_feature_idx: Option<u32> = None;
         let mut has_zero_idx = false;
 
         // First pass: parse all lines.
@@ -63,32 +87,54 @@ impl LibSvmDataset {
                     Some(m) => m.min(idx),
                     None => idx,
                 });
+                max_feature_idx = Some(match max_feature_idx {
+                    Some(m) => m.max(idx),
+                    None => idx,
+                });
             }
 
             raw_examples.push((labels, features));
         }
 
-        // Detect 1-based indexing: minimum index is 1 and no index 0 was seen.
-        let offset: u32 = if !has_zero_idx && min_feature_idx == Some(1) {
-            1
-        } else {
-            0
+        // Determine index offset (0 for 0-based, 1 for 1-based).
+        let offset: u32 = match index_base {
+            LibSvmIndexBase::ZeroBased => 0,
+            LibSvmIndexBase::OneBased => {
+                if has_zero_idx {
+                    return Err(KlearuError::Parse(
+                        "1-based LibSVM indexing requested, but feature index 0 was encountered"
+                            .to_string(),
+                    ));
+                }
+                1
+            }
+            LibSvmIndexBase::Auto => {
+                if !has_zero_idx
+                    && feature_dim > 0
+                    && (min_feature_idx == Some(1)
+                        || max_feature_idx.map(|m| m as usize == feature_dim).unwrap_or(false))
+                {
+                    1
+                } else {
+                    0
+                }
+            }
         };
 
         // Second pass: build Examples with adjusted indices.
+        // Out-of-range indices (including any features when `feature_dim == 0`)
+        // are safely dropped rather than underflowing `feature_dim - 1` or
+        // corrupting the last feature slot.
         let mut examples = Vec::with_capacity(raw_examples.len());
         for (labels, features) in raw_examples {
             let pairs: Vec<(u32, f32)> = features
                 .into_iter()
-                .map(|(idx, val)| {
-                    let adjusted = idx - offset;
-                    if adjusted as usize >= feature_dim {
-                        // Silently clamp -- the caller specified the dim.
-                        // This matches common LibSVM loaders that ignore
-                        // out-of-range features.
-                        ((feature_dim - 1) as u32, val)
+                .filter_map(|(idx, val)| {
+                    let adjusted = idx.checked_sub(offset)?;
+                    if (adjusted as usize) < feature_dim {
+                        Some((adjusted, val))
                     } else {
-                        (adjusted, val)
+                        None
                     }
                 })
                 .collect();
@@ -390,6 +436,41 @@ mod tests {
         let ds = load_from_str(data, 5, 1).unwrap();
         let ex = ds.get(0);
         assert_eq!(ex.features.values, vec![-1.5, 3.0]);
+    }
+
+    #[test]
+    fn test_1based_without_index_1_detected_via_max_eq_dim() {
+        // 1-based features hitting feature_dim=4 with no index 0 or 1.
+        let data = "0 2:1.5 4:2.5\n";
+        let ds = load_from_str(data, 4, 2).unwrap();
+        let ex = ds.get(0);
+        assert_eq!(ex.features.indices, vec![1, 3]);
+        assert_eq!(ex.features.values, vec![1.5, 2.5]);
+    }
+
+    #[test]
+    fn test_zero_feature_dim_does_not_underflow() {
+        let data = "0 0:1.0 2:3.0\n";
+        let ds = load_from_str(data, 0, 1).unwrap();
+        assert_eq!(ds.len(), 1);
+        assert!(ds.get(0).features.is_empty());
+        assert_eq!(ds.get(0).features.dim, 0);
+    }
+
+    #[test]
+    fn test_explicit_index_base() {
+        let data = "0 1:1.0 3:2.0\n";
+        let cursor = Cursor::new(data.as_bytes().to_vec());
+        let ds_zero =
+            LibSvmDataset::load_from_reader_with_base(cursor, 5, 1, LibSvmIndexBase::ZeroBased)
+                .unwrap();
+        assert_eq!(ds_zero.get(0).features.indices, vec![1, 3]);
+
+        let cursor2 = Cursor::new(data.as_bytes().to_vec());
+        let ds_one =
+            LibSvmDataset::load_from_reader_with_base(cursor2, 5, 1, LibSvmIndexBase::OneBased)
+                .unwrap();
+        assert_eq!(ds_one.get(0).features.indices, vec![0, 2]);
     }
 
     #[test]

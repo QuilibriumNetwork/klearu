@@ -22,6 +22,13 @@ use crate::layers::{Conv2d, GroupNorm, Upsample, Downsample, silu_inplace};
 use crate::unet::resnet_block::ResnetBlock2D;
 use crate::weight::{ComponentTensors, load_conv2d, load_group_norm, load_linear};
 
+#[cfg(feature = "metal")]
+#[inline]
+fn disable_fused_norms() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some())
+}
+
 /// Helper: load a VAEAttentionBlock at HF Diffusers prefix.
 /// Names: `<prefix>.group_norm.{weight,bias}`,
 ///        `<prefix>.{to_q,to_k,to_v}.{weight,bias}`,
@@ -142,16 +149,21 @@ impl VAEAttentionBlock {
         let c = self.channels;
         let hw = h * w;
 
-        // GroupNorm input (out-of-place — keep `input` for residual).
+        // GroupNorm + NCHW→NHWC (fused out-of-place — preserves `input` for residual).
         let g = weight_f16_buffer(&self.group_norm.gamma);
         let b = weight_f16_buffer(&self.group_norm.beta);
-        let mut x = input.clone_data();
-        groupnorm_f16_gpu(&mut x, &g, &b, n, c, h, w,
-                          self.group_norm.num_groups, self.group_norm.eps);
-
-        // NCHW → NHWC for sequence-style ops.
-        let seq = nchw_to_nhwc_f16_gpu(&x, n, c, hw);
-        drop(x);
+        let disable_fused = disable_fused_norms();
+        let seq = if disable_fused {
+            let mut x = input.clone_data();
+            groupnorm_f16_gpu(&mut x, &g, &b, n, c, h, w,
+                              self.group_norm.num_groups, self.group_norm.eps);
+            nchw_to_nhwc_f16_gpu(&x, n, c, hw)
+        } else {
+            groupnorm_nchw_to_nhwc_f16_gpu_out(
+                input, &g, &b, n, c, h, w,
+                self.group_norm.num_groups, self.group_norm.eps,
+            )
+        };
 
         // Q, K, V via Linear (c → c).
         let q = self.to_q.forward_gpu(&seq);
@@ -161,6 +173,7 @@ impl VAEAttentionBlock {
 
         // Single-head attention. flash_attention_f16_gpu expects [n, h, l_q,
         // d]; with h=1 the layout is identical to the [n, l_q, d] we have.
+        // For c == 512 (SDXL/SD1.5 VAE), dispatches tiled MMA `flash_attention_d512_bf16`.
         let mut o = GpuTensor::new_f16(vec![n, 1, hw, c]);
         let scale = 1.0f32 / (c as f32).sqrt();
         flash_attention_f16_gpu(&q, &k, &v, &mut o, n, 1, hw, hw, c, scale);
@@ -171,13 +184,15 @@ impl VAEAttentionBlock {
         let proj = self.to_out.forward_gpu(&o).reshape(vec![n, hw, c]);
         drop(o);
 
-        // NHWC → NCHW.
-        let mut out = nhwc_to_nchw_f16_gpu(&proj, n, c, hw).reshape(vec![n, c, h, w]);
-        drop(proj);
-
-        // residual + input.
-        eadd_f16_gpu(&mut out, input);
-        out
+        // NHWC → NCHW + residual (fused).
+        if disable_fused {
+            let mut out = nhwc_to_nchw_f16_gpu(&proj, n, c, hw).reshape(vec![n, c, h, w]);
+            drop(proj);
+            eadd_f16_gpu(&mut out, input);
+            out
+        } else {
+            nhwc_to_nchw_add_f16_gpu(&proj, input, n, c, h, w)
+        }
     }
 }
 
@@ -301,24 +316,30 @@ impl VAEDecoder {
     /// upload + download on either side).
     #[cfg(feature = "metal")]
     pub fn forward_gpu(&self, latent: &[f32], n: usize, h: usize, w: usize) -> Vec<f32> {
-        use crate::metal_backend::*;
-        // Batch all VAE dispatches into a single command buffer (closed by
-        // download_to_f32 at end). Saves ~hundred new_command_buffer/commit
-        // pairs per decode.
-        begin_batch();
-        // VAE intermediate activations grow large (SDXL VAE decoder can
-        // reach ~23K) — beyond fp16 max of 65504 once a Linear/Conv output
-        // gets cast back to f16 storage in the fast sgemm path. Force the
-        // f32-precision sgemm wrapper for the duration of decode.
-        set_use_f32_sgemm(true);
+        objc2::rc::autoreleasepool(|_| {
+            use crate::metal_backend::*;
+            let _f32_guard = scoped_f32_sgemm(true);
+            let lc = self.conv_in.in_channels;
+            let x_in = GpuTensor::upload_f32_as_f16(vec![n, lc, h, w], latent);
+            begin_batch();
+            self.forward_gpu_tensor(&x_in, n, h, w).download_to_f32()
+        })
+    }
 
-        // Upload latent → fp16 GPU.
-        let lc = self.conv_in.in_channels;
-        let x_in = GpuTensor::upload_f32_as_f16(vec![n, lc, h, w], latent);
+    /// GPU-resident decode starting from an already-uploaded `[n, lc, h, w]` tensor.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_tensor(
+        &self,
+        x_in: &crate::metal_backend::GpuTensor,
+        n: usize,
+        h: usize,
+        w: usize,
+    ) -> crate::metal_backend::GpuTensor {
+        use crate::metal_backend::*;
+        let _f32_guard = scoped_f32_sgemm(true);
 
         // conv_in.
-        let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&x_in, n, h, w);
-        drop(x_in);
+        let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(x_in, n, h, w);
 
         // Mid block: resnet → attn → resnet (no time conditioning).
         x = self.mid_resnet_1.forward_gpu(&x, n, h_cur, w_cur, &[]);
@@ -352,14 +373,7 @@ impl VAEDecoder {
                               self.conv_norm_out.num_groups, self.conv_norm_out.eps);
         }
         let (out_gpu, _, _) = self.conv_out.forward_gpu(&x, n, h_cur, w_cur);
-
-        // One boundary download. Reset the f32-sgemm flag so subsequent
-        // (e.g., next REPL iteration) UNet matmuls go back to the fast f16
-        // path. download_to_f32 implicitly closes the open command batch
-        // via flush().
-        let result = out_gpu.download_to_f32();
-        set_use_f32_sgemm(false);
-        result
+        out_gpu
     }
 }
 
@@ -429,23 +443,19 @@ impl VAEEncoder {
     /// optionally applies `quant_conv`.
     #[cfg(feature = "metal")]
     pub fn forward_gpu(&self, image: &[f32], n: usize, h: usize, w: usize) -> Vec<f32> {
-        // Wrap the entire encoder body in an autoreleasepool so MPSGraph's
-        // transient Cocoa allocations (NSArray feeds, MPSGraphTensorData
-        // wrappers, graph compilation intermediates from conv2d / GroupNorm
-        // / SiLU dispatches) drain on every encode call. Without this,
-        // back-to-back encode_gpu calls in batch / REPL mode accumulate
-        // autoreleased state that eventually pushes intermediate fp16
-        // results through Inf → NaN.
-        objc2::rc::autoreleasepool(|_| self.forward_gpu_inner(image, n, h, w))
+        objc2::rc::autoreleasepool(|_| self.forward_gpu_tensor(image, n, h, w, false).download_to_f32())
     }
 
     #[cfg(feature = "metal")]
-    fn forward_gpu_inner(&self, image: &[f32], n: usize, h: usize, w: usize) -> Vec<f32> {
+    fn forward_gpu_tensor(
+        &self,
+        image: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        apply_quant_conv: bool,
+    ) -> crate::metal_backend::GpuTensor {
         use crate::metal_backend::*;
-        // Diagnostic mode: when KLEARU_VAE_TRACE is set, snapshot stats at
-        // every stage so the first NaN/Inf can be pinned to a specific op.
-        // Each snapshot forces a download (flushes the batch), which makes
-        // the encode much slower — only enable for bug-hunting.
         let trace = std::env::var_os("KLEARU_VAE_TRACE").is_some();
         let snap = |label: &str, t: &GpuTensor| {
             if !trace { return; }
@@ -462,11 +472,11 @@ impl VAEEncoder {
                 t.shape, v.len(), sa / v.len() as f64);
         };
 
-        begin_batch();
-        set_use_f32_sgemm(true);
-
+        let _f32_guard = scoped_f32_sgemm(true);
         let in_c = self.conv_in.in_channels;
+        // Upload BEFORE begin_batch() so upload's flush() doesn't kill the batch.
         let x_in = GpuTensor::upload_f32_as_f16(vec![n, in_c, h, w], image);
+        begin_batch();
         snap("input (uploaded)", &x_in);
         let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&x_in, n, h, w);
         drop(x_in);
@@ -509,16 +519,30 @@ impl VAEEncoder {
                               self.conv_norm_out.num_groups, self.conv_norm_out.eps);
         }
         snap("after norm_out + silu", &x);
-        let (out_gpu, _, _) = self.conv_out.forward_gpu(&x, n, h_cur, w_cur);
+        let (out_gpu, oh, ow) = self.conv_out.forward_gpu(&x, n, h_cur, w_cur);
         snap("after conv_out", &out_gpu);
-        let result = out_gpu.download_to_f32();
-        set_use_f32_sgemm(false);
-        result
+        if apply_quant_conv {
+            let (q_gpu, _, _) = self.quant_conv.forward_gpu(&out_gpu, n, oh, ow);
+            q_gpu
+        } else {
+            out_gpu
+        }
     }
 
     /// Encode image [N, 3, H, W] → mean + logvar, each [N, latent_channels, H/8, W/8].
     /// Returns (mean, logvar) flat vecs.
     pub fn forward(&self, image: &[f32], n: usize, h: usize, w: usize) -> (Vec<f32>, Vec<f32>) {
+        self.forward_with_quant(image, n, h, w, true)
+    }
+
+    pub fn forward_with_quant(
+        &self,
+        image: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        apply_quant_conv: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
         let mut x = Vec::new();
         let (mut h_cur, mut w_cur) = self.conv_in.forward(image, n, h, w, &mut x);
         for db in &self.down_blocks {
@@ -537,8 +561,13 @@ impl VAEEncoder {
         silu_inplace(&mut x);
         let mut conv_out = Vec::new();
         self.conv_out.forward(&x, n, h_cur, w_cur, &mut conv_out);
-        let mut quant = Vec::new();
-        self.quant_conv.forward(&conv_out, n, h_cur, w_cur, &mut quant);
+        let quant = if apply_quant_conv {
+            let mut q = Vec::new();
+            self.quant_conv.forward(&conv_out, n, h_cur, w_cur, &mut q);
+            q
+        } else {
+            conv_out
+        };
         // Split into mean and logvar along channel axis.
         let total_c = 2 * self.latent_channels;
         let lc = self.latent_channels;
@@ -638,7 +667,41 @@ impl AutoencoderKL {
         Ok(())
     }
 
-    /// Decode latent [B, latent_channels, H, W] → image [B, 3, 8H, 8W] in [-1, 1].
+    /// Factorize heavy `3×3` convolutions across VAE decoder & encoder using
+    /// Tucker-2 decomposition (`rank_ratio` e.g. `0.5`). Returns the count of
+    /// convolutions factorized.
+    pub fn factorize_convs_tucker2(&mut self, rank_ratio: f32) -> usize {
+        let mut count = 0usize;
+        let factor_resnet = |r: &mut ResnetBlock2D| -> usize {
+            usize::from(r.conv1.factorize_tucker2(rank_ratio, None))
+                + usize::from(r.conv2.factorize_tucker2(rank_ratio, None))
+        };
+        count += factor_resnet(&mut self.decoder.mid_resnet_1);
+        count += factor_resnet(&mut self.decoder.mid_resnet_2);
+        for ub in &mut self.decoder.up_blocks {
+            for r in &mut ub.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut up) = ub.upsample {
+                if up.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count += factor_resnet(&mut self.encoder.mid_resnet_1);
+        count += factor_resnet(&mut self.encoder.mid_resnet_2);
+        for db in &mut self.encoder.down_blocks {
+            for r in &mut db.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut down) = db.downsample {
+                if down.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
     /// SD's VAE pre-divides the latent by `scaling_factor` before decode.
     pub fn decode(&self, latent: &[f32]) -> Result<Vec<f32>> {
         // We accept already-scaled latents; caller is responsible for scaling.
@@ -707,62 +770,39 @@ impl AutoencoderKL {
     /// sgemm conv2d sequentially).
     #[cfg(feature = "metal")]
     pub fn decode_with_dims_gpu(&self, latent: &[f32], n: usize, h: usize, w: usize) -> Vec<f32> {
-        use crate::metal_backend::*;
-        let lc = self.config.latent_channels;
-        let z_cpu = if self.has_quant_conv {
+        objc2::rc::autoreleasepool(|_| {
+            use crate::metal_backend::*;
+            let _f32_guard = scoped_f32_sgemm(true);
+            let lc = self.config.latent_channels;
+            // Upload once BEFORE begin_batch(); keep post_quant_conv → decoder fully GPU-resident.
             let x_in = GpuTensor::upload_f32_as_f16(vec![n, lc, h, w], latent);
-            let (z_gpu, _, _) = self.post_quant_conv.forward_gpu(&x_in, n, h, w);
-            drop(x_in);
-            // Download z to feed decoder.forward_gpu (which re-uploads inside).
-            // Cheap for an 8KB latent. A future optim could plumb GpuTensor through.
-            let cpu = z_gpu.download_to_f32();
-            drop(z_gpu);
-            cpu
-        } else {
-            latent.to_vec()
-        };
-        self.decoder.forward_gpu(&z_cpu, n, h, w)
+            begin_batch();
+            let z_gpu = if self.has_quant_conv {
+                let (z, _, _) = self.post_quant_conv.forward_gpu(&x_in, n, h, w);
+                z
+            } else {
+                x_in
+            };
+            self.decoder.forward_gpu_tensor(&z_gpu, n, h, w).download_to_f32()
+        })
     }
 
     /// Encode image [N, 3, H, W] → latent mean (deterministic; we ignore
     /// logvar and use the mode of the distribution). Output [N, latent_C, H/8, W/8].
     pub fn encode(&self, image: &[f32], n: usize, h: usize, w: usize) -> Result<Vec<f32>> {
-        let (mean, _logvar) = self.encoder.forward(image, n, h, w);
+        let (mean, _logvar) = self.encoder.forward_with_quant(image, n, h, w, self.has_quant_conv);
         Ok(mean)
     }
 
     /// GPU-resident encode. Runs the entire encoder + (when present)
-    /// `quant_conv` on Metal in fp16, downloads to f32 once, then splits
-    /// off the mean half. Mirror of `decode_with_dims_gpu`.
-    ///
-    /// On a 512×512 image, this is ~10× faster than `encode` for SD 1.5
-    /// (the encoder runs full-resolution conv2d at 3 → 128 → … → 512
-    /// channels through stride-2 downsamples; CPU sgemm dominates).
+    /// `quant_conv` on Metal in a single batched pass with one download.
     #[cfg(feature = "metal")]
     pub fn encode_gpu(&self, image: &[f32], n: usize, h: usize, w: usize) -> Result<Vec<f32>> {
-        // Defensive reset: ensure no stale f32-sgemm state from a prior
-        // GPU op (decode, UNet sampling) leaks into the encode pass. Both
-        // encoder.forward_gpu and quant_conv.forward_gpu manage the flag
-        // themselves, but the global default should be `false` between
-        // independent calls.
-        crate::metal_backend::set_use_f32_sgemm(false);
-
-        // VAEEncoder::forward_gpu returns the raw `[n, 2·latent_C, h/8, w/8]`
-        // pre-quant tensor as a flat f32 Vec.
-        let mut conv_out = self.encoder.forward_gpu(image, n, h, w);
-
-        // Apply quant_conv (1×1) when present. Same input/output shape;
-        // for Flux the encoder writes mean|logvar directly and there is
-        // no quant_conv.
-        if self.has_quant_conv {
-            use crate::metal_backend::*;
-            let lh = h / 8;
-            let lw = w / 8;
-            let two_lc = 2 * self.config.latent_channels;
-            let g = GpuTensor::upload_f32_as_f16(vec![n, two_lc, lh, lw], &conv_out);
-            let (q_gpu, _, _) = self.encoder.quant_conv.forward_gpu(&g, n, lh, lw);
-            conv_out = q_gpu.download_to_f32();
-        }
+        let conv_out = objc2::rc::autoreleasepool(|_| {
+            self.encoder
+                .forward_gpu_tensor(image, n, h, w, self.has_quant_conv)
+                .download_to_f32()
+        });
 
         // Split off the first half (mean); discard logvar.
         let lc = self.config.latent_channels;

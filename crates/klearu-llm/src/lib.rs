@@ -1,3 +1,5 @@
+pub mod bilinear;
+pub mod cats_teal;
 pub mod config;
 pub mod error;
 pub mod generate;
@@ -18,4 +20,7 @@ pub mod vlm;
 
 pub use config::LlmConfig;
 pub use error::{LlmError, Result};
+pub use klearu_accel::e8::{E8Bits, HadamardMode};
+pub use klearu_accel::leech::LeechBits;
+pub use klearu_accel::wy::{peak_coherence, CompactWy};
 pub use model::Model;

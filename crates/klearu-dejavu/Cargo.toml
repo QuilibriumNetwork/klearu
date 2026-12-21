@@ -7,15 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+klearu-accel = { workspace = true }
 klearu-core = { workspace = true }
-ndarray = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

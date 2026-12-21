@@ -34,12 +34,24 @@ impl EVA02Block {
 
     /// Forward pass on `[seq_len, embed_dim]` tokens (in-place).
     pub fn forward(&self, tokens: &mut [f32], seq_len: usize, embed_dim: usize) {
+        self.forward_with_rope(tokens, seq_len, embed_dim, None);
+    }
+
+    /// Forward pass with optional 2D RoPE `(rope, grid_h, grid_w, has_cls)` applied
+    /// inside attention.
+    pub fn forward_with_rope(
+        &self,
+        tokens: &mut [f32],
+        seq_len: usize,
+        embed_dim: usize,
+        rope_2d: Option<(&RoPE2d, usize, usize, bool)>,
+    ) {
         // x = x + sub_norm(attn(norm1(x)))
         let mut normed = tokens.to_vec();
         for t in 0..seq_len {
             self.norm1.forward(&mut normed[t * embed_dim..(t + 1) * embed_dim]);
         }
-        let mut attn_out = self.attn.forward(&normed, seq_len);
+        let mut attn_out = self.attn.forward_with_rope(&normed, seq_len, rope_2d);
         for t in 0..seq_len {
             self.sub_norm.forward(&mut attn_out[t * embed_dim..(t + 1) * embed_dim]);
         }
@@ -47,16 +59,14 @@ impl EVA02Block {
             *x += a;
         }
 
-        // x = x + mlp(norm2(x))
-        let mut mlp_out = vec![0.0f32; embed_dim];
+        // x = x + mlp(norm2(x)) using batched BLAS SGEMM
+        let mut normed2 = tokens.to_vec();
         for t in 0..seq_len {
-            let token = &mut tokens[t * embed_dim..(t + 1) * embed_dim];
-            let mut normed_token = token.to_vec();
-            self.norm2.forward(&mut normed_token);
-            self.mlp.forward(&normed_token, &mut mlp_out);
-            for d in 0..embed_dim {
-                token[d] += mlp_out[d];
-            }
+            self.norm2.forward(&mut normed2[t * embed_dim..(t + 1) * embed_dim]);
+        }
+        let mlp_out = self.mlp.forward_batch_alloc(&normed2, seq_len);
+        for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+            *x += m;
         }
     }
 }
@@ -146,9 +156,11 @@ impl EVA02Model {
             }
         }
 
-        // Transformer blocks
+        // Transformer blocks with 2D RoPE applied to patch tokens
+        let grid_size = self.config.image_size / self.config.patch_size;
+        let rope_arg = self.rope.as_ref().map(|r| (r, grid_size, grid_size, has_cls));
         for block in &self.blocks {
-            block.forward(&mut tokens, seq_len, embed_dim);
+            block.forward_with_rope(&mut tokens, seq_len, embed_dim, rope_arg);
         }
 
         // Final norm

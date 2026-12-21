@@ -175,15 +175,14 @@ impl Pipeline {
         let mut all_ids: Vec<u32> = input_ids.to_vec();
         let mut generated = Vec::new();
 
-        // Prefill
-        if input_ids.len() > 1 {
-            let _ = self.model.forward_prefill(&input_ids[..input_ids.len() - 1]);
-        }
+        // Prefill the full prompt in one pass (LM head runs only on the final token).
+        let mut logits = if input_ids.is_empty() {
+            self.model.forward_decode(0, 0)
+        } else {
+            self.model.forward_prefill(&input_ids)
+        };
 
-        let last_input = *input_ids.last().unwrap_or(&0);
-        let position = if input_ids.is_empty() { 0 } else { input_ids.len() - 1 };
-        let mut logits = self.model.forward_decode(last_input, position);
-
+        let base_pos = input_ids.len().max(1);
         for step in 0..config.max_new_tokens {
             let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
 
@@ -200,8 +199,10 @@ impl Pipeline {
                 break;
             }
 
-            let pos = input_ids.len() + step;
-            logits = self.model.forward_decode(next_token, pos);
+            if step + 1 < config.max_new_tokens {
+                let pos = base_pos + step;
+                logits = self.model.forward_decode(next_token, pos);
+            }
         }
 
         self.tokenizer.decode(&generated)
@@ -243,15 +244,11 @@ impl Pipeline {
         let mut all_ids: Vec<u32> = input_ids.to_vec();
         let mut generated = Vec::new();
 
-        if input_ids.len() > 1 {
-            let _ = self.model.forward_prefill(&input_ids[..input_ids.len() - 1]);
-        }
-
-        let last_input = *input_ids.last().unwrap_or(&0);
-        let position = if input_ids.is_empty() { 0 } else { input_ids.len() - 1 };
-
-        // First step: get hidden, steer, LM-head.
-        let mut hidden = self.model.forward_decode_hidden(last_input, position);
+        let mut hidden = if input_ids.is_empty() {
+            self.model.forward_decode_hidden(0, 0)
+        } else {
+            self.model.forward_prefill_hidden(&input_ids)
+        };
         let mut last_hidden = hidden.clone();
         if alpha != 0.0 {
             for (h, &v) in hidden.iter_mut().zip(steering_vec.iter()) {
@@ -260,6 +257,7 @@ impl Pipeline {
         }
         let mut logits = self.model.apply_lm_head(&hidden);
 
+        let base_pos = input_ids.len().max(1);
         for step in 0..config.max_new_tokens {
             let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
 
@@ -275,15 +273,17 @@ impl Pipeline {
                 break;
             }
 
-            let pos = input_ids.len() + step;
-            hidden = self.model.forward_decode_hidden(next_token, pos);
-            last_hidden = hidden.clone();
-            if alpha != 0.0 {
-                for (h, &v) in hidden.iter_mut().zip(steering_vec.iter()) {
-                    *h += alpha * v;
+            if step + 1 < config.max_new_tokens {
+                let pos = base_pos + step;
+                hidden = self.model.forward_decode_hidden(next_token, pos);
+                last_hidden = hidden.clone();
+                if alpha != 0.0 {
+                    for (h, &v) in hidden.iter_mut().zip(steering_vec.iter()) {
+                        *h += alpha * v;
+                    }
                 }
+                logits = self.model.apply_lm_head(&hidden);
             }
-            logits = self.model.apply_lm_head(&hidden);
         }
 
         on_response_hidden(&last_hidden);
@@ -301,14 +301,13 @@ impl Pipeline {
 
         let mut all_ids: Vec<u32> = input_ids.to_vec();
 
-        if input_ids.len() > 1 {
-            let _ = self.model.forward_prefill(&input_ids[..input_ids.len() - 1]);
-        }
+        let mut logits = if input_ids.is_empty() {
+            self.model.forward_decode(0, 0)
+        } else {
+            self.model.forward_prefill(input_ids)
+        };
 
-        let last_input = *input_ids.last().unwrap_or(&0);
-        let position = if input_ids.is_empty() { 0 } else { input_ids.len() - 1 };
-        let mut logits = self.model.forward_decode(last_input, position);
-
+        let base_pos = input_ids.len().max(1);
         for step in 0..config.max_new_tokens {
             let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
 
@@ -318,8 +317,10 @@ impl Pipeline {
 
             all_ids.push(next_token);
 
-            let pos = input_ids.len() + step;
-            logits = self.model.forward_decode(next_token, pos);
+            if step + 1 < config.max_new_tokens {
+                let pos = base_pos + step;
+                logits = self.model.forward_decode(next_token, pos);
+            }
         }
 
         all_ids

@@ -21,7 +21,12 @@ use klearu_diffusion::scheduler::{FlowMatchConfig, FlowMatchScheduler, Scheduler
 use klearu_diffusion::text_encoder::CLIPTextModel;
 use klearu_diffusion::text_encoder::t5::{T5Config, T5Encoder};
 use klearu_diffusion::tokenizer::{CLIPTokenizer, T5Tokenizer};
+#[cfg(not(feature = "metal"))]
 use klearu_diffusion::unet::{FluxConfig, FluxTransformer};
+#[cfg(feature = "metal")]
+use klearu_diffusion::unet::FluxConfig;
+#[cfg(feature = "metal")]
+use klearu_diffusion::unet::flux_gpu::{FluxTeaCache, GpuFluxTransformer};
 use klearu_diffusion::vae::AutoencoderKL;
 use klearu_diffusion::weight::{
     FluxCheckpoint, FluxPaths, FluxVariant, SDFormat, SingleFileLoader,
@@ -86,6 +91,13 @@ struct Args {
     mask: Option<PathBuf>,
     /// 0..=1; 0 = no change to input, 1 = full regen from pure noise.
     strength: f32,
+    weight_quant: Option<String>,
+    wy_rank: Option<String>,
+    text_leech: Option<String>,
+    text_e8: Option<String>,
+    exotic_attn: Option<String>,
+    amg_denoise: Option<String>,
+    toca_keep: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -107,6 +119,13 @@ fn parse_args() -> Result<Args, String> {
         input: None,
         mask: None,
         strength: 0.85,
+        weight_quant: None,
+        wy_rank: None,
+        text_leech: None,
+        text_e8: None,
+        exotic_attn: None,
+        amg_denoise: None,
+        toca_keep: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(a) = iter.next() {
@@ -137,6 +156,13 @@ fn parse_args() -> Result<Args, String> {
             "--input" => args.input = Some(next_path(&mut iter)?),
             "--mask" => args.mask = Some(next_path(&mut iter)?),
             "--strength" => args.strength = iter.next().ok_or("--strength f32")?.parse().map_err(|e| format!("{e}"))?,
+            "--weight-quant" => args.weight_quant = Some(iter.next().ok_or("--weight-quant spec")?),
+            "--wy-rank" => args.wy_rank = Some(iter.next().ok_or("--wy-rank k")?),
+            "--text-leech" => args.text_leech = Some(iter.next().ok_or("--text-leech 1.5|2.5")?),
+            "--text-e8" => args.text_e8 = Some(iter.next().ok_or("--text-e8 2|3")?),
+            "--exotic-attn" => args.exotic_attn = Some(iter.next().ok_or("--exotic-attn spec")?),
+            "--amg-denoise" => args.amg_denoise = Some(iter.next().ok_or("--amg-denoise levels[:blend]")?),
+            "--toca-keep" => args.toca_keep = Some(iter.next().ok_or("--toca-keep ratio")?),
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -202,6 +228,16 @@ fn print_help() {
     eprintln!("                          by scripts/dump_flux_reference.py. Reports cos-sim at");
     eprintln!("                          each captured checkpoint (T5 / CLIP / final latent /");
     eprintln!("                          decoded image).");
+    eprintln!();
+    eprintln!("Quantization / Exotic Attention / Acceleration:");
+    eprintln!("  --weight-quant SPEC     Weight quantization (bf16|q8|q4|svdq4[:r]|e8|svde8[:r]|");
+    eprintln!("                          leech1.5|leech2.5|svdleech1.5[:r]|svdleech2.5[:r]).");
+    eprintln!("  --wy-rank K             Compact WY Householder outlier-alignment rank K.");
+    eprintln!("  --text-leech 1.5|2.5    Quantize text encoders with Leech lattice (1.5 or 2.5 bpw).");
+    eprintln!("  --text-e8 2|3           Quantize text encoders with E8 lattice (2 or 3 bpw).");
+    eprintln!("  --exotic-attn SPEC      Sub-quadratic joint attention (none|maxvol[:r]|fmm[:leaf]|hss).");
+    eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>]).");
+    eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95].");
 }
 
 /// Reference tensors loaded from a `--ref` safetensors file (produced by
@@ -328,6 +364,9 @@ fn parse_prompt_line(line: &str) -> Result<(String, PromptOverrides), String> {
 /// Bundle of loaded models — populated once at startup, reused across
 /// every prompt in REPL or batch mode.
 struct LoadedModels {
+    #[cfg(feature = "metal")]
+    transformer: GpuFluxTransformer,
+    #[cfg(not(feature = "metal"))]
     transformer: FluxTransformer,
     cfg: FluxConfig,
     variant: FluxVariant,
@@ -349,6 +388,29 @@ fn batch_filename(base: &PathBuf, i: usize, batch: usize) -> PathBuf {
 }
 
 fn run(args: Args) -> Result<(), String> {
+    // Apply CLI optimization/quantization env vars before loading models.
+    if let Some(ref v) = args.weight_quant { std::env::set_var("KLEARU_WEIGHT_QUANT", v); }
+    if let Some(ref v) = args.wy_rank {
+        std::env::set_var("KLEARU_WEIGHT_QUANT_WY", v);
+        std::env::set_var("KLEARU_TEXT_ENCODER_WY", v);
+    }
+    if let Some(ref v) = args.text_leech { std::env::set_var("KLEARU_TEXT_ENCODER_LEECH", v); }
+    if let Some(ref v) = args.text_e8 { std::env::set_var("KLEARU_TEXT_ENCODER_E8", v); }
+    if let Some(ref v) = args.exotic_attn {
+        let lower = v.trim().to_ascii_lowercase();
+        if lower == "hss" {
+            std::env::set_var("KLEARU_HSS_ATTN", "1");
+            std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+        } else if let Some(rest) = lower.strip_prefix("hss:") {
+            std::env::set_var("KLEARU_HSS_ATTN", rest);
+            std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+        } else {
+            std::env::set_var("KLEARU_EXOTIC_ATTN", v.trim());
+        }
+    }
+    if let Some(ref v) = args.amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
+    if let Some(ref v) = args.toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+
     // ===== Open components (branch on single-file vs multi-file) =====
     // Each branch produces (variant, transformer_comp, vae_comp, clip_comp, t5_comp).
     // We use Box<dyn Drop>-style placeholders by hoisting all four ComponentTensors
@@ -448,9 +510,16 @@ fn run(args: Args) -> Result<(), String> {
     };
     eprintln!("[flux] loading transformer ({} double + {} single blocks)…",
         cfg.num_double_blocks, cfg.num_single_blocks);
-    let mut transformer = FluxTransformer::from_config(cfg.clone());
-    transformer.load_from(&comp_t)
-        .map_err(|e| format!("load transformer: {e}"))?;
+    #[cfg(feature = "metal")]
+    let transformer = GpuFluxTransformer::load(cfg.clone(), &comp_t)
+        .map_err(|e| format!("load gpu transformer: {e}"))?;
+    #[cfg(not(feature = "metal"))]
+    let transformer = {
+        let mut t = FluxTransformer::from_config(cfg.clone());
+        t.load_from(&comp_t)
+            .map_err(|e| format!("load transformer: {e}"))?;
+        t
+    };
     drop(comp_t);
 
     // ===== Load VAE (16-channel) =====
@@ -674,18 +743,49 @@ fn run_one_prompt(
         }
 
         let g = if models.cfg.guidance_embeds { guidance } else { 0.0 };
+        #[cfg(feature = "metal")]
+        let flux_ctx = models.transformer.prepare_context(&t5_embed, l_txt, &pooled, lat_h, lat_w);
+        #[cfg(feature = "metal")]
+        let mut teacache = FluxTeaCache::from_env();
+        let total_denoise = n_steps.saturating_sub(start_step);
+        let amg_cfg = klearu_diffusion::exotic_attn::AmgDenoiseConfig::from_env();
         let sample_start = std::time::Instant::now();
         for step in start_step..n_steps {
             let t = scheduler.timestep_f32(step);
             let step_t0 = std::time::Instant::now();
             eprintln!("[flux]   step {}/{n_steps} starting (σ={:.4}, t={:.1})…",
                 step + 1, scheduler.sigma_at(step), t);
-            let v = models.transformer.forward(
-                &latent, lat_h, lat_w,
-                &t5_embed, l_txt,
-                &pooled, t, g,
-            );
+            #[cfg(feature = "metal")]
+            let v = {
+                let rel_step = step - start_step;
+                let can_skip = rel_step > 0 && rel_step + 1 < total_denoise;
+                models.transformer.forward_prepared_with_cache(
+                    &latent, &flux_ctx, t, g, teacache.as_mut(), can_skip,
+                )
+            };
+            #[cfg(not(feature = "metal"))]
+            let v = {
+                let _ = total_denoise;
+                models.transformer.forward(
+                    &latent, lat_h, lat_w,
+                    &t5_embed, l_txt,
+                    &pooled, t, g,
+                )
+            };
             latent = scheduler.step(&v, step, &latent);
+
+            if let Some(ref amg) = amg_cfg {
+                if step + 1 < n_steps || n_steps <= 1 {
+                    klearu_diffusion::pipeline::apply_amg_denoise_chw(
+                        &mut latent,
+                        in_c,
+                        lat_h,
+                        lat_w,
+                        amg,
+                        cfg!(feature = "metal"),
+                    );
+                }
+            }
 
             // Per-step blend: anchor the unmasked region to the input
             // image's diffusion trajectory so it doesn't drift. Flow-matching
@@ -725,6 +825,9 @@ fn run_one_prompt(
             }
         }
 
+        #[cfg(feature = "metal")]
+        let img = models.vae.decode_with_dims_gpu(&latent, 1, lat_h, lat_w);
+        #[cfg(not(feature = "metal"))]
         let img = models.vae.decode_with_dims(&latent, 1, lat_h, lat_w);
 
         if i == 0 {

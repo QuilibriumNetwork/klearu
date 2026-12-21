@@ -1,29 +1,38 @@
 //! Sparse Random Projection (SRP) hashing.
 //!
 //! A variant of SimHash where the random projection vectors are stored in
-//! sparse format.  Each component is drawn from the same ternary distribution
-//! {-1, 0, +1} with probabilities (1/6, 2/3, 1/6) by default, so roughly
-//! 1/3 of components are non-zero.  Storing only the non-zero components
-//! reduces memory for high-dimensional inputs and accelerates both
-//! dense-sparse and sparse-sparse dot products.
+//! sparse format. Each component is drawn from the ternary distribution
+//! `{-1, 0, +1}` with probabilities `(s/2, 1-s, s/2)` (default `s = 1/3`).
+//!
+//! Internally stores:
+//! - Branchless flat `pos_indices`/`neg_indices` CSR rows for fast dense hashing.
+//! - A transposed per-table CSC index mapping each input dimension to its
+//!   non-zero `(bit, sign)` entries, so `hash_sparse` runs in `O(nnz * K * s)`
+//!   (and across all `L` tables in `O(nnz * L * K * s)`) instead of
+//!   `O(L * K * (D * s + nnz))`!
 
 use rand::rngs::StdRng;
-use rand::Rng;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 
 use crate::tensor::SparseVector;
 
-use super::HashFamily;
+use super::{HashFamily, MAX_HASH_BITS};
 
 /// Sparse Random Projection locality-sensitive hash family.
-///
-/// Each random vector is stored as a sparse list of `(dim_index, sign)`
-/// pairs, where sign is -1 or +1.
 pub struct SparseRandomProjection {
-    /// Sparse random vectors.
-    /// Indexed as `projections[table * k + hash_fn]`.
-    /// Each entry is a sorted Vec of (dimension_index, coefficient).
-    projections: Vec<Vec<(u32, i8)>>,
+    /// Row-wise CSR offsets for positive (+1) indices: length `num_tables * k + 1`.
+    pos_offsets: Vec<usize>,
+    /// Flat array of positive (+1) dimension indices.
+    pos_indices: Vec<u32>,
+    /// Row-wise CSR offsets for negative (-1) indices: length `num_tables * k + 1`.
+    neg_offsets: Vec<usize>,
+    /// Flat array of negative (-1) dimension indices.
+    neg_indices: Vec<u32>,
+    /// Transposed per-table CSC column pointers: `csc_col_ptrs[table]` has length `input_dim + 1`.
+    csc_col_ptrs: Vec<Vec<u32>>,
+    /// Transposed per-table CSC entries: packed `(bit << 1) | sign_bit`
+    /// (`sign_bit == 1` => `+1`, `sign_bit == 0` => `-1`).
+    csc_entries: Vec<Vec<u8>>,
     input_dim: usize,
     k: usize,
     num_tables: usize,
@@ -34,11 +43,9 @@ impl SparseRandomProjection {
     ///
     /// # Arguments
     /// * `input_dim` - Dimensionality of input vectors.
-    /// * `k` - Number of hash bits per table.
+    /// * `k` - Number of hash bits per table (`<= 64`).
     /// * `num_tables` - Number of hash tables (L).
-    /// * `sparsity` - Fraction of non-zero components (default ~1/3).
-    ///   For example, `sparsity = 1.0/3.0` means each component has a 1/3
-    ///   chance of being non-zero, drawn equally as -1 or +1.
+    /// * `sparsity` - Fraction of non-zero components in `[0.0, 1.0]` (default ~`1/3`).
     /// * `seed` - RNG seed for reproducibility.
     pub fn new(
         input_dim: usize,
@@ -51,112 +58,141 @@ impl SparseRandomProjection {
             (0.0..=1.0).contains(&sparsity),
             "sparsity must be in [0, 1]"
         );
+        assert!(
+            k <= MAX_HASH_BITS,
+            "SparseRandomProjection: k ({k}) must be <= {MAX_HASH_BITS}"
+        );
 
         let mut rng = StdRng::seed_from_u64(seed);
-        let total = num_tables * k;
-        let mut projections = Vec::with_capacity(total);
+        let total = num_tables.saturating_mul(k);
 
-        // Each component: with probability (1-sparsity) it is 0;
-        // with probability sparsity/2 it is -1; with probability sparsity/2 it is +1.
+        let est_half = ((total as f64) * (input_dim as f64) * (sparsity as f64) * 0.5) as usize;
+        let mut pos_offsets = Vec::with_capacity(total + 1);
+        let mut neg_offsets = Vec::with_capacity(total + 1);
+        let mut pos_indices = Vec::with_capacity(est_half);
+        let mut neg_indices = Vec::with_capacity(est_half);
+        let mut csc_col_ptrs = Vec::with_capacity(num_tables);
+        let mut csc_entries = Vec::with_capacity(num_tables);
+
+        pos_offsets.push(0);
+        neg_offsets.push(0);
+
         let prob_neg = sparsity as f64 / 2.0;
         let prob_zero_end = prob_neg + (1.0 - sparsity as f64);
 
-        for _ in 0..total {
-            let mut sparse_vec: Vec<(u32, i8)> = Vec::new();
-            for d in 0..input_dim {
-                let r: f64 = rng.gen();
-                if r < prob_neg {
-                    sparse_vec.push((d as u32, -1));
-                } else if r >= prob_zero_end {
-                    sparse_vec.push((d as u32, 1));
+        for _t in 0..num_tables {
+            let mut col_counts = vec![0u32; input_dim];
+            let mut table_pairs: Vec<(u32, u8)> = Vec::new();
+
+            for bit in 0..k {
+                for d in 0..input_dim {
+                    let r: f64 = rng.gen();
+                    if r < prob_neg {
+                        neg_indices.push(d as u32);
+                        col_counts[d] += 1;
+                        table_pairs.push((d as u32, (bit as u8) << 1));
+                    } else if r >= prob_zero_end {
+                        pos_indices.push(d as u32);
+                        col_counts[d] += 1;
+                        table_pairs.push((d as u32, ((bit as u8) << 1) | 1));
+                    }
                 }
-                // else: zero, skip
+                pos_offsets.push(pos_indices.len());
+                neg_offsets.push(neg_indices.len());
             }
-            projections.push(sparse_vec);
+
+            // Build transposed CSC for this table.
+            let mut col_ptr = vec![0u32; input_dim + 1];
+            let mut sum = 0u32;
+            for d in 0..input_dim {
+                col_ptr[d] = sum;
+                sum += col_counts[d];
+            }
+            col_ptr[input_dim] = sum;
+
+            let mut entries = vec![0u8; sum as usize];
+            let mut cursor = col_ptr[..input_dim].to_vec();
+            for (d, packed) in table_pairs {
+                let idx = cursor[d as usize] as usize;
+                entries[idx] = packed;
+                cursor[d as usize] += 1;
+            }
+
+            csc_col_ptrs.push(col_ptr);
+            csc_entries.push(entries);
         }
 
         Self {
-            projections,
+            pos_offsets,
+            pos_indices,
+            neg_offsets,
+            neg_indices,
+            csc_col_ptrs,
+            csc_entries,
             input_dim,
             k,
             num_tables,
         }
     }
 
-    /// Index into the flat `projections` array.
-    #[inline]
-    fn proj_index(&self, table: usize, hash_fn: usize) -> usize {
-        table * self.k + hash_fn
+    /// Number of non-zero entries in a specific projection `(table, bit)`.
+    pub fn projection_nnz(&self, table: usize, bit: usize) -> usize {
+        let p = table * self.k + bit;
+        (self.pos_offsets[p + 1] - self.pos_offsets[p])
+            + (self.neg_offsets[p + 1] - self.neg_offsets[p])
     }
 
-    /// Compute the sparse dot product of a sparse projection vector with a
-    /// dense input.
-    #[inline]
-    fn dot_sparse_dense(proj: &[(u32, i8)], input: &[f32]) -> f32 {
-        let mut sum = 0.0f32;
-        for &(idx, coeff) in proj {
-            let v = input[idx as usize];
-            match coeff {
-                1 => sum += v,
-                -1 => sum -= v,
-                _ => {}
-            }
-        }
-        sum
-    }
-
-    /// Compute the sparse-sparse dot product between a sparse projection
-    /// vector and a sparse input vector.  Both are sorted by index.
-    #[inline]
-    fn dot_sparse_sparse(proj: &[(u32, i8)], input: &SparseVector) -> f32 {
-        let mut sum = 0.0f32;
-        let mut i = 0;
-        let mut j = 0;
-        while i < proj.len() && j < input.indices.len() {
-            let pi = proj[i].0;
-            let si = input.indices[j];
-            if pi == si {
-                let coeff = proj[i].1;
-                let val = input.values[j];
-                match coeff {
-                    1 => sum += val,
-                    -1 => sum -= val,
-                    _ => {}
-                }
-                i += 1;
-                j += 1;
-            } else if pi < si {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-        sum
+    /// Total non-zero entries across all tables and hash bits.
+    pub fn total_nonzeros(&self) -> usize {
+        self.pos_indices.len() + self.neg_indices.len()
     }
 }
 
 impl HashFamily for SparseRandomProjection {
     fn hash_dense(&self, input: &[f32], table: usize) -> u64 {
         debug_assert_eq!(input.len(), self.input_dim);
+        if self.k == 0 {
+            return 0;
+        }
+        let base = table * self.k;
         let mut hash = 0u64;
         for bit in 0..self.k {
-            let proj = &self.projections[self.proj_index(table, bit)];
-            let dot = Self::dot_sparse_dense(proj, input);
-            if dot >= 0.0 {
-                hash |= 1u64 << bit;
+            let p = base + bit;
+            let mut sum = 0.0f32;
+            for &idx in &self.pos_indices[self.pos_offsets[p]..self.pos_offsets[p + 1]] {
+                sum += input[idx as usize];
             }
+            for &idx in &self.neg_indices[self.neg_offsets[p]..self.neg_offsets[p + 1]] {
+                sum -= input[idx as usize];
+            }
+            hash |= ((sum >= 0.0) as u64) << bit;
         }
         hash
     }
 
     fn hash_sparse(&self, input: &SparseVector, table: usize) -> u64 {
-        let mut hash = 0u64;
-        for bit in 0..self.k {
-            let proj = &self.projections[self.proj_index(table, bit)];
-            let dot = Self::dot_sparse_sparse(proj, input);
-            if dot >= 0.0 {
-                hash |= 1u64 << bit;
+        if self.k == 0 {
+            return 0;
+        }
+        let mut dots = [0.0f32; MAX_HASH_BITS];
+        let col_ptr = &self.csc_col_ptrs[table];
+        let entries = &self.csc_entries[table];
+
+        // O(nnz * K * sparsity): only touches columns present in `input.indices`!
+        for (&idx, &val) in input.indices.iter().zip(input.values.iter()) {
+            let d = idx as usize;
+            let start = col_ptr[d] as usize;
+            let end = col_ptr[d + 1] as usize;
+            for &packed in &entries[start..end] {
+                let bit = (packed >> 1) as usize;
+                let sign = ((packed & 1) as i32 * 2 - 1) as f32;
+                dots[bit] += sign * val;
             }
+        }
+
+        let mut hash = 0u64;
+        for (bit, &dot) in dots.iter().take(self.k).enumerate() {
+            hash |= ((dot >= 0.0) as u64) << bit;
         }
         hash
     }
@@ -179,8 +215,7 @@ mod tests {
     use super::*;
     use crate::hash::test_helpers::*;
     use rand::rngs::StdRng;
-    use rand::Rng;
-    use rand::SeedableRng;
+    use rand::{Rng, SeedableRng};
 
     const DIM: usize = 128;
     const K: usize = 8;
@@ -239,8 +274,6 @@ mod tests {
 
     #[test]
     fn zero_sparsity_all_projections_empty() {
-        // sparsity=0 => all projection vectors are empty => all dots are 0 =>
-        // sign(0) >= 0 => all bits set.
         let h = SparseRandomProjection::new(DIM, K, L, 0.0, SEED);
         let v = random_dense(300, DIM);
         for t in 0..L {
@@ -250,11 +283,11 @@ mod tests {
 
     #[test]
     fn full_sparsity_matches_dense_distribution() {
-        // sparsity=1.0 => every component is -1 or +1
         let h = SparseRandomProjection::new(DIM, K, L, 1.0, SEED);
-        // Verify all projection vectors have exactly `DIM` entries.
-        for proj in &h.projections {
-            assert_eq!(proj.len(), DIM);
+        for t in 0..L {
+            for b in 0..K {
+                assert_eq!(h.projection_nnz(t, b), DIM);
+            }
         }
         let v = random_dense(400, DIM);
         assert_hash_in_range(&h, &v);
@@ -263,12 +296,25 @@ mod tests {
     #[test]
     fn projection_sparsity_approximately_correct() {
         let h = SparseRandomProjection::new(DIM, K, L, SPARSITY, SEED);
-        let total_components = h.projections.len() * DIM;
-        let total_nonzero: usize = h.projections.iter().map(|p| p.len()).sum();
-        let actual_sparsity = total_nonzero as f64 / total_components as f64;
+        let total_components = L * K * DIM;
+        let actual_sparsity = h.total_nonzeros() as f64 / total_components as f64;
         assert!(
             (actual_sparsity - SPARSITY as f64).abs() < 0.05,
             "expected sparsity ~{SPARSITY}, got {actual_sparsity}"
         );
+    }
+
+    #[test]
+    fn high_dim_sparse_csc_agrees_with_dense() {
+        let dim = 20_000;
+        let h = SparseRandomProjection::new(dim, 8, 6, SPARSITY, 99);
+        let sparse = SparseVector::from_pairs(
+            dim,
+            vec![(3, 1.25), (420, -2.5), (7777, 0.5), (19_999, -1.0)],
+        );
+        let dense = sparse.to_dense();
+        for t in 0..6 {
+            assert_eq!(h.hash_dense(&dense, t), h.hash_sparse(&sparse, t));
+        }
     }
 }

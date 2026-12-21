@@ -29,15 +29,17 @@ impl PatchMerge {
 
         let mut merged = vec![0.0f32; num_out * merged_dim];
 
-        // Gather 2x2 patches: concat [top-left, top-right, bottom-left, bottom-right]
+        // Gather 2x2 patches in Microsoft Swin / timm canonical order:
+        // [x(0::2, 0::2), x(1::2, 0::2), x(0::2, 1::2), x(1::2, 1::2)]
+        // = [top-left, bottom-left, top-right, bottom-right].
         for y in 0..new_h {
             for x in 0..new_w {
                 let out_idx = y * new_w + x;
                 let offsets = [
-                    (2 * y) * w + (2 * x),         // top-left
-                    (2 * y) * w + (2 * x + 1),     // top-right
-                    (2 * y + 1) * w + (2 * x),     // bottom-left
-                    (2 * y + 1) * w + (2 * x + 1), // bottom-right
+                    (2 * y) * w + (2 * x),         // top-left     (0::2, 0::2)
+                    (2 * y + 1) * w + (2 * x),     // bottom-left  (1::2, 0::2)
+                    (2 * y) * w + (2 * x + 1),     // top-right    (0::2, 1::2)
+                    (2 * y + 1) * w + (2 * x + 1), // bottom-right (1::2, 1::2)
                 ];
                 for (i, &off) in offsets.iter().enumerate() {
                     merged[out_idx * merged_dim + i * dim..out_idx * merged_dim + (i + 1) * dim]
@@ -46,13 +48,13 @@ impl PatchMerge {
             }
         }
 
-        // LayerNorm → Linear reduction
-        let mut output = vec![0.0f32; num_out * out_dim];
+        // LayerNorm → batched Linear reduction
         for t in 0..num_out {
             let token = &mut merged[t * merged_dim..(t + 1) * merged_dim];
             self.norm.forward(token);
-            self.reduction.forward(token, &mut output[t * out_dim..(t + 1) * out_dim]);
         }
+        let mut output = vec![0.0f32; num_out * out_dim];
+        self.reduction.forward_batch(&merged, num_out, &mut output);
 
         output
     }

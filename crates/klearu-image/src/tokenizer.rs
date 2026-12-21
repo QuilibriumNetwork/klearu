@@ -18,7 +18,8 @@
 //!     establish perceptual quality.
 //!   - **Zero new model training needed** — just k-means once.
 //!   - **Encoder and decoder are already implemented + GPU-accelerated**
-//!     via klearu-diffusion's `AutoencoderKL::{encode, decode}`.
+//!     via klearu-diffusion's `AutoencoderKL::{encode_gpu, decode_with_dims_gpu}`
+//!     under `feature = "metal"` (CPU `encode` / `decode_with_dims` otherwise).
 //!
 //! Target geometry (matches `ImageTransformerConfig::baseline_50m`):
 //!   - Input image: 128×128 RGB
@@ -150,6 +151,10 @@ impl ImageTokenizer for SdVaeQuantizedTokenizer {
                 cfg.token_grid,
             )));
         }
+        #[cfg(feature = "metal")]
+        let latent = self.vae.encode_gpu(image, 1, cfg.image_size, cfg.image_size)
+            .map_err(|e| ImageGenError::Unsupported(format!("vae.encode_gpu: {e}")))?;
+        #[cfg(not(feature = "metal"))]
         let latent = self.vae.encode(image, 1, cfg.image_size, cfg.image_size)
             .map_err(|e| ImageGenError::Unsupported(format!("vae.encode: {e}")))?;
         // Apply VAE scaling so the codebook lives in the canonical space.
@@ -195,10 +200,17 @@ impl ImageTokenizer for SdVaeQuantizedTokenizer {
                 scaled[ci * n_pos + pos] = row[ci];
             }
         }
-        // Un-scale and decode via VAE.
+        // Un-scale and decode via VAE (GPU-resident under `feature = "metal"`).
         let inv = if cfg.vae_scaling_factor != 0.0 { 1.0 / cfg.vae_scaling_factor } else { 1.0 };
         let latent: Vec<f32> = scaled.iter().map(|x| x * inv).collect();
-        Ok(self.vae.decode_with_dims(&latent, 1, cfg.token_grid, cfg.token_grid))
+        #[cfg(feature = "metal")]
+        {
+            Ok(self.vae.decode_with_dims_gpu(&latent, 1, cfg.token_grid, cfg.token_grid))
+        }
+        #[cfg(not(feature = "metal"))]
+        {
+            Ok(self.vae.decode_with_dims(&latent, 1, cfg.token_grid, cfg.token_grid))
+        }
     }
 }
 

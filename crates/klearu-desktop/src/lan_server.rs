@@ -30,8 +30,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -290,17 +289,6 @@ async fn dispatch_command(
 ) -> Result<serde_json::Value, crate::error::DesktopError> {
     use crate::commands::*;
 
-    macro_rules! sync_cmd {
-        ($fn:expr) => {{
-            let r = $fn;
-            serde_json::to_value(&r).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
-        }};
-        ($fn:expr, result) => {{
-            let r = $fn?;
-            serde_json::to_value(&r).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
-        }};
-    }
-
     match command {
         "app_info" => {
             // app_info takes State<Workspace> — we need to create a fake State.
@@ -379,23 +367,51 @@ async fn dispatch_command(
                 .ok_or_else(|| crate::error::DesktopError::bad_input("value required"))?;
             workspace.memory.settings_set(key, value)?;
             if key.starts_with("image.") {
-                let get = |k: &str| workspace.memory.settings_get(k).ok().flatten();
-                let new_cfg = crate::engine::diffusion::DiffusionConfig {
-                    sd_generate_path: get("image.sd_generate_path").map(std::path::PathBuf::from),
-                    checkpoint: get("image.checkpoint").map(std::path::PathBuf::from),
-                    tokenizer_l: get("image.tokenizer_l").map(std::path::PathBuf::from),
-                    tokenizer_g: get("image.tokenizer_g").map(std::path::PathBuf::from),
-                    flux_t5_tokenizer: get("image.flux_t5_tokenizer").map(std::path::PathBuf::from),
-                    flux_vae: get("image.flux_vae").map(std::path::PathBuf::from),
-                    flux_clip_l: get("image.flux_clip_l").map(std::path::PathBuf::from),
-                    flux_t5: get("image.flux_t5").map(std::path::PathBuf::from),
-                    output_dir: get("image.output_dir").map(std::path::PathBuf::from),
-                    motion_adapter: get("image.motion_adapter").map(std::path::PathBuf::from),
-                    wan_root: get("image.wan_root").map(std::path::PathBuf::from),
-                };
-                workspace.diffusion.set_config(new_cfg);
+                workspace
+                    .diffusion
+                    .set_config(crate::engine::diffusion::DiffusionConfig::from_memory(&workspace.memory));
             }
             Ok(serde_json::json!(null))
+        }
+        "image_checkpoint_info" => {
+            let cfg = workspace.diffusion.config();
+            let info = tokio::task::spawn_blocking(move || {
+                crate::engine::diffusion::probe_checkpoint(&cfg)
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?;
+            serde_json::to_value(&info)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "image_scan_folder" => {
+            let path = args.get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| crate::error::DesktopError::bad_input("path required"))?
+                .to_string();
+            let root = std::path::PathBuf::from(path);
+            let found = tokio::task::spawn_blocking(move || {
+                crate::engine::model_scan::scan_folder(&root)
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))??;
+            serde_json::to_value(&found)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "image_classify_paths" => {
+            let paths: Vec<String> = args.get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let found = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .filter_map(|p| crate::engine::model_scan::classify_path(std::path::Path::new(&p)))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?;
+            serde_json::to_value(&found)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
         "settings_get_all" => {
             let pairs = workspace.memory.settings_get_all()?;
@@ -429,9 +445,10 @@ async fn dispatch_command(
             let dir = args.get("modelDir")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| crate::error::DesktopError::bad_input("modelDir required"))?;
+            let cfg = crate::engine::llm::LlmAccelConfig::from_memory(&workspace.memory);
             let engine = workspace.llm.clone();
             let path = std::path::PathBuf::from(dir);
-            let status = tokio::task::spawn_blocking(move || engine.lock().load(&path))
+            let status = tokio::task::spawn_blocking(move || engine.lock().load_with_config(&path, &cfg))
                 .await
                 .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?
                 .map_err(|e| crate::error::DesktopError::engine(format!("{e}")))?;
@@ -487,6 +504,45 @@ async fn dispatch_command(
         "chat_abort" => {
             workspace.llm.lock().abort_handle().store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(serde_json::json!(null))
+        }
+        "job_list" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let list = workspace.memory.job_list(limit)?;
+            serde_json::to_value(&list).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "job_get" => {
+            let id = args.get("id").and_then(|v| v.as_i64())
+                .ok_or_else(|| crate::error::DesktopError::bad_input("id required"))?;
+            let row = workspace.memory.job_get(id)?;
+            serde_json::to_value(&row).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "job_abort" => {
+            let id = args.get("id").and_then(|v| v.as_i64())
+                .ok_or_else(|| crate::error::DesktopError::bad_input("id required"))?;
+            let ok = workspace.jobs.abort(id);
+            serde_json::to_value(&ok).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "job_log_tail" => {
+            let tail_args: crate::commands::job::JobLogTailArgs =
+                serde_json::from_value(args.get("args").cloned().unwrap_or(args))
+                    .map_err(|e| crate::error::DesktopError::bad_input(format!("parse: {e}")))?;
+            let Some(row) = workspace.memory.job_get(tail_args.id)? else {
+                return Err(crate::error::DesktopError::bad_input(format!("no job with id={}", tail_args.id)));
+            };
+            let p = std::path::PathBuf::from(&row.log_path);
+            let lines = if !p.exists() {
+                Vec::new()
+            } else {
+                crate::engine::jobs::tail_log(&p, tail_args.max_lines)?
+            };
+            serde_json::to_value(&lines).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "job_train_image" => {
+            let train_args: crate::engine::jobs::TrainImageArgs =
+                serde_json::from_value(args.get("args").cloned().unwrap_or(args))
+                    .map_err(|e| crate::error::DesktopError::bad_input(format!("parse: {e}")))?;
+            let id = crate::commands::job::spawn_train_image(workspace, train_args).await?;
+            serde_json::to_value(&id).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
         other => Err(crate::error::DesktopError::bad_input(format!(
             "LAN invoke: unknown command `{other}` (streaming commands use /api/stream)"
@@ -772,6 +828,8 @@ async fn dispatch_stream_command(
             let steps = inner.get("steps").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             let cfg_scale = inner.get("cfg_scale").and_then(|v| v.as_f64()).unwrap_or(7.5) as f32;
             let strength = inner.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
+            let width = inner.get("width").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let height = inner.get("height").and_then(|v| v.as_u64()).map(|v| v as usize);
             let seed = inner.get("seed").and_then(|v| v.as_u64()).unwrap_or_else(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -838,6 +896,8 @@ async fn dispatch_stream_command(
                 mask_bytes,
                 strength,
                 cond_bias: None,
+                width,
+                height,
                 ..Default::default()
             };
             let result = engine.generate_in_process(in_proc, etx).await?;

@@ -170,6 +170,30 @@ pub struct ManifestEntry {
     pub text_tokens: Option<Vec<u32>>,
     /// Codewords in `[0, vocab_image)`, length = `image_grid_h * image_grid_w`.
     pub image_tokens: Vec<u32>,
+    /// Optional pre-encoded codewords for the horizontally flipped RGB image.
+    /// When present, horizontal-flip training augmentation uses these exact
+    /// re-tokenized codewords rather than flipping the discrete grid in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tokens_hflip: Option<Vec<u32>>,
+}
+
+/// Flip a row-major `[grid_h, grid_w]` image token grid horizontally (reversing
+/// each row). Fallback when `image_tokens_hflip` was not pre-encoded from the
+/// flipped RGB image.
+pub fn hflip_token_grid(tokens: &[u32], grid_h: usize, grid_w: usize) -> Result<Vec<u32>> {
+    let expected = grid_h * grid_w;
+    if tokens.len() != expected {
+        return Err(ImageGenError::ShapeMismatch {
+            expected: format!("{expected} image tokens ({grid_h}×{grid_w})"),
+            got: format!("{}", tokens.len()),
+        });
+    }
+    let mut out = Vec::with_capacity(expected);
+    for r in 0..grid_h {
+        let row = &tokens[r * grid_w..(r + 1) * grid_w];
+        out.extend(row.iter().rev().copied());
+    }
+    Ok(out)
 }
 
 /// Read a manifest file (one JSON object per line).
@@ -220,6 +244,8 @@ mod tests {
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 
@@ -271,15 +297,18 @@ mod tests {
     #[test]
     fn manifest_round_trip() {
         let entries = vec![
-            ManifestEntry { text_tokens: None, caption: "a cat".into(), image_tokens: vec![0, 1, 2, 3] },
-            ManifestEntry { text_tokens: None, caption: "a dog".into(), image_tokens: vec![4, 5, 6, 7] },
+            ManifestEntry { text_tokens: None, caption: "a cat".into(), image_tokens: vec![0, 1, 2, 3], image_tokens_hflip: Some(vec![1, 0, 3, 2]) },
+            ManifestEntry { text_tokens: None, caption: "a dog".into(), image_tokens: vec![4, 5, 6, 7], image_tokens_hflip: None },
         ];
         let tmp = std::env::temp_dir().join("klearu_image_test_manifest.jsonl");
         write_manifest(&tmp, &entries).expect("write");
         let loaded = read_manifest(&tmp).expect("read");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].caption, "a cat");
+        assert_eq!(loaded[0].image_tokens_hflip, Some(vec![1, 0, 3, 2]));
         assert_eq!(loaded[1].image_tokens, vec![4, 5, 6, 7]);
+        assert_eq!(loaded[1].image_tokens_hflip, None);
+        assert_eq!(hflip_token_grid(&[0, 1, 2, 3], 2, 2).unwrap(), vec![1, 0, 3, 2]);
         std::fs::remove_file(&tmp).ok();
     }
 }

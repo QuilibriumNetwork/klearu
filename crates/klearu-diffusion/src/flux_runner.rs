@@ -19,7 +19,7 @@ use crate::text_encoder::t5::{T5Config, T5Encoder};
 use crate::text_encoder::CLIPTextModel;
 use crate::tokenizer::{CLIPTokenizer, T5Tokenizer};
 use crate::unet::flux::FluxConfig;
-use crate::unet::flux_gpu::GpuFluxTransformer;
+use crate::unet::flux_gpu::{FluxTeaCache, GpuFluxTransformer};
 use crate::vae::AutoencoderKL;
 use crate::weight::flux_checkpoint::{
     component_with_prefix, detect_variant_single_file, discover_flux_paths,
@@ -277,13 +277,41 @@ impl FluxRunner {
             }
         }
 
+        // ---- prepare prompt state once (txt_in + vector_in + RoPE) & optional TeaCache ----
+        let flux_ctx = self.transformer.prepare_context(&t5_embed, l_txt, &pooled, lat_h, lat_w);
+        let mut teacache = FluxTeaCache::from_env();
+        let amg_cfg = crate::exotic_attn::AmgDenoiseConfig::from_env();
+        let total_denoise = n_steps.saturating_sub(start_step);
+
         // ---- denoise loop ----
         for step in start_step..n_steps {
             let t = scheduler.timestep_f32(step);
-            let v = self.transformer.forward(&latent, lat_h, lat_w, &t5_embed, l_txt, &pooled, t, guidance);
+            let rel_step = step - start_step;
+            let can_skip = rel_step > 0 && rel_step + 1 < total_denoise;
+            let v = self.transformer.forward_prepared_with_cache(
+                &latent,
+                &flux_ctx,
+                t,
+                guidance,
+                teacache.as_mut(),
+                can_skip,
+            );
             latent = scheduler.step(&v, step, &latent);
 
-            if let Some(x0) = &init_x0 {
+            if let Some(ref amg) = amg_cfg {
+                if step + 1 < n_steps || n_steps <= 1 {
+                    crate::pipeline::apply_amg_denoise_chw(
+                        &mut latent,
+                        in_c,
+                        lat_h,
+                        lat_w,
+                        amg,
+                        true,
+                    );
+                }
+            }
+
+            if let (Some(x0), Some(mk)) = (&init_x0, &mask_latent) {
                 let next_sigma = if step + 1 < scheduler.sigmas().len() { scheduler.sigma_at(step + 1) } else { 0.0 };
                 let noise = sample_gaussian(
                     &[in_c, lat_h, lat_w],
@@ -291,7 +319,7 @@ impl FluxRunner {
                 );
                 let lat_pixel = lat_h * lat_w;
                 for j in 0..latent.len() {
-                    let m = mask_latent.as_ref().map(|mk| mk[j % lat_pixel]).unwrap_or(1.0);
+                    let m = mk[j % lat_pixel];
                     let unmasked = (1.0 - next_sigma) * x0[j] + next_sigma * noise[j];
                     latent[j] = m * latent[j] + (1.0 - m) * unmasked;
                 }

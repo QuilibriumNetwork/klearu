@@ -134,6 +134,20 @@ impl SafeTensorsFile {
         Ok(unsafe { std::slice::from_raw_parts(self.raw.add(start), info.data_len) })
     }
 
+    /// Return zero-copy little-endian BF16 bytes if the tensor is stored as `BF16`,
+    /// or `None` if it is `F32`/`F16`.
+    pub fn tensor_bf16_bytes(&self, name: &str) -> Result<Option<&[u8]>> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| LlmError::MissingWeight(name.to_string()))?;
+        if info.dtype == Dtype::BF16 {
+            Ok(Some(self.tensor_data(name)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Load tensor data as f32, converting from BF16/F16 if needed.
     pub fn tensor_to_f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self
@@ -143,18 +157,18 @@ impl SafeTensorsFile {
         let data = self.tensor_data(name)?;
 
         match info.dtype {
-            Dtype::F32 => {
-                let floats: &[f32] = bytemuck::cast_slice(data);
-                Ok(floats.to_vec())
-            }
-            Dtype::BF16 => {
-                let bf16s: &[half::bf16] = bytemuck::cast_slice(data);
-                Ok(bf16s.iter().map(|v| v.to_f32()).collect())
-            }
-            Dtype::F16 => {
-                let f16s: &[half::f16] = bytemuck::cast_slice(data);
-                Ok(f16s.iter().map(|v| v.to_f32()).collect())
-            }
+            Dtype::F32 => Ok(data
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()),
+            Dtype::BF16 => Ok(data
+                .chunks_exact(2)
+                .map(|b| half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                .collect()),
+            Dtype::F16 => Ok(data
+                .chunks_exact(2)
+                .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                .collect()),
         }
     }
 }

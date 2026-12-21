@@ -7,9 +7,19 @@
 //!   shortcut = (input if in==out else Conv 1x1(in→out))
 //!   return h + shortcut
 
+#[cfg(feature = "metal")]
+use std::sync::OnceLock;
+
 use crate::error::Result;
 use crate::layers::{Conv2d, GroupNorm, Linear, silu_inplace};
 use crate::weight::{ComponentTensors, load_conv2d, load_group_norm, load_linear};
+
+#[cfg(feature = "metal")]
+#[inline]
+fn disable_fused_norms() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some())
+}
 
 pub struct ResnetBlock2D {
     pub norm1: GroupNorm,
@@ -126,9 +136,9 @@ impl ResnetBlock2D {
     /// GPU-resident forward. Input is fp16 GpuTensor `[N, in_C, H, W]`.
     /// All ops (norm1, silu, conv1, time-embed inject, norm2, silu, conv2,
     /// shortcut, eadd) chain on GPU — no CPU↔GPU round-trips between them.
-    /// `time_emb` is a CPU `[N, time_embed_dim]` buffer (computed once
-    /// per UNet step); the projection through `time_emb_proj` is small
-    /// (~1M FLOPs) so we keep it on CPU and upload the per-batch result.
+    /// `time_emb` is a CPU `[N, time_embed_dim]` buffer; for UNet forward,
+    /// prefer `forward_gpu_with_temb` which shares a single GPU-uploaded
+    /// `SiLU(time_emb)` across every ResNet block in the step.
     #[cfg(feature = "metal")]
     pub fn forward_gpu(
         &self,
@@ -136,12 +146,37 @@ impl ResnetBlock2D {
         n: usize, h: usize, w: usize,
         time_emb: &[f32],
     ) -> crate::metal_backend::GpuTensor {
+        use crate::metal_backend::GpuTensor;
+        let temb_silu_gpu = if self.time_emb_proj.is_some()
+            && self.time_embed_dim.is_some()
+            && !time_emb.is_empty()
+        {
+            let mut t_silu = time_emb.to_vec();
+            silu_inplace(&mut t_silu);
+            let per_batch = t_silu.len() / n.max(1);
+            Some(GpuTensor::upload_f32_as_f16_fresh(vec![n, per_batch], &t_silu))
+        } else {
+            None
+        };
+        self.forward_gpu_with_temb(input, n, h, w, temb_silu_gpu.as_ref())
+    }
+
+    /// GPU-resident forward accepting a pre-computed `SiLU(time_emb)` GPU
+    /// tensor of shape `[N, time_embed_dim]` (bf16). Computes `time_emb_proj`
+    /// directly on GPU via `Linear::forward_gpu`, eliminating per-block CPU
+    /// matmuls and CPU→GPU uploads.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_with_temb(
+        &self,
+        input: &crate::metal_backend::GpuTensor,
+        n: usize, h: usize, w: usize,
+        time_emb_silu_gpu: Option<&crate::metal_backend::GpuTensor>,
+    ) -> crate::metal_backend::GpuTensor {
         use crate::metal_backend::*;
-        use crate::layers::silu_inplace;
         let oc = self.out_channels;
         // KLEARU_DISABLE_FUSED_NORMS=1 falls back to the unfused path
         // (clone + groupnorm_inplace + silu_inplace) for diagnostics.
-        let disable_fused = std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some();
+        let disable_fused = disable_fused_norms();
 
         // norm1 → silu (fused or split per env flag).
         let n1_gamma = weight_f16_buffer(&self.norm1.gamma);
@@ -159,31 +194,23 @@ impl ResnetBlock2D {
                 self.norm1.num_groups, self.norm1.eps)
         };
 
-        // conv1: → [N, oc, h_out, w_out].
-        let (mut h1, h_out, w_out) = self.conv1.forward_gpu(&x, n, h, w);
+        // Compute time-embedding projection BEFORE conv1 so it fuses directly into
+        // conv1's Winograd output transform (eliminating a full NCHW read+write pass).
+        let t_proj = match (&self.time_emb_proj, time_emb_silu_gpu) {
+            (Some(proj), Some(temb_silu)) => Some(proj.forward_gpu(temb_silu)),
+            _ => None,
+        };
+
+        // conv1 (+ fused bias + fused time-emb broadcast): → [N, oc, h_out, w_out].
+        let (mut h1, h_out, w_out) = self.conv1.forward_gpu_fused(
+            &x, n, h, w,
+            t_proj.as_ref().map(|t| &t.buffer),
+            None,
+        );
+        drop(t_proj);
         drop(x);
 
-        // Time-embedding projection on CPU (small matmul). Per-batch SiLU+Linear.
-        if let (Some(proj), Some(_)) = (&self.time_emb_proj, self.time_embed_dim) {
-            let per_batch = time_emb.len() / n.max(1);
-            let mut t_all = vec![0.0f32; n * oc];
-            for ni in 0..n {
-                let mut t_silu = vec![0.0f32; per_batch];
-                t_silu.copy_from_slice(&time_emb[ni*per_batch..(ni+1)*per_batch]);
-                silu_inplace(&mut t_silu);
-                let mut t = vec![0.0f32; oc];
-                proj.forward(&t_silu, &mut t);
-                t_all[ni*oc..(ni+1)*oc].copy_from_slice(&t);
-            }
-            let t_buf = upload_f32_as_f16_buffer(&t_all);
-            bias_add_nc_to_nchw_f16_gpu(&mut h1, &t_buf, oc, h_out * w_out);
-            // `t_buf` is fresh-allocated (not pooled); Metal retains it for
-            // the lifetime of the bias_add cmd. Just drop our handle — the
-            // buffer frees itself once the GPU is done.
-            drop(t_buf);
-        }
-
-        // norm2 → silu → conv2.
+        // norm2 → silu → conv2 (+ fused bias + fused shortcut residual add).
         let n2_gamma = weight_f16_buffer(&self.norm2.gamma);
         let n2_beta  = weight_f16_buffer(&self.norm2.beta);
         if disable_fused {
@@ -196,17 +223,11 @@ impl ResnetBlock2D {
                               n, oc, h_out, w_out,
                               self.norm2.num_groups, self.norm2.eps);
         }
-        let (mut h2, _, _) = self.conv2.forward_gpu(&h1, n, h_out, w_out);
+        let sc_out = self.conv_shortcut.as_ref().map(|sc| sc.forward_gpu(input, n, h, w).0);
+        let shortcut_ref = sc_out.as_ref().unwrap_or(input);
+        let (h2, _, _) = self.conv2.forward_gpu_fused(&h1, n, h_out, w_out, None, Some(shortcut_ref));
+        drop(sc_out);
         drop(h1);
-
-        // Shortcut: 1×1 conv if channels mismatch, else clone of input.
-        let shortcut = if let Some(sc) = &self.conv_shortcut {
-            let (sc_out, _, _) = sc.forward_gpu(input, n, h, w);
-            sc_out
-        } else {
-            input.clone_data()
-        };
-        eadd_f16_gpu(&mut h2, &shortcut);
         h2
     }
 }
@@ -300,6 +321,91 @@ mod tests {
         // Many fp16 ops chained — tolerance includes accumulated error.
         assert!(max_diff < 0.5,
             "ResnetBlock::forward_gpu diverges from CPU: max_diff={max_diff}");
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn resnet_forward_gpu_with_temb_batched_n2_matches_cpu() {
+        let in_c = 8;
+        let out_c = 16;
+        let time_dim = 32;
+        let mut r = ResnetBlock2D::new(in_c, out_c, Some(time_dim), 4, 1e-5);
+        for (i, w) in r.norm1.gamma.iter_mut().enumerate() { *w = 1.0 + (i as f32 * 0.01); }
+        for (i, w) in r.norm1.beta.iter_mut().enumerate()  { *w = (i as f32 * 0.005) - 0.02; }
+        for (i, w) in r.conv1.weight.iter_mut().enumerate() {
+            *w = ((i * 17) % 23) as f32 / 23.0 - 0.5;
+        }
+        if let Some(b) = &mut r.conv1.bias {
+            for (i, v) in b.iter_mut().enumerate() { *v = (i as f32 * 0.01) - 0.05; }
+        }
+        if let Some(p) = &mut r.time_emb_proj {
+            for (i, w) in p.weight.iter_mut().enumerate() {
+                *w = ((i * 13) % 19) as f32 / 19.0 - 0.5;
+            }
+            if let Some(b) = &mut p.bias {
+                for (i, v) in b.iter_mut().enumerate() { *v = (i as f32 * 0.02) - 0.1; }
+            }
+        }
+        for (i, w) in r.norm2.gamma.iter_mut().enumerate() { *w = 1.0 + (i as f32 * 0.005); }
+        for (i, w) in r.norm2.beta.iter_mut().enumerate()  { *w = (i as f32 * 0.003) - 0.01; }
+        for (i, w) in r.conv2.weight.iter_mut().enumerate() {
+            *w = ((i * 11) % 17) as f32 / 17.0 - 0.5;
+        }
+        if let Some(b) = &mut r.conv2.bias {
+            for (i, v) in b.iter_mut().enumerate() { *v = (i as f32 * 0.02) - 0.1; }
+        }
+        if let Some(sc) = &mut r.conv_shortcut {
+            for (i, w) in sc.weight.iter_mut().enumerate() {
+                *w = ((i * 7) % 11) as f32 / 11.0 - 0.5;
+            }
+            if let Some(b) = &mut sc.bias {
+                for (i, v) in b.iter_mut().enumerate() { *v = (i as f32 * 0.03) - 0.15; }
+            }
+        }
+
+        let n = 2;
+        let h = 8;
+        let w = 8;
+        let per_batch_in = in_c * h * w;
+        let input: Vec<f32> = (0..n * per_batch_in)
+            .map(|i| {
+                let b = i / per_batch_in;
+                let v = ((i * 5 + b * 7) % 13) as f32 / 13.0 - 0.5;
+                if b == 1 { -v * 0.9 + 0.1 } else { v }
+            })
+            .collect();
+        // Distinct per-batch time embeddings (as in SDXL CFG with uncond vs cond pooled emb).
+        let time_emb: Vec<f32> = (0..n * time_dim)
+            .map(|i| {
+                let b = i / time_dim;
+                let v = ((i * 3 + b * 5) % 11) as f32 / 11.0 - 0.5;
+                if b == 1 { v * 1.3 + 0.25 } else { v }
+            })
+            .collect();
+
+        let out_cpu = r.forward(&input, n, h, w, &time_emb);
+
+        // Pre-compute SiLU(time_emb) on GPU once and pass via forward_gpu_with_temb.
+        let in_gpu = crate::metal_backend::GpuTensor::upload_f32_as_f16(
+            vec![n, in_c, h, w], &input,
+        );
+        let mut temb_gpu = crate::metal_backend::GpuTensor::upload_f32_as_f16_fresh(
+            vec![n, time_dim], &time_emb,
+        );
+        crate::metal_backend::silu_f16_gpu(&mut temb_gpu);
+        let out_gpu = r
+            .forward_gpu_with_temb(&in_gpu, n, h, w, Some(&temb_gpu))
+            .download_to_f32();
+
+        assert_eq!(out_gpu.len(), out_cpu.len());
+        let mut max_diff = 0.0f32;
+        for (g, cpu) in out_gpu.iter().zip(out_cpu.iter()) {
+            max_diff = max_diff.max((g - cpu).abs());
+        }
+        assert!(
+            max_diff < 0.5,
+            "ResnetBlock2D::forward_gpu_with_temb (N=2) diverges from CPU: max_diff={max_diff}"
+        );
     }
 
     #[test]

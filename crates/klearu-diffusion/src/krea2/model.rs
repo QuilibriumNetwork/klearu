@@ -41,6 +41,9 @@ fn load_linear(
     Ok(Linear {
         weight: get_checked(comp, &format!("{p}.weight"), in_f * out_f)?,
         bias: if bias { Some(get_checked(comp, &format!("{p}.bias"), out_f)?) } else { None },
+        e8: None,
+        leech: None,
+        wy: None,
         in_features: in_f,
         out_features: out_f,
     })
@@ -189,6 +192,19 @@ impl Attention {
     /// dim]`; tokens attend only within their group. `rope` (if any) is
     /// indexed by position within the group.
     pub fn forward(&self, x: &[f32], groups: usize, seq: usize, rope: Option<&Rope>) -> Vec<f32> {
+        self.forward_with_grid(x, groups, seq, rope, None)
+    }
+
+    /// Like [`Self::forward`], passing optional `(grid_h, grid_w, text_len, text_at_end)`
+    /// geometry so opt-in `KLEARU_EXOTIC_ATTN=fmm...` uses the exact 2D image grid.
+    pub fn forward_with_grid(
+        &self,
+        x: &[f32],
+        groups: usize,
+        seq: usize,
+        rope: Option<&Rope>,
+        grid_info: Option<(usize, usize, usize, bool)>,
+    ) -> Vec<f32> {
         let (h, kvh, dh) = (self.heads, self.kv_heads, self.head_dim);
         let mut q = linear(&self.to_q, x);
         let mut k = linear(&self.to_k, x);
@@ -202,7 +218,12 @@ impl Attention {
                 r.apply(&mut k[g * seq * kvh * dh..(g + 1) * seq * kvh * dh], kvh);
             }
         }
-        let mut ctx = sdpa(&q, &k, &v, groups, seq, h, kvh, dh);
+        let mode = if seq >= 64 {
+            crate::exotic_attn::ExoticAttnMode::from_env()
+        } else {
+            crate::exotic_attn::ExoticAttnMode::None
+        };
+        let mut ctx = sdpa_with_mode(&q, &k, &v, groups, seq, h, kvh, dh, grid_info, mode);
         for (c, g) in ctx.iter_mut().zip(&gate) {
             *c *= sigmoid(*g);
         }
@@ -213,10 +234,92 @@ impl Attention {
 /// Unmasked scaled dot-product attention. `q` is `[groups, seq, h, dh]`,
 /// `k`/`v` are `[groups, seq, kvh, dh]`; query head `i` reads kv head
 /// `i / (h / kvh)`. Returns `[groups, seq, h * dh]`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn sdpa(
     q: &[f32], k: &[f32], v: &[f32], groups: usize, seq: usize, h: usize, kvh: usize, dh: usize,
 ) -> Vec<f32> {
+    let mode = if seq >= 64 {
+        crate::exotic_attn::ExoticAttnMode::from_env()
+    } else {
+        crate::exotic_attn::ExoticAttnMode::None
+    };
+    sdpa_with_mode(q, k, v, groups, seq, h, kvh, dh, None, mode)
+}
+
+/// Unmasked scaled dot-product attention with explicit [`crate::exotic_attn::ExoticAttnMode`]
+/// dispatch (`MaxVolAca` / `Fmm` when `seq >= 64`, exact dense when `None`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_with_mode(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    groups: usize,
+    seq: usize,
+    h: usize,
+    kvh: usize,
+    dh: usize,
+    grid_info: Option<(usize, usize, usize, bool)>,
+    mode: crate::exotic_attn::ExoticAttnMode,
+) -> Vec<f32> {
+    if seq >= 64 {
+        match mode {
+            crate::exotic_attn::ExoticAttnMode::None => {}
+            crate::exotic_attn::ExoticAttnMode::MaxVolAca(cfg) => {
+                let q_stride = seq * h * dh;
+                let kv_stride = seq * kvh * dh;
+                let mut out = vec![0.0_f32; groups * q_stride];
+                for g in 0..groups {
+                    crate::exotic_attn::maxvol_aca_attention_forward(
+                        &q[g * q_stride..(g + 1) * q_stride],
+                        &k[g * kv_stride..(g + 1) * kv_stride],
+                        &v[g * kv_stride..(g + 1) * kv_stride],
+                        seq,
+                        h,
+                        kvh,
+                        dh,
+                        &cfg,
+                        &mut out[g * q_stride..(g + 1) * q_stride],
+                    );
+                }
+                return out;
+            }
+            crate::exotic_attn::ExoticAttnMode::Fmm(base_cfg) => {
+                let resolved = grid_info
+                    .filter(|&(gh, gw, tlen, _)| gh > 0 && gw > 0 && gh * gw + tlen == seq)
+                    .or_else(|| {
+                        crate::layers::attention::infer_grid_2d(seq)
+                            .map(|(gh, gw)| (gh, gw, 0, false))
+                    });
+                if let Some((gh, gw, tlen, text_at_end)) = resolved {
+                    let fmm_cfg = crate::exotic_attn::FmmConfig::image_2d(
+                        gh,
+                        gw,
+                        base_cfg.leaf_h,
+                        base_cfg.leaf_w,
+                    )
+                    .with_text(tlen, text_at_end);
+                    let plan = crate::exotic_attn::FmmTreePlan::build(fmm_cfg);
+                    let q_stride = seq * h * dh;
+                    let kv_stride = seq * kvh * dh;
+                    let mut out = vec![0.0_f32; groups * q_stride];
+                    for g in 0..groups {
+                        crate::exotic_attn::fmm_attention_forward(
+                            &q[g * q_stride..(g + 1) * q_stride],
+                            &k[g * kv_stride..(g + 1) * kv_stride],
+                            &v[g * kv_stride..(g + 1) * kv_stride],
+                            h,
+                            kvh,
+                            dh,
+                            &plan,
+                            &mut out[g * q_stride..(g + 1) * q_stride],
+                        );
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+
     let rep = h / kvh;
     let scale = 1.0 / (dh as f32).sqrt();
     let mut out = vec![0.0_f32; groups * seq * h * dh];
@@ -447,6 +550,16 @@ impl Block {
     }
 
     pub fn forward(&self, x: &mut [f32], temb_mod: &[f32], rope: &Rope) {
+        self.forward_with_grid(x, temb_mod, rope, None);
+    }
+
+    pub fn forward_with_grid(
+        &self,
+        x: &mut [f32],
+        temb_mod: &[f32],
+        rope: &Rope,
+        grid_info: Option<(usize, usize, usize, bool)>,
+    ) {
         let d = self.norm1.weight.len();
         let m = |i: usize| -> Vec<f32> {
             (0..d).map(|j| temb_mod[i * d + j] + self.table[i * d + j]).collect()
@@ -458,7 +571,7 @@ impl Block {
         let mut h = x.to_vec();
         self.norm1.forward(&mut h);
         modulate(&mut h, &prescale, &preshift);
-        let a = self.attn.forward(&h, 1, seq, Some(rope));
+        let a = self.attn.forward_with_grid(&h, 1, seq, Some(rope), grid_info);
         gated_add(x, &a, &pregate);
 
         let mut h = x.to_vec();
@@ -537,8 +650,9 @@ impl Krea2Transformer {
         pos.extend(image_positions(grid_h, grid_w));
         let rope = Rope::new(&pos, self.cfg.axes_dims_rope, self.cfg.rope_theta);
 
+        let grid_info = Some((grid_h, grid_w, n_txt, false));
         for b in &self.blocks {
-            b.forward(&mut x, &temb_mod, &rope);
+            b.forward_with_grid(&mut x, &temb_mod, &rope, grid_info);
         }
 
         let mut h = x[n_txt * d..].to_vec();
@@ -668,4 +782,89 @@ pub fn check_inventory(cfg: &Krea2Config, comp: &ComponentTensors) -> Vec<String
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exotic_attn::{ExoticAttnMode, FmmConfig, MaxVolAcaConfig};
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += x as f64 * y as f64;
+            na += x as f64 * x as f64;
+            nb += y as f64 * y as f64;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+    }
+
+    #[test]
+    fn krea2_sdpa_exotic_maxvol_and_fmm_match_dense_gqa() {
+        let (groups, h, kvh, dh) = (2usize, 4usize, 2usize, 16usize);
+        let (gh, gw, tlen) = (8usize, 8usize, 4usize);
+        let seq = tlen + gh * gw; // [txt | img] layout (68 tokens)
+
+        let mut q = vec![0.0_f32; groups * seq * h * dh];
+        let mut k = vec![0.0_f32; groups * seq * kvh * dh];
+        let mut v = vec![0.0_f32; groups * seq * kvh * dh];
+
+        for g in 0..groups {
+            for tok in 0..seq {
+                let (fy, fx) = if tok < tlen {
+                    (0.1 * tok as f32, 0.2 * g as f32)
+                } else {
+                    let p = tok - tlen;
+                    ((p / gw) as f32 / gh as f32, (p % gw) as f32 / gw as f32)
+                };
+                for hi in 0..h {
+                    for di in 0..dh {
+                        let ph = 1.8 * fy + 1.5 * fx + 0.25 * hi as f32 + 0.1 * di as f32 + 0.4 * g as f32;
+                        q[((g * seq + tok) * h + hi) * dh + di] = ph.sin();
+                    }
+                }
+                for kv in 0..kvh {
+                    for di in 0..dh {
+                        let ph = 1.6 * fy + 1.4 * fx + 0.3 * kv as f32 + 0.12 * di as f32 + 0.4 * g as f32;
+                        k[((g * seq + tok) * kvh + kv) * dh + di] = ph.cos();
+                        v[((g * seq + tok) * kvh + kv) * dh + di] = (ph * 0.7 + 0.15 * di as f32).sin();
+                    }
+                }
+            }
+        }
+
+        let grid_info = Some((gh, gw, tlen, false));
+        let dense = sdpa_with_mode(&q, &k, &v, groups, seq, h, kvh, dh, grid_info, ExoticAttnMode::None);
+        let maxvol = sdpa_with_mode(
+            &q,
+            &k,
+            &v,
+            groups,
+            seq,
+            h,
+            kvh,
+            dh,
+            grid_info,
+            ExoticAttnMode::MaxVolAca(MaxVolAcaConfig::new(24, 32)),
+        );
+        let fmm = sdpa_with_mode(
+            &q,
+            &k,
+            &v,
+            groups,
+            seq,
+            h,
+            kvh,
+            dh,
+            grid_info,
+            ExoticAttnMode::Fmm(FmmConfig::image_2d(0, 0, 2, 2)),
+        );
+
+        assert!(maxvol.iter().all(|x| x.is_finite()));
+        assert!(fmm.iter().all(|x| x.is_finite()));
+        let cos_mv = cosine_sim(&maxvol, &dense);
+        let cos_fmm = cosine_sim(&fmm, &dense);
+        assert!(cos_mv > 0.995, "Krea2 CPU sdpa MaxVol-ACA GQA cosine too low: {cos_mv}");
+        assert!(cos_fmm > 0.99, "Krea2 CPU sdpa FMM GQA cosine too low: {cos_fmm}");
+    }
 }

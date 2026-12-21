@@ -17,11 +17,16 @@ use metal::Buffer;
 use crate::layers::Linear;
 use crate::weight::loader::ComponentTensors;
 use crate::metal_backend::{
-    bias_add_f16_gpu, eadd_f16_gpu, final_modulate_f16_gpu, flash_attention_best_f16_gpu,
-    gate_rows_f16_gpu, gelu_f16_gpu, layer_norm_f16_gpu, modulate_rows_f16_gpu,
-    permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_pairs_f16_gpu,
-    sgemm_f16_a_btrans_buf, sgemm_f16_buf, transpose_outer_f16_gpu, upload_bf16_bytes, GpuDtype, upload_f32_as_f16_buffer, GpuTensor, ModLayout,
+    begin_batch, bias_add_f16_gpu, bias_gelu_f16_gpu, eadd_f16_gpu, final_modulate_f16_gpu,
+    flash_attention_best_f16_gpu, flush, gate_rows_add_f16_gpu, gelu_f16_gpu, layer_norm_f16_gpu,
+    layer_norm_f16_gpu_out, layer_norm_modulate_f16_gpu_out, permute_hl_to_lh_f16_gpu,
+    permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_pairs_f16_gpu, scoped_f32_sgemm,
+    scoped_sgemm_half_io, sgemm_f16_a_btrans_buf, sgemm_f16_buf, sgemm_quant_epilogue_gpu,
+    split_3_f16_gpu, transpose_outer_f16_gpu, upload_bf16_bytes, upload_f32_as_f16_buffer,
+    GpuDtype, GpuQuantWeight, GpuTensor, ModLayout,
 };
+use crate::temporal_cache::{extrapolate_f32, TaylorOrder};
+use crate::weight::quant::WeightQuant;
 
 use super::config::WanDitConfig;
 use super::model::{
@@ -30,9 +35,11 @@ use super::model::{
 use super::rope::RopeTables;
 use crate::Result;
 
-/// Linear layer with its weight resident on the GPU as bf16.
+/// Linear layer with its weight resident on the GPU as dense half/bf16 or quantized
+/// (`Q8_0` / `Q4_0` / `SvdQ4_0` via `KLEARU_WEIGHT_QUANT`).
 pub struct GpuLinear {
-    pub weight: Buffer,
+    pub weight: Option<Buffer>,
+    pub quant_weight: Option<GpuQuantWeight>,
     pub bias: Option<Buffer>,
     pub in_f: usize,
     pub out_f: usize,
@@ -42,48 +49,174 @@ pub struct GpuLinear {
 
 impl GpuLinear {
     fn from_cpu(l: &Linear, tag: &'static str) -> Self {
-        Self {
-            weight: transpose_weight(&l.weight, l.out_features, l.in_features),
-            bias: l.bias.as_ref().map(|b| upload_dit_weight(b)),
-            in_f: l.in_features,
-            out_f: l.out_features,
-            tag,
+        let q = WeightQuant::from_env();
+        let use_quant = !dit_uses_half()
+            && tag != "patch"
+            && tag != "proj_out"
+            && q.applies_to(l.out_features, l.in_features);
+        if use_quant {
+            Self {
+                weight: None,
+                quant_weight: Some(GpuQuantWeight::from_f32(
+                    &l.weight,
+                    l.out_features,
+                    l.in_features,
+                    q,
+                )),
+                bias: l.bias.as_ref().map(|b| upload_dit_weight(b)),
+                in_f: l.in_features,
+                out_f: l.out_features,
+                tag,
+            }
+        } else {
+            Self {
+                weight: Some(transpose_weight(&l.weight, l.out_features, l.in_features)),
+                quant_weight: None,
+                bias: l.bias.as_ref().map(|b| upload_dit_weight(b)),
+                in_f: l.in_features,
+                out_f: l.out_features,
+                tag,
+            }
         }
     }
 
-    /// Load straight from the checkpoint into GPU bf16, with no f32
-    /// intermediate. For a bf16-native tensor this is mmap -> memcpy -> GPU;
-    /// the `Linear` + `from_cpu` route materialises the full f32 weight first,
-    /// which for the 5B DiT is ~20 GB of host memory that is then thrown away.
+    /// Load straight from the checkpoint into GPU half/bf16 or quantized (`KLEARU_WEIGHT_QUANT`),
+    /// with no f32 intermediate for dense/Q8/Q4 paths.
     fn load(
         comp: &ComponentTensors, p: &str, in_f: usize, out_f: usize, tag: &'static str,
     ) -> Result<Self> {
         let w = comp.get_bf16(&format!("{p}.weight"))?;
-        let weight = transpose_weight_bf16(&w, out_f, in_f);
+        let q = WeightQuant::from_env();
+        let use_quant =
+            !dit_uses_half() && tag != "patch" && tag != "proj_out" && q.applies_to(out_f, in_f);
+        let (weight, quant_weight) = if use_quant {
+            (None, Some(GpuQuantWeight::from_bf16_bytes(&w, out_f, in_f, q)))
+        } else {
+            (Some(transpose_weight_bf16(&w, out_f, in_f)), None)
+        };
         drop(w);
         let bias = {
             let b = comp.get_bf16(&format!("{p}.bias"))?;
             Some(upload_dit_bf16_bytes(&b))
         };
-        Ok(Self { weight, bias, in_f, out_f, tag })
+        Ok(Self { weight, quant_weight, bias, in_f, out_f, tag })
+    }
+
+    /// Fuse three CPU `Linear` layers sharing the same input width into a single
+    /// `[out0 + out1 + out2, in_f]` projection (quantized or transposed dense).
+    fn from_cpu_fused3(l0: &Linear, l1: &Linear, l2: &Linear, tag: &'static str) -> Self {
+        assert_eq!(l0.in_features, l1.in_features);
+        assert_eq!(l0.in_features, l2.in_features);
+        let in_f = l0.in_features;
+        let out_f = l0.out_features + l1.out_features + l2.out_features;
+        let mut w = Vec::with_capacity(out_f * in_f);
+        w.extend_from_slice(&l0.weight);
+        w.extend_from_slice(&l1.weight);
+        w.extend_from_slice(&l2.weight);
+        let q = WeightQuant::from_env();
+        let use_quant = !dit_uses_half() && q.applies_to(out_f, in_f);
+        let (weight, quant_weight) = if use_quant {
+            (None, Some(GpuQuantWeight::from_f32(&w, out_f, in_f, q)))
+        } else {
+            (Some(transpose_weight(&w, out_f, in_f)), None)
+        };
+        let bias = match (&l0.bias, &l1.bias, &l2.bias) {
+            (None, None, None) => None,
+            _ => {
+                let mut b = Vec::with_capacity(out_f);
+                for l in [l0, l1, l2] {
+                    if let Some(lb) = &l.bias {
+                        b.extend_from_slice(lb);
+                    } else {
+                        b.resize(b.len() + l.out_features, 0.0);
+                    }
+                }
+                Some(upload_dit_weight(&b))
+            }
+        };
+        Self { weight, quant_weight, bias, in_f, out_f, tag }
+    }
+
+    /// Load and fuse three checkpoint linear layers directly into a single
+    /// GPU projection along the `out_f` axis.
+    #[allow(clippy::too_many_arguments)]
+    fn load_fused3(
+        comp: &ComponentTensors,
+        p0: &str,
+        p1: &str,
+        p2: &str,
+        in_f: usize,
+        out0: usize,
+        out1: usize,
+        out2: usize,
+        tag: &'static str,
+    ) -> Result<Self> {
+        let out_f = out0 + out1 + out2;
+        let mut w = Vec::with_capacity(out_f * in_f * 2);
+        w.extend_from_slice(&comp.get_bf16(&format!("{p0}.weight"))?);
+        w.extend_from_slice(&comp.get_bf16(&format!("{p1}.weight"))?);
+        w.extend_from_slice(&comp.get_bf16(&format!("{p2}.weight"))?);
+        let q = WeightQuant::from_env();
+        let use_quant = !dit_uses_half() && q.applies_to(out_f, in_f);
+        let (weight, quant_weight) = if use_quant {
+            (None, Some(GpuQuantWeight::from_bf16_bytes(&w, out_f, in_f, q)))
+        } else {
+            (Some(transpose_weight_bf16(&w, out_f, in_f)), None)
+        };
+        drop(w);
+        let mut b = Vec::with_capacity(out_f * 2);
+        b.extend_from_slice(&comp.get_bf16(&format!("{p0}.bias"))?);
+        b.extend_from_slice(&comp.get_bf16(&format!("{p1}.bias"))?);
+        b.extend_from_slice(&comp.get_bf16(&format!("{p2}.bias"))?);
+        let bias = Some(upload_dit_bf16_bytes(&b));
+        Ok(Self { weight, quant_weight, bias, in_f, out_f, tag })
     }
 
     fn forward(&self, x: &GpuTensor, m: usize) -> GpuTensor {
-        let mut out = new_dit_tensor(vec![m, self.out_f]);
-        // Untransposed matmul against a pre-transposed weight.
-        //
-        // MPS's B-transposed path is drastically slower for tall-K shapes:
-        // measured at `ffn_out`'s 11440x3072x14336, B-transposed runs at
-        // 1.52 TF/s and untransposed at 6.98 TF/s — 4.6x, on identical FLOPs.
-        // Weights never change, so the transpose is paid once at load.
-        if dit_transpose_weights() {
-            sgemm_f16_buf(&out.buffer, &x.buffer, &self.weight, m, self.out_f, self.in_f);
-        } else {
-            sgemm_f16_a_btrans_buf(
-                &out.buffer, &x.buffer, &self.weight, m, self.out_f, self.in_f);
+        if let Some(ref qw) = self.quant_weight {
+            let mut out = new_dit_tensor(vec![m, self.out_f]);
+            sgemm_quant_epilogue_gpu(
+                &mut out,
+                x,
+                qw,
+                self.bias.as_ref(),
+                false,
+                m,
+                self.out_f,
+                self.in_f,
+            );
+            prof::mag(self.tag, x, &out);
+            return out;
         }
+        let mut out = self.forward_no_bias(x, m);
         if let Some(b) = &self.bias {
             bias_add_f16_gpu(&mut out, b, 1, self.out_f);
+        }
+        prof::mag(self.tag, x, &out);
+        out
+    }
+
+    fn forward_no_bias(&self, x: &GpuTensor, m: usize) -> GpuTensor {
+        let mut out = new_dit_tensor(vec![m, self.out_f]);
+        if let Some(ref qw) = self.quant_weight {
+            sgemm_quant_epilogue_gpu(&mut out, x, qw, None, false, m, self.out_f, self.in_f);
+            return out;
+        }
+        let w = self.weight.as_ref().expect("dense weight missing");
+        if dit_transpose_weights() {
+            sgemm_f16_buf(&out.buffer, &x.buffer, w, m, self.out_f, self.in_f);
+        } else {
+            sgemm_f16_a_btrans_buf(&out.buffer, &x.buffer, w, m, self.out_f, self.in_f);
+        }
+        out
+    }
+
+    fn forward_gelu(&self, x: &GpuTensor, m: usize) -> GpuTensor {
+        let mut out = self.forward_no_bias(x, m);
+        if let Some(b) = &self.bias {
+            bias_gelu_f16_gpu(&mut out, b, self.out_f);
+        } else {
+            gelu_f16_gpu(&mut out);
         }
         prof::mag(self.tag, x, &out);
         out
@@ -98,9 +231,9 @@ fn transpose_weight(w: &[f32], out_f: usize, in_f: usize) -> Buffer {
     debug_assert_eq!(w.len(), out_f * in_f);
     let src = upload_dit(vec![out_f, in_f], w);
     if !dit_transpose_weights() {
-        return src.buffer;
+        return src.into_buffer();
     }
-    transpose_outer_f16_gpu(&src, out_f, in_f, 1).buffer
+    transpose_outer_f16_gpu(&src, out_f, in_f, 1).into_buffer()
 }
 
 /// Same, from the checkpoint's raw bf16 bytes.
@@ -110,12 +243,12 @@ fn transpose_weight_bf16(bytes: &[u8], out_f: usize, in_f: usize) -> Buffer {
     if !dit_transpose_weights() {
         return buf;
     }
-    let src = GpuTensor {
-        buffer: buf,
-        shape: vec![out_f, in_f],
-        dtype: if dit_uses_half() { GpuDtype::Half } else { GpuDtype::F16 },
-    };
-    transpose_outer_f16_gpu(&src, out_f, in_f, 1).buffer
+    let src = GpuTensor::from_buffer(
+        buf,
+        vec![out_f, in_f],
+        if dit_uses_half() { GpuDtype::Half } else { GpuDtype::F16 },
+    );
+    transpose_outer_f16_gpu(&src, out_f, in_f, 1).into_buffer()
 }
 
 /// Storage type for DiT activations.
@@ -137,13 +270,11 @@ pub fn dit_transpose_weights() -> bool {
 }
 
 pub fn dit_uses_half() -> bool {
-    // Read ONCE. `std::env::var_os` calls `getenv`, which takes a process-wide
-    // lock; this is consulted on every tensor allocation, and calling it in
-    // that hot path collapsed a forward into `_os_unfair_lock_lock_slow` —
-    // 50 steps in 30 minutes became zero steps in 15. The rest of this backend
-    // caches env flags in thread_locals for exactly this reason.
+    // Read ONCE. Also automatically select BF16 when KLEARU_WEIGHT_QUANT is set,
+    // because quantized MMA kernels operate on bf16 activations.
     thread_local! {
-        static HALF: bool = std::env::var_os("KLEARU_WAN_BF16").is_none();
+        static HALF: bool = std::env::var_os("KLEARU_WAN_BF16").is_none()
+            && matches!(WeightQuant::from_env(), WeightQuant::Bf16);
     }
     HALF.with(|v| *v)
 }
@@ -206,11 +337,28 @@ impl GpuRope {
     }
 }
 
+/// Q/K/V projection storage for [`GpuWanAttention`].
+///
+/// Self-attention (`attn1`) fuses `to_q`, `to_k`, and `to_v` into a single
+/// `[d, 3*d]` linear projection (1 matmul + 1 `split_3_f16_gpu` instead of 3
+/// matmuls), dropping the separate Q/K/V buffers so VRAM is not doubled.
+/// Cross-attention (`attn2`) keeps separate projections because Q comes from
+/// video tokens while K/V come from text tokens and are precomputed once per
+/// prompt in [`GpuWanContext`].
+pub enum GpuQkvProj {
+    Fused {
+        qkv: GpuLinear,
+    },
+    Separate {
+        to_q: GpuLinear,
+        to_k: GpuLinear,
+        to_v: GpuLinear,
+    },
+}
+
 /// Self- or cross-attention on the GPU.
 pub struct GpuWanAttention {
-    pub to_q: GpuLinear,
-    pub to_k: GpuLinear,
-    pub to_v: GpuLinear,
+    pub proj: GpuQkvProj,
     pub to_out: GpuLinear,
     pub norm_q: Buffer,
     pub norm_k: Buffer,
@@ -222,9 +370,25 @@ pub struct GpuWanAttention {
 impl GpuWanAttention {
     fn from_cpu(a: &WanAttention, eps: f32) -> Self {
         Self {
-            to_q: GpuLinear::from_cpu(&a.to_q, "to_q"),
-            to_k: GpuLinear::from_cpu(&a.to_k, "to_k"),
-            to_v: GpuLinear::from_cpu(&a.to_v, "to_v"),
+            proj: GpuQkvProj::Separate {
+                to_q: GpuLinear::from_cpu(&a.to_q, "to_q"),
+                to_k: GpuLinear::from_cpu(&a.to_k, "to_k"),
+                to_v: GpuLinear::from_cpu(&a.to_v, "to_v"),
+            },
+            to_out: GpuLinear::from_cpu(&a.to_out, "to_out"),
+            norm_q: upload_dit_weight(&a.norm_q.weight),
+            norm_k: upload_dit_weight(&a.norm_k.weight),
+            heads: a.heads,
+            head_dim: a.head_dim,
+            eps,
+        }
+    }
+
+    fn from_cpu_fused(a: &WanAttention, eps: f32) -> Self {
+        Self {
+            proj: GpuQkvProj::Fused {
+                qkv: GpuLinear::from_cpu_fused3(&a.to_q, &a.to_k, &a.to_v, "to_qkv"),
+            },
             to_out: GpuLinear::from_cpu(&a.to_out, "to_out"),
             norm_q: upload_dit_weight(&a.norm_q.weight),
             norm_k: upload_dit_weight(&a.norm_k.weight),
@@ -241,9 +405,11 @@ impl GpuWanAttention {
             Ok(upload_dit_bf16_bytes(&v))
         };
         Ok(Self {
-            to_q: GpuLinear::load(comp, &format!("{p}.to_q"), d, d, "to_q")?,
-            to_k: GpuLinear::load(comp, &format!("{p}.to_k"), d, d, "to_k")?,
-            to_v: GpuLinear::load(comp, &format!("{p}.to_v"), d, d, "to_v")?,
+            proj: GpuQkvProj::Separate {
+                to_q: GpuLinear::load(comp, &format!("{p}.to_q"), d, d, "to_q")?,
+                to_k: GpuLinear::load(comp, &format!("{p}.to_k"), d, d, "to_k")?,
+                to_v: GpuLinear::load(comp, &format!("{p}.to_v"), d, d, "to_v")?,
+            },
             to_out: GpuLinear::load(comp, &format!("{p}.to_out.0"), d, d, "to_out")?,
             norm_q: norm("norm_q")?,
             norm_k: norm("norm_k")?,
@@ -253,7 +419,110 @@ impl GpuWanAttention {
         })
     }
 
-    fn forward(
+    fn load_fused(comp: &ComponentTensors, p: &str, cfg: &WanDitConfig) -> Result<Self> {
+        let d = cfg.inner_dim();
+        let norm = |n: &str| -> Result<Buffer> {
+            let v = comp.get_bf16(&format!("{p}.{n}.weight"))?;
+            Ok(upload_dit_bf16_bytes(&v))
+        };
+        Ok(Self {
+            proj: GpuQkvProj::Fused {
+                qkv: GpuLinear::load_fused3(
+                    comp,
+                    &format!("{p}.to_q"),
+                    &format!("{p}.to_k"),
+                    &format!("{p}.to_v"),
+                    d,
+                    d,
+                    d,
+                    d,
+                    "to_qkv",
+                )?,
+            },
+            to_out: GpuLinear::load(comp, &format!("{p}.to_out.0"), d, d, "to_out")?,
+            norm_q: norm("norm_q")?,
+            norm_k: norm("norm_k")?,
+            heads: cfg.num_attention_heads,
+            head_dim: cfg.attention_head_dim,
+            eps: cfg.eps,
+        })
+    }
+
+    /// Precompute head-major cross-attention `(kh, vh)` (`[1, heads, l_kv, head_dim]`)
+    /// from the constant text embedding `ctx`.
+    pub fn precompute_kv(&self, ctx: &GpuTensor, l_kv: usize) -> (GpuTensor, GpuTensor) {
+        let inner = self.heads * self.head_dim;
+        let (h, dh) = (self.heads, self.head_dim);
+        let (mut k, v) = match &self.proj {
+            GpuQkvProj::Separate { to_k, to_v, .. } => {
+                (to_k.forward(ctx, l_kv), to_v.forward(ctx, l_kv))
+            }
+            GpuQkvProj::Fused { qkv } => {
+                let qkv_out = qkv.forward(ctx, l_kv);
+                let (_q, k, v) = split_3_f16_gpu(&qkv_out, l_kv, inner, inner, inner);
+                drop(qkv_out);
+                (k, v)
+            }
+        };
+        rms_norm_f16_gpu(&mut k, &self.norm_k, l_kv, inner, self.eps);
+        let kh = permute_lh_to_hl_f16_gpu(&k, 1, l_kv, h, dh);
+        drop(k);
+        let vh = permute_lh_to_hl_f16_gpu(&v, 1, l_kv, h, dh);
+        drop(v);
+        (kh, vh)
+    }
+
+    /// Cross-attention using precomputed `(kh, vh)` from [`Self::precompute_kv`].
+    pub fn forward_cross_cached(
+        &self,
+        x: &GpuTensor,
+        kh: &GpuTensor,
+        vh: &GpuTensor,
+        l_q: usize,
+        l_kv: usize,
+    ) -> GpuTensor {
+        let inner = self.heads * self.head_dim;
+        let (h, dh) = (self.heads, self.head_dim);
+
+        prof::phase("attn.qkv_matmul");
+        let mut q = match &self.proj {
+            GpuQkvProj::Separate { to_q, .. } => to_q.forward(x, l_q),
+            GpuQkvProj::Fused { qkv } => {
+                let qkv_out = qkv.forward(x, l_q);
+                let (q, _k, _v) = split_3_f16_gpu(&qkv_out, l_q, inner, inner, inner);
+                drop(qkv_out);
+                q
+            }
+        };
+
+        prof::stage("attn.q_matmul", &q);
+        prof::phase("attn.qk_norm");
+        rms_norm_f16_gpu(&mut q, &self.norm_q, l_q, inner, self.eps);
+
+        prof::phase("attn.permute");
+        let qh = permute_lh_to_hl_f16_gpu(&q, 1, l_q, h, dh);
+        drop(q);
+        let mut oh = new_dit_tensor(vec![h * l_q * dh]);
+        let scale = 1.0 / (dh as f32).sqrt();
+        prof::phase("attn.flash");
+        flash_attention_best_f16_gpu(&qh, kh, vh, &mut oh, 1, h, l_q, l_kv, dh, scale);
+
+        prof::stage("attn.qh", &qh);
+        prof::stage("attn.kh", kh);
+        prof::stage("attn.vh", vh);
+        prof::stage("attn.flash_out", &oh);
+        drop(qh);
+        prof::phase("attn.permute");
+        let ctx = permute_hl_to_lh_f16_gpu(&oh, 1, l_q, h, dh);
+        drop(oh);
+        prof::phase("attn.out_matmul");
+        let r = self.to_out.forward(&ctx, l_q);
+        drop(ctx);
+        prof::phase("attn.tail");
+        r
+    }
+
+    pub fn forward(
         &self,
         x: &GpuTensor,
         n_q: usize,
@@ -265,9 +534,24 @@ impl GpuWanAttention {
         let (h, dh) = (self.heads, self.head_dim);
 
         prof::phase("attn.qkv_matmul");
-        let mut q = self.to_q.forward(x, n_q);
-        let mut k = self.to_k.forward(kv, n_kv);
-        let v = self.to_v.forward(kv, n_kv);
+        let (mut q, mut k, v) = match &self.proj {
+            GpuQkvProj::Fused { qkv } => {
+                debug_assert!(
+                    std::ptr::eq(x, kv) && n_q == n_kv,
+                    "fused QKV attention requires self-attention (x and kv must alias)"
+                );
+                let qkv_out = qkv.forward(x, n_q);
+                let (q, k, v) = split_3_f16_gpu(&qkv_out, n_q, inner, inner, inner);
+                drop(qkv_out);
+                (q, k, v)
+            }
+            GpuQkvProj::Separate { to_q, to_k, to_v } => {
+                let q = to_q.forward(x, n_q);
+                let k = to_k.forward(kv, n_kv);
+                let v = to_v.forward(kv, n_kv);
+                (q, k, v)
+            }
+        };
 
         // "rms_norm_across_heads": one norm over the whole inner_dim, applied
         // before the head split — so `dim` here is `inner`, not `head_dim`.
@@ -289,32 +573,31 @@ impl GpuWanAttention {
         prof::stage("attn.after_rope_k", &k);
         prof::phase("attn.permute");
         let qh = permute_lh_to_hl_f16_gpu(&q, 1, n_q, h, dh);
+        drop(q);
         let kh = permute_lh_to_hl_f16_gpu(&k, 1, n_kv, h, dh);
+        drop(k);
         let vh = permute_lh_to_hl_f16_gpu(&v, 1, n_kv, h, dh);
+        drop(v);
         let mut oh = new_dit_tensor(vec![h * n_q * dh]);
         let scale = 1.0 / (dh as f32).sqrt();
         prof::phase("attn.flash");
-        // Flash attention's simdgroup kernels are bfloat-only, so convert
-        // around them. That is one rounding per block rather than one per op.
-        if qh.dtype.is_half() {
-            let qb = crate::metal_backend::tensor_half_to_bf16(&qh);
-            let kb = crate::metal_backend::tensor_half_to_bf16(&kh);
-            let vb = crate::metal_backend::tensor_half_to_bf16(&vh);
-            let mut ob = GpuTensor::new_f16(vec![h * n_q * dh]);
-            flash_attention_best_f16_gpu(&qb, &kb, &vb, &mut ob, 1, h, n_q, n_kv, dh, scale);
-            oh = crate::metal_backend::tensor_bf16_to_half(&ob);
-        } else {
-            flash_attention_best_f16_gpu(&qh, &kh, &vh, &mut oh, 1, h, n_q, n_kv, dh, scale);
-        }
+        // FlashAttention natively handles both IEEE half and bfloat16 storage
+        // (and arbitrary ragged sequence lengths) with fp32 online-softmax accum.
+        flash_attention_best_f16_gpu(&qh, &kh, &vh, &mut oh, 1, h, n_q, n_kv, dh, scale);
 
         prof::stage("attn.qh", &qh);
         prof::stage("attn.kh", &kh);
         prof::stage("attn.vh", &vh);
         prof::stage("attn.flash_out", &oh);
+        drop(qh);
+        drop(kh);
+        drop(vh);
         prof::phase("attn.permute");
         let ctx = permute_hl_to_lh_f16_gpu(&oh, 1, n_q, h, dh);
+        drop(oh);
         prof::phase("attn.out_matmul");
         let r = self.to_out.forward(&ctx, n_q);
+        drop(ctx);
         prof::phase("attn.tail");
         r
     }
@@ -337,7 +620,7 @@ pub struct GpuWanBlock {
 impl GpuWanBlock {
     fn from_cpu(b: &WanBlock, eps: f32) -> Self {
         Self {
-            attn1: GpuWanAttention::from_cpu(&b.attn1, eps),
+            attn1: GpuWanAttention::from_cpu_fused(&b.attn1, eps),
             attn2: GpuWanAttention::from_cpu(&b.attn2, eps),
             norm2_gamma: upload_dit_weight(&b.norm2.gamma),
             norm2_beta: upload_dit_weight(&b.norm2.beta),
@@ -356,7 +639,7 @@ impl GpuWanBlock {
             Ok(upload_dit_bf16_bytes(&v))
         };
         Ok(Self {
-            attn1: GpuWanAttention::load(comp, &format!("{p}.attn1"), cfg)?,
+            attn1: GpuWanAttention::load_fused(comp, &format!("{p}.attn1"), cfg)?,
             attn2: GpuWanAttention::load(comp, &format!("{p}.attn2"), cfg)?,
             norm2_gamma: raw("norm2.weight")?,
             norm2_beta: raw("norm2.bias")?,
@@ -375,48 +658,51 @@ impl GpuWanBlock {
         seq: usize,
         enc: &GpuTensor,
         n_ctx: usize,
+        cross_kv: Option<&(GpuTensor, GpuTensor)>,
         temb: &Buffer,
         layout: ModLayout,
         rope: &GpuRope,
-        ones: &Buffer,
-        zeros: &Buffer,
     ) {
         let d = self.dim;
 
-        // 1. Self-attention: norm (no affine) -> modulate -> attend -> gate.
+        // 1. Self-attention: fused non-affine LayerNorm + modulate -> attend -> gate+add.
         prof::phase("block.norm_mod");
         prof::stage("block.input_x", x);
-        let mut h = layer_norm_out(x, ones, zeros, d, self.eps);
-        prof::stage("block.after_ln", &h);
-        modulate_rows_f16_gpu(&mut h, &self.scale_shift_table, temb, seq, d, layout, 1, 0);
+        let h = layer_norm_modulate_f16_gpu_out(
+            x, &self.scale_shift_table, temb, seq, d, self.eps, layout, 1, 0,
+        );
         prof::stage("block.after_modulate", &h);
-        let mut attn = self.attn1.forward(&h, seq, &h, seq, Some(rope));
+        let attn = self.attn1.forward(&h, seq, &h, seq, Some(rope));
+        drop(h);
         prof::phase("block.gate_add");
-        gate_rows_f16_gpu(&mut attn, &self.scale_shift_table, temb, seq, d, layout, 2);
-        eadd_f16_gpu(x, &attn);
+        gate_rows_add_f16_gpu(x, &attn, &self.scale_shift_table, temb, seq, d, layout, 2);
+        drop(attn);
 
-        // 2. Cross-attention: norm (affine) -> attend -> add. No modulation.
+        // 2. Cross-attention: norm (affine) -> attend (cached K/V when prepared) -> add.
         prof::phase("block.norm_mod");
-        let h = layer_norm_out(x, &self.norm2_gamma, &self.norm2_beta, d, self.eps);
-        let attn = self.attn2.forward(&h, seq, enc, n_ctx, None);
+        let h = layer_norm_f16_gpu_out(x, &self.norm2_gamma, &self.norm2_beta, d, self.eps);
+        let attn = match cross_kv {
+            Some((kh, vh)) => self.attn2.forward_cross_cached(&h, kh, vh, seq, n_ctx),
+            None => self.attn2.forward(&h, seq, enc, n_ctx, None),
+        };
+        drop(h);
         prof::phase("block.gate_add");
         eadd_f16_gpu(x, &attn);
+        drop(attn);
 
-        // 3. Feed-forward: norm (no affine) -> modulate -> GELU MLP -> gate.
+        // 3. Feed-forward: fused non-affine LayerNorm + modulate -> fused bias+GELU MLP -> gate+add.
         prof::phase("block.norm_mod");
-        let mut h = layer_norm_out(x, ones, zeros, d, self.eps);
-        modulate_rows_f16_gpu(&mut h, &self.scale_shift_table, temb, seq, d, layout, 4, 3);
+        let h = layer_norm_modulate_f16_gpu_out(
+            x, &self.scale_shift_table, temb, seq, d, self.eps, layout, 4, 3,
+        );
         prof::phase("ffn.proj_matmul");
-        let mut ff = self.ffn_proj.forward(&h, seq);
-        // `gelu_f16` is the tanh formulation with an overflow clamp, which is
-        // what `gelu-approximate` means — not the erf variant.
-        prof::phase("ffn.gelu");
-        gelu_f16_gpu(&mut ff);
+        let ff = self.ffn_proj.forward_gelu(&h, seq);
+        drop(h);
         prof::phase("ffn.out_matmul");
-        let mut ff = self.ffn_out.forward(&ff, seq);
+        let ff = self.ffn_out.forward(&ff, seq);
         prof::phase("block.gate_add");
-        gate_rows_f16_gpu(&mut ff, &self.scale_shift_table, temb, seq, d, layout, 5);
-        eadd_f16_gpu(x, &ff);
+        gate_rows_add_f16_gpu(x, &ff, &self.scale_shift_table, temb, seq, d, layout, 5);
+        drop(ff);
     }
 }
 
@@ -554,34 +840,194 @@ pub(crate) mod prof {
     }
 }
 
-/// LayerNorm into a fresh tensor, leaving the source untouched.
-fn layer_norm_out(
-    src: &GpuTensor,
-    gamma: &Buffer,
-    beta: &Buffer,
-    d: usize,
-    eps: f32,
-) -> GpuTensor {
-    let mut out = src.clone_data();
-    layer_norm_f16_gpu(&mut out, gamma, beta, d, eps);
-    out
-}
+/// Legacy helper kept unused removed — `layer_norm_f16_gpu_out` handles both
+/// bfloat16 and IEEE half directly without an extra clone pass.
 
 /// The part of a forward that depends only on the prompt and the latent grid,
 /// not on the timestep.
 ///
-/// Both were being rebuilt on every forward even though they are identical
-/// across all of them: `embed_text` is ~10 GFLOP of scalar CPU matmul over the
-/// 226-token context, and the RoPE tables are ~1.5M floats per trig table built
-/// on the host and uploaded. A 50-step CFG generation calls forward 100 times
-/// and needs exactly two of these (one per guidance branch).
+/// Rebuilt once per guidance branch instead of once per step: `embed_text`
+/// projects the umT5 context, `rope` builds the 3D RoPE tables, and `cross_kv`
+/// precomputes every block's post-norm, head-major cross-attention `(kh, vh)`
+/// (`[1, heads, n_ctx, head_dim]`) so `attn2` skips K/V projection, `norm_k`,
+/// and permute on every denoising step.
 pub struct GpuWanContext {
     pub enc: GpuTensor,
     pub n_ctx: usize,
     pub rope: GpuRope,
+    /// Per-block precomputed `(kh, vh)` tensors (`[1, heads, n_ctx, head_dim]`)
+    /// for cross-attention (`attn2`), indexed by block index.
+    pub cross_kv: Vec<(GpuTensor, GpuTensor)>,
     /// Grid this was built for; `forward_prepared` checks it rather than
     /// trusting the caller to pair them correctly.
     pub grid: (usize, usize, usize),
+}
+
+/// Opt-in TeaCache state for one CFG branch (conditional or unconditional).
+///
+/// Tracks the relative L1 change in the timestep modulation embedding (`e0`,
+/// shape `[6, dim]`) across denoising steps. When the accumulated relative L1
+/// change stays below `thresh`, all transformer blocks are skipped and the
+/// cached block residual (`x_after_blocks - x_before_blocks`) is added to the
+/// step's patch-embedded tokens before running the final head.
+///
+/// Step `0` and step `num_steps - 1` are always computed in full. Keep
+/// independent instances for conditional and unconditional CFG branches, and
+/// call [`WanTeaCache::reset`] when switching between Wan 2.2 high-noise and
+/// low-noise MoE experts.
+pub struct WanTeaCache {
+    pub prev_mod_in: Option<Vec<f32>>,
+    pub prev_residual: Option<Vec<f32>>,
+    /// Newest-first ring of `(residual_f32, step_index)` for TaylorSeer 1st/2nd-order extrapolation.
+    pub history: Vec<(Vec<f32>, usize)>,
+    pub order: TaylorOrder,
+    pub accum_dist: f32,
+    pub thresh: f32,
+    pub step: usize,
+    pub num_steps: usize,
+    pub skipped_steps: usize,
+    pub computed_steps: usize,
+}
+
+impl WanTeaCache {
+    pub fn new(thresh: f32, num_steps: usize) -> Self {
+        let order = TaylorOrder::from_env_keys("KLEARU_WAN_TAYLOR_ORDER", TaylorOrder::Second);
+        Self::with_order(thresh, num_steps, order)
+    }
+
+    pub fn with_order(thresh: f32, num_steps: usize, order: TaylorOrder) -> Self {
+        Self {
+            prev_mod_in: None,
+            prev_residual: None,
+            history: Vec::with_capacity(3),
+            order,
+            accum_dist: 0.0,
+            thresh,
+            step: 0,
+            num_steps,
+            skipped_steps: 0,
+            computed_steps: 0,
+        }
+    }
+
+    /// Clear cached state (e.g. when handing off between Wan 2.2 high-noise
+    /// and low-noise MoE experts) and set the new step budget.
+    pub fn reset(&mut self, num_steps: usize) {
+        self.prev_mod_in = None;
+        self.prev_residual = None;
+        self.history.clear();
+        self.accum_dist = 0.0;
+        self.step = 0;
+        self.num_steps = num_steps;
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.thresh > 0.0
+    }
+
+    /// Record a freshly computed residual for the step that just finished (`self.step - 1`).
+    pub fn store_residual(&mut self, residual: Vec<f32>) {
+        let step_idx = self.step.saturating_sub(1);
+        let max_hist = self.order.max_history();
+        if self
+            .history
+            .first()
+            .is_some_and(|(r, _)| r.len() != residual.len())
+        {
+            self.history.clear();
+        }
+        self.history.insert(0, (residual.clone(), step_idx));
+        if self.history.len() > max_hist {
+            self.history.truncate(max_hist);
+        }
+        self.prev_residual = Some(residual);
+    }
+
+    /// Extrapolate the residual for the skipped step (`self.step - 1`) using `self.order`.
+    pub fn predict_residual(&self) -> Vec<f32> {
+        let target_step = self.step.saturating_sub(1);
+        if self.order != TaylorOrder::Zero && self.history.len() >= 2 {
+            let refs: Vec<(&[f32], usize)> = self
+                .history
+                .iter()
+                .map(|(v, s)| (v.as_slice(), *s))
+                .collect();
+            let mut out = vec![0.0f32; refs[0].0.len()];
+            extrapolate_f32(&refs, target_step, self.order, &mut out);
+            out
+        } else if let Some((latest, _)) = self.history.first() {
+            latest.clone()
+        } else {
+            self.prev_residual
+                .clone()
+                .expect("teacache skip requires prev_residual")
+        }
+    }
+
+    /// Decide whether to skip the transformer blocks for the current step.
+    ///
+    /// Updates `prev_mod_in`, `accum_dist`, `step`, and hit/miss counters.
+    fn decide(&mut self, cur_mod_in: &[f32], expected_residual_len: usize) -> bool {
+        if self.thresh <= 0.0 {
+            self.computed_steps += 1;
+            self.step += 1;
+            return false;
+        }
+
+        let is_boundary =
+            self.step == 0 || (self.num_steps > 0 && self.step + 1 >= self.num_steps);
+        let skip = if is_boundary {
+            false
+        } else if let (Some(prev_mod), Some(prev_res)) =
+            (&self.prev_mod_in, &self.prev_residual)
+        {
+            if prev_res.len() != expected_residual_len {
+                false
+            } else {
+                let dist = relative_l1(cur_mod_in, prev_mod);
+                if self.accum_dist + dist < self.thresh {
+                    self.accum_dist += dist;
+                    true
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        self.prev_mod_in = Some(cur_mod_in.to_vec());
+        if skip {
+            self.skipped_steps += 1;
+        } else {
+            self.accum_dist = 0.0;
+            self.computed_steps += 1;
+        }
+        self.step += 1;
+        skip
+    }
+}
+
+fn relative_l1(cur: &[f32], prev: &[f32]) -> f32 {
+    if cur.len() != prev.len() || cur.is_empty() {
+        return f32::INFINITY;
+    }
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for (&c, &p) in cur.iter().zip(prev.iter()) {
+        num += (c as f64 - p as f64).abs();
+        den += (p as f64).abs();
+    }
+    if den < 1e-12 {
+        if num < 1e-12 { 0.0 } else { f32::INFINITY }
+    } else {
+        (num / den) as f32
+    }
+}
+
+fn use_f32_sgemm() -> bool {
+    static USE_F32_SGEMM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_F32_SGEMM_ENV.get_or_init(|| std::env::var_os("KLEARU_WAN_F32_SGEMM").is_some())
 }
 
 /// GPU Wan DiT. Build with [`GpuWanDit::from_cpu`].
@@ -677,7 +1123,8 @@ impl GpuWanDit {
     /// The conditioning MLPs (timestep and text embedders) stay on the CPU:
     /// they run once per step over at most a few hundred rows, against 30
     /// blocks over tens of thousands of tokens.
-    /// Build the timestep-independent part of a forward once.
+    /// Build the timestep-independent part of a forward once, including
+    /// precomputed per-block cross-attention K/V tensors.
     pub fn prepare(
         &self,
         dims: (usize, usize, usize),
@@ -689,10 +1136,25 @@ impl GpuWanDit {
         let enc_proj = self.cond.embed_text(enc, n_ctx);
         let enc_gpu = upload_dit(vec![enc_proj.len()], &enc_proj);
         let grid = token_grid(ppf, pph, ppw);
+        let rope = GpuRope::build(&self.rope, &grid);
+
+        let _half_guard = scoped_sgemm_half_io(dit_uses_half());
+        let _f32_guard = scoped_f32_sgemm(use_f32_sgemm());
+        if !prof::on() {
+            begin_batch();
+        }
+        let cross_kv: Vec<(GpuTensor, GpuTensor)> = self
+            .blocks
+            .iter()
+            .map(|b| b.attn2.precompute_kv(&enc_gpu, n_ctx))
+            .collect();
+        flush();
+
         GpuWanContext {
             enc: enc_gpu,
             n_ctx,
-            rope: GpuRope::build(&self.rope, &grid),
+            rope,
+            cross_kv,
             grid: (ppf, pph, ppw),
         }
     }
@@ -718,6 +1180,21 @@ impl GpuWanDit {
         timesteps: &[f32],
         ctx: &GpuWanContext,
     ) -> Vec<f32> {
+        self.forward_prepared_with_teacache(z, dims, timesteps, ctx, None)
+    }
+
+    /// Prepared forward with optional opt-in [`WanTeaCache`].
+    ///
+    /// When `teacache` is `None` or has `thresh <= 0.0`, runs the exact
+    /// lossless forward pass with zero extra allocations or downloads.
+    pub fn forward_prepared_with_teacache(
+        &self,
+        z: &[f32],
+        dims: (usize, usize, usize),
+        timesteps: &[f32],
+        ctx: &GpuWanContext,
+        mut teacache: Option<&mut WanTeaCache>,
+    ) -> Vec<f32> {
         let cfg = &self.cfg;
         let d = cfg.inner_dim();
         let (pt, ph, pw) = cfg.patch();
@@ -725,83 +1202,29 @@ impl GpuWanDit {
         let (ppf, pph, ppw) = (t_len / pt, h_len / ph, w_len / pw);
         let seq = ppf * pph * ppw;
 
-        // f32 sgemm scratch. Two separate reasons, neither of them the one
-        // originally written here (overflow):
-        //
-        //   1. The f16 path is intermittently non-finite. Same binary, same
-        //      input, `KLEARU_WAN_SGEMM_AB=1` at 5070 tokens: one run gives
-        //      cos_sim 0.99980 against f32, the next gives 973440/973440
-        //      non-finite. The f32 path has never failed this way — 0 in 100
-        //      forwards in the same harness.
-        //   2. Even when it succeeds it is only ~1.3-1.5x faster, for
-        //      cos_sim 0.99980 / max_abs_diff 6.6e-2. The f32 path matches
-        //      diffusers to 1.5e-5. That exactness is worth more than 1.4x.
-        //
-        // It is NOT overflow: `KLEARU_WAN_MAG=1` measures peak magnitudes in
-        // and out of every matmul, and across 4 denoising steps on real
-        // weights the largest value anywhere is ~154 (`ffn_out`) against the
-        // f16 output cast's 65504 limit. Nor is bf16 -> f16 lossy at these
-        // magnitudes — f16 has the *wider* mantissa. Whatever is wrong lives
-        // inside MPS's f16 sgemm.
-        //
-        // `KLEARU_WAN_F16_SGEMM=1` opts in anyway, for measurement.
-        // `KLEARU_WAN_BF16_GEMM=1` routes the B-transposed matmuls (every
-        // Linear in the model) through the native bf16 simdgroup-MMA kernel,
-        // which bypasses the MPS scratch cast entirely.
-        let bf16_gemm = std::env::var_os("KLEARU_WAN_BF16_GEMM").is_some();
-        crate::metal_backend::set_use_bf16_gemm(bf16_gemm);
-        crate::metal_backend::set_sgemm_half_io(dit_uses_half());
-        // f16 MPS compute, not f32. `KLEARU_WAN_F32_SGEMM=1` forces the older
-        // path back.
-        //
-        // The f32 default existed because an f16 scratch clips at 65504, which
-        // really does bite elsewhere — the SDXL VAE decoder reaches ~23K. This
-        // model is nowhere near it. Peak matmul magnitudes at native
-        // resolution, from `KLEARU_WAN_MAG=1`:
-        //
-        //     ffn_out 203.6   to_out 79.3   ffn_proj 57.4
-        //     to_q 55.8       to_k 50.6     everything else < 25
-        //
-        // A 322x margin on the largest. And it costs nothing measurable: the
-        // DiT against diffusers scores cos_sim 0.99998536 in f16 against
-        // 0.99998611 in f32, because accuracy here is bounded by bf16 *storage*
-        // rather than by the compute precision. The matmul phases drop 24% and
-        // the forward 44.6s -> 39.9s.
-        crate::metal_backend::set_use_f32_sgemm(
-            !bf16_gemm && std::env::var_os("KLEARU_WAN_F32_SGEMM").is_some(),
-        );
+        static NAN_CHECK_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let nan_check = *NAN_CHECK_ENV
+            .get_or_init(|| std::env::var_os("KLEARU_WAN_NAN_CHECK").is_some());
 
-        // NOTE: wrapping this forward in `begin_batch()` was tried and is
-        // WRONG here. It produced all-NaN output and no speedup. The
-        // f32-scratch matmul path acquires pooled scratch buffers and releases
-        // them immediately; with a batch open nothing has executed yet, so the
-        // next matmul re-acquires the same buffers and overwrites them before
-        // the GPU reads them. Batching is only safe for paths that do not
-        // recycle scratch through BUF_POOL mid-sequence.
-        let patches = patchify(cfg, z, cfg.in_channels, t_len, h_len, w_len);
-        let pin = upload_dit(vec![patches.len()], &patches);
-        let mut x = self.patch_embedding.forward(&pin, seq);
+        let _half_guard = scoped_sgemm_half_io(dit_uses_half());
+        let _f32_guard = scoped_f32_sgemm(use_f32_sgemm());
 
         assert_eq!(
             ctx.grid, (ppf, pph, ppw),
             "context was prepared for a different latent grid"
         );
+        assert_eq!(
+            ctx.cross_kv.len(),
+            self.blocks.len(),
+            "context cross_kv count does not match model block count"
+        );
         let enc_gpu = &ctx.enc;
         let n_ctx = ctx.n_ctx;
         let rope = &ctx.rope;
 
-        let per_token = timesteps.len() > 1;
-        let layout = if per_token { ModLayout::PerToken } else { ModLayout::PerSample };
-
-        // Deduplicate before embedding. `timesteps` has one entry per token —
-        // 1560 at 480p — but the timestep MLP is 256->3072->3072->18432
-        // (~67M MACs) and runs on the CPU. Evaluating it per token was ~209
-        // GFLOP of scalar work per forward and dominated everything: the
-        // matmuls are only ~3.7 s of a 101 s forward.
-        //
-        // Text-to-video uses a single value for every token; image-to-video
-        // uses two (0 for the conditioned frames, t for the rest). So this
-        // collapses 1560 evaluations to one or two.
+        // Deduplicate timesteps first. Text-to-video passes a uniform slice of
+        // length `seq` (all equal to `t`), so checking `uniq.len() > 1` collapses
+        // PerToken (440 MB–1.05 GB) to PerSample (84 KB) whenever uniform.
         let mut uniq: Vec<f32> = Vec::new();
         let mut idx_of: Vec<usize> = Vec::with_capacity(timesteps.len());
         for &t in timesteps {
@@ -813,6 +1236,9 @@ impl GpuWanDit {
                 }
             }
         }
+        let per_token = uniq.len() > 1;
+        let layout = if per_token { ModLayout::PerToken } else { ModLayout::PerSample };
+
         let embedded: Vec<(Vec<f32>, Vec<f32>)> =
             uniq.iter().map(|&t| self.cond.embed_timestep(t)).collect();
 
@@ -830,37 +1256,97 @@ impl GpuWanDit {
             proj_flat.copy_from_slice(pr);
         }
 
+        // TeaCache decision on CPU using the active denoising timestep's
+        // `[6 * d]` modulation projection (`e0`). For I2V where held frames have
+        // `t = 0.0`, picking the maximum timestep tracks the active schedule.
+        let (tc_skip, tc_save_residual) = if let Some(tc) = teacache.as_deref_mut() {
+            let active_u = uniq
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let skip = tc.decide(&embedded[active_u].1, seq * d);
+            let save_res = tc.is_enabled() && !skip && (tc.num_steps == 0 || tc.step < tc.num_steps);
+            (skip, save_res)
+        } else {
+            (false, false)
+        };
+
+        // Upload all host inputs BEFORE opening the Metal command batch so
+        // `upload_dit` does not flush a freshly opened batch.
+        let patches = patchify(cfg, z, cfg.in_channels, t_len, h_len, w_len);
+        let pin = upload_dit(vec![patches.len()], &patches);
         let temb_buf = upload_dit_weight(&temb_flat);
         let proj_buf = upload_dit_weight(&proj_flat);
+        let cached_res_gpu = if tc_skip {
+            let res = teacache
+                .as_deref()
+                .map(|tc| tc.predict_residual())
+                .expect("teacache skip requires prev_residual");
+            Some(upload_dit(vec![seq, d], &res))
+        } else {
+            None
+        };
 
-        // KLEARU_WAN_NAN_CHECK=1 downloads the residual stream after each
-        // block and reports the first one to go non-finite. Slow (a full
-        // readback per block) but it turns "the forward returned NaN" into
-        // "block N did", which is the difference between auditing 30 blocks
-        // and looking at one.
-        let nan_check = std::env::var_os("KLEARU_WAN_NAN_CHECK").is_some();
         if nan_check {
             crate::metal_backend::gpu_memory_report("before blocks");
         }
+        if !prof::on() && !nan_check {
+            begin_batch();
+        }
+        let mut x = self.patch_embedding.forward(&pin, seq);
+        drop(pin);
+
         prof::start();
-        for (bi, b) in self.blocks.iter().enumerate() {
-            b.forward(
-                &mut x, seq, enc_gpu, n_ctx, &proj_buf, layout, rope, &self.ones, &self.zeros,
-            );
-            if nan_check {
-                let h = x.download_to_f32();
-                let bad = h.iter().filter(|v| !v.is_finite()).count();
-                let m = h.iter().filter(|v| v.is_finite()).fold(0.0_f32, |a, v| a.max(v.abs()));
-                if bad > 0 {
-                    eprintln!("[wan] block {bi}: {bad}/{} non-finite, max|finite|={m:.3e}",
-                              h.len());
-                    panic!("residual stream went non-finite at block {bi}");
+        if let Some(res_gpu) = cached_res_gpu {
+            // TeaCache hit: skip all transformer blocks and apply cached residual.
+            eadd_f16_gpu(&mut x, &res_gpu);
+            drop(res_gpu);
+        } else {
+            let x_in_gpu = if tc_save_residual { Some(x.clone_data()) } else { None };
+            for (bi, b) in self.blocks.iter().enumerate() {
+                b.forward(
+                    &mut x,
+                    seq,
+                    enc_gpu,
+                    n_ctx,
+                    Some(&ctx.cross_kv[bi]),
+                    &proj_buf,
+                    layout,
+                    rope,
+                );
+                if nan_check {
+                    let h = x.download_to_f32();
+                    let bad = h.iter().filter(|v| !v.is_finite()).count();
+                    let m = h.iter().filter(|v| v.is_finite()).fold(0.0_f32, |a, v| a.max(v.abs()));
+                    if bad > 0 {
+                        eprintln!("[wan] block {bi}: {bad}/{} non-finite, max|finite|={m:.3e}",
+                                  h.len());
+                        panic!("residual stream went non-finite at block {bi}");
+                    }
+                    if bi == 0 {
+                        crate::metal_backend::gpu_memory_report("after block 0");
+                    }
+                    if bi % 6 == 0 || bi + 1 == self.blocks.len() {
+                        eprintln!("[wan] block {bi}: ok, max|x|={m:.3e}");
+                    }
                 }
-                if bi == 0 {
-                    crate::metal_backend::gpu_memory_report("after block 0");
+            }
+            if let Some(x_in) = x_in_gpu {
+                let x_after = x.download_to_f32();
+                let x_before = x_in.download_to_f32();
+                drop(x_in);
+                let residual: Vec<f32> = x_after
+                    .iter()
+                    .zip(x_before.iter())
+                    .map(|(&a, &b)| a - b)
+                    .collect();
+                if let Some(tc) = teacache.as_deref_mut() {
+                    tc.store_residual(residual);
                 }
-                if bi % 6 == 0 || bi + 1 == self.blocks.len() {
-                    eprintln!("[wan] block {bi}: ok, max|x|={m:.3e}");
+                if !prof::on() && !nan_check {
+                    begin_batch();
                 }
             }
         }
@@ -869,13 +1355,11 @@ impl GpuWanDit {
         layer_norm_f16_gpu(&mut x, &self.ones, &self.zeros, d, cfg.eps);
         final_modulate_f16_gpu(&mut x, &self.scale_shift_table, &temb_buf, seq, d, layout);
         let tokens = self.proj_out.forward(&x, seq);
+        drop(x);
         // `download_to_f32` flushes, closing the batch.
         let out = unpatchify(cfg, &tokens.download_to_f32(), t_len, h_len, w_len);
         prof::phase("tail");
         prof::report();
-        crate::metal_backend::set_use_f32_sgemm(false);
-        crate::metal_backend::set_use_bf16_gemm(false);
-        crate::metal_backend::set_sgemm_half_io(false);
         out
     }
 }

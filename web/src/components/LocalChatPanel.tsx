@@ -4,9 +4,12 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
+  isTauri,
   llmStatus,
   llmLoad,
   llmUnload,
+  settingsGet,
+  settingsSet,
   type LlmStatus,
 } from '../lib/tauri';
 import { useLocalChat } from '../hooks/useLocalChat';
@@ -21,16 +24,7 @@ export default function LocalChatPanel() {
 
   useEffect(() => { llmStatus().then(setStatus).catch(() => {}); }, []);
 
-  async function pickAndLoad() {
-    let path = loadPath.trim();
-    if (!path) {
-      try {
-        const { open } = await import('@tauri-apps/plugin-dialog');
-        const picked = await open({ directory: true, multiple: false, title: 'Select model directory' });
-        if (typeof picked === 'string') path = picked;
-        else return;
-      } catch (e) { setLoadErr(String(e)); return; }
-    }
+  async function loadDir(path: string) {
     setLoadErr(null);
     setLoading(true);
     try {
@@ -41,6 +35,24 @@ export default function LocalChatPanel() {
       const msg = (e && typeof e === 'object' && 'message' in e) ? (e as { message: string }).message : String(e);
       setLoadErr(msg);
     } finally { setLoading(false); }
+  }
+
+  async function pickAndLoad() {
+    let path = loadPath.trim();
+    if (!path) {
+      try {
+        const { open } = await import('@tauri-apps/plugin-dialog');
+        const picked = await open({ directory: true, multiple: false, title: 'Select model directory' });
+        if (typeof picked === 'string') path = picked;
+        else return;
+      } catch (e) { setLoadErr(String(e)); return; }
+    }
+    await loadDir(path);
+  }
+
+  async function reloadCurrent() {
+    if (!status?.model_dir) return;
+    await loadDir(status.model_dir);
   }
 
   async function unload() {
@@ -57,6 +69,7 @@ export default function LocalChatPanel() {
           loadPath={loadPath}
           setLoadPath={setLoadPath}
           onLoad={pickAndLoad}
+          onReload={reloadCurrent}
           onUnload={unload}
           loading={loading}
           err={loadErr}
@@ -99,16 +112,98 @@ export default function LocalChatPanel() {
   );
 }
 
-function EnginePanel({ status, loadPath, setLoadPath, onLoad, onUnload, loading, err }: {
+interface LlmAccelSettings {
+  quantMode: string;
+  quantAll: boolean;
+  wyRank: string;
+  bilinearPath: string;
+  tropicalKv: boolean;
+  tropicalTopk: string;
+}
+
+const DEFAULT_LLM_ACCEL: LlmAccelSettings = {
+  quantMode: 'none',
+  quantAll: false,
+  wyRank: '0',
+  bilinearPath: '',
+  tropicalKv: false,
+  tropicalTopk: '',
+};
+
+function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload, loading, err }: {
   status: LlmStatus | null;
   loadPath: string;
   setLoadPath: (s: string) => void;
   onLoad: () => Promise<void>;
+  onReload: () => Promise<void>;
   onUnload: () => Promise<void>;
   loading: boolean;
   err: string | null;
 }) {
   const loaded = !!status?.loaded;
+  const native = isTauri();
+  const [showAccel, setShowAccel] = useState(false);
+  const [accel, setAccel] = useState<LlmAccelSettings>(DEFAULT_LLM_ACCEL);
+  const [dirtyWhileLoaded, setDirtyWhileLoaded] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [qm, qa, wy, bl, tkv, tpk] = await Promise.all([
+          settingsGet('llm.quant_mode'),
+          settingsGet('llm.quant_all'),
+          settingsGet('llm.wy_rank'),
+          settingsGet('llm.bilinear_path'),
+          settingsGet('llm.tropical_kv'),
+          settingsGet('llm.tropical_topk'),
+        ]);
+        setAccel({
+          quantMode: qm && qm.trim() ? qm.trim() : 'none',
+          quantAll: qa === 'true' || qa === '1',
+          wyRank: wy && wy.trim() ? wy.trim() : '0',
+          bilinearPath: bl ?? '',
+          tropicalKv: tkv === 'true' || tkv === '1',
+          tropicalTopk: tpk && tpk !== '0' ? tpk : '',
+        });
+      } catch {}
+    })();
+  }, []);
+
+  // Clear reload prompt whenever a model loads/reloads/unloads.
+  useEffect(() => {
+    setDirtyWhileLoaded(false);
+  }, [status]);
+
+  async function saveSetting(key: string, value: string, patch: Partial<LlmAccelSettings>) {
+    setAccel((prev) => ({ ...prev, ...patch }));
+    if (loaded) setDirtyWhileLoaded(true);
+    try {
+      await settingsSet(key, value);
+    } catch {}
+  }
+
+  async function pickBilinear() {
+    if (!native) return;
+    try {
+      const { open } = await import('@tauri-apps/plugin-dialog');
+      const picked = await open({ directory: false, multiple: false, title: 'Select .kbl1 Bilinear MLP checkpoint' });
+      if (typeof picked === 'string') {
+        await saveSetting('llm.bilinear_path', picked, { bilinearPath: picked });
+      }
+    } catch {}
+  }
+
+  const hasConfiguredAccel =
+    accel.quantMode !== 'none'
+    || accel.wyRank !== '0'
+    || accel.bilinearPath.trim().length > 0
+    || accel.tropicalKv;
+
+  const wyRank = status?.wy_rank ?? 0;
+  const bilinearLayers = status?.bilinear_layers ?? 0;
+  const quantLabel = status?.quant_label ?? null;
+  const showSeparateWyChip = wyRank > 0 && !(quantLabel && quantLabel.includes('WY'));
+
   return (
     <div className="px-3 py-3 border-b border-gray-700">
       <div className="flex items-center gap-2 text-xs mb-2">
@@ -121,10 +216,37 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onUnload, loading,
         )}
       </div>
       {loaded ? (
-        <div className="text-[11px] text-gray-400 leading-snug truncate" title={status!.model_dir ?? ''}>
-          {status!.model_dir}
-          <br />
-          <span className="text-gray-500">hidden={status!.hidden_size}, layers={status!.num_layers}</span>
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-gray-400 leading-snug truncate" title={status!.model_dir ?? ''}>
+            {status!.model_dir}
+            <br />
+            <span className="text-gray-500">hidden={status!.hidden_size}, layers={status!.num_layers}</span>
+          </div>
+          {(quantLabel || showSeparateWyChip || status!.tropical_kv || bilinearLayers > 0) && (
+            <div className="flex flex-wrap gap-1">
+              {quantLabel && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded border border-emerald-800 bg-emerald-950/50 text-emerald-200">
+                  {quantLabel}
+                </span>
+              )}
+              {showSeparateWyChip && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded border border-indigo-800 bg-indigo-950/50 text-indigo-200">
+                  WY-{wyRank}
+                </span>
+              )}
+              {status!.tropical_kv && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded border border-amber-800 bg-amber-950/50 text-amber-200">
+                  Tropical KV
+                </span>
+              )}
+              {bilinearLayers > 0 && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded border border-purple-800 bg-purple-950/50 text-purple-200">
+                  Bilinear ({bilinearLayers}L)
+                </span>
+              )}
+            </div>
+          )}
+          {err && <div className="text-[11px] text-red-300">{err}</div>}
         </div>
       ) : (
         <>
@@ -144,6 +266,144 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onUnload, loading,
           {err && <div className="mt-2 text-[11px] text-red-300">{err}</div>}
         </>
       )}
+
+      {/* Collapsible Quantization & exotic LA drawer */}
+      <div className="mt-2 pt-2 border-t border-gray-800">
+        <button
+          type="button"
+          onClick={() => setShowAccel((v) => !v)}
+          className="w-full flex items-center gap-1 text-[11px] text-gray-400 hover:text-gray-200"
+        >
+          <span>{showAccel ? '▾' : '▸'}</span>
+          <span>⚙ Quantization &amp; exotic LA</span>
+          {hasConfiguredAccel && (
+            <span className="ml-auto inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" title="Custom acceleration configured" />
+          )}
+        </button>
+
+        {showAccel && (
+          <div className="mt-2 space-y-2 text-[11px]">
+            <div className="space-y-0.5">
+              <label className="text-[10px] uppercase tracking-wide text-gray-500 block">
+                Weight quantization
+              </label>
+              <select
+                value={accel.quantMode}
+                onChange={(e) => saveSetting('llm.quant_mode', e.target.value, { quantMode: e.target.value })}
+                className="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+              >
+                <option value="none">None (BF16)</option>
+                <option value="leech_2_5">Leech Λ24 2.5-bit (2.67 bpw)</option>
+                <option value="leech_1_5">Leech Λ24 1.5-bit (1.67 bpw)</option>
+                <option value="e8_3">E8 3-bit (3.25 bpw)</option>
+                <option value="e8_2">E8 2-bit (2.25 bpw)</option>
+              </select>
+            </div>
+
+            <label className="flex items-center gap-1.5 text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={accel.quantAll}
+                onChange={(e) => saveSetting('llm.quant_all', e.target.checked ? 'true' : 'false', { quantAll: e.target.checked })}
+                className="rounded border-gray-700 bg-gray-800"
+              />
+              <span>Quantize all projections <span className="text-gray-500">(off = MLP only)</span></span>
+            </label>
+
+            <div className="flex items-center gap-2">
+              <label className="text-gray-400 shrink-0">Compact WY rank</label>
+              <select
+                value={accel.wyRank}
+                onChange={(e) => saveSetting('llm.wy_rank', e.target.value, { wyRank: e.target.value })}
+                className="ml-auto w-20 bg-gray-800 border border-gray-700 rounded px-2 py-0.5 text-xs text-gray-100"
+              >
+                <option value="0">Off</option>
+                <option value="8">8</option>
+                <option value="16">16</option>
+                <option value="32">32</option>
+              </select>
+            </div>
+
+            <div className="space-y-0.5">
+              <label className="text-[10px] uppercase tracking-wide text-gray-500 block">
+                Bilinear MLP (.kbl1)
+              </label>
+              <div className="flex items-center gap-1">
+                <input
+                  value={accel.bilinearPath}
+                  placeholder="optional path to .kbl1"
+                  onChange={(e) => setAccel((prev) => ({ ...prev, bilinearPath: e.target.value }))}
+                  onBlur={() => saveSetting('llm.bilinear_path', accel.bilinearPath.trim(), { bilinearPath: accel.bilinearPath.trim() })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      saveSetting('llm.bilinear_path', accel.bilinearPath.trim(), { bilinearPath: accel.bilinearPath.trim() });
+                    }
+                  }}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-0.5 text-xs text-gray-100"
+                />
+                {native && (
+                  <button
+                    type="button"
+                    onClick={pickBilinear}
+                    className="text-[10px] px-1.5 py-1 rounded bg-gray-700 hover:bg-gray-600 text-gray-100 shrink-0"
+                  >
+                    …
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1 pt-0.5">
+              <label className="flex items-center gap-1.5 text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={accel.tropicalKv}
+                  onChange={(e) => saveSetting('llm.tropical_kv', e.target.checked ? 'true' : 'false', { tropicalKv: e.target.checked })}
+                  className="rounded border-gray-700 bg-gray-800"
+                />
+                <span>Tropical (max, +) KV pruning</span>
+              </label>
+              {accel.tropicalKv && (
+                <div className="flex items-center gap-2 pl-5">
+                  <label className="text-gray-400 shrink-0">Top-K</label>
+                  <input
+                    type="number"
+                    min={0}
+                    placeholder="auto"
+                    value={accel.tropicalTopk}
+                    onChange={(e) => setAccel((prev) => ({ ...prev, tropicalTopk: e.target.value }))}
+                    onBlur={() => saveSetting('llm.tropical_topk', accel.tropicalTopk.trim() || '0', { tropicalTopk: accel.tropicalTopk.trim() })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        saveSetting('llm.tropical_topk', accel.tropicalTopk.trim() || '0', { tropicalTopk: accel.tropicalTopk.trim() });
+                      }
+                    }}
+                    className="ml-auto w-20 bg-gray-800 border border-gray-700 rounded px-2 py-0.5 text-xs text-gray-100"
+                  />
+                </div>
+              )}
+            </div>
+
+            {loaded && dirtyWhileLoaded && (
+              <div className="flex items-center gap-2 text-[10px] text-amber-300 bg-amber-950/40 border border-amber-800/70 rounded px-2 py-1">
+                <span>Reload checkpoint to apply changes</span>
+                {status?.model_dir && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={onReload}
+                    className="ml-auto px-1.5 py-0.5 rounded bg-amber-800/70 hover:bg-amber-700 text-amber-50 disabled:opacity-50"
+                  >
+                    {loading ? '…' : 'Reload'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

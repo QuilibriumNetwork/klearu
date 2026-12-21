@@ -41,7 +41,9 @@ pub fn load_hiera_model(model_dir: &Path, config: HieraConfig) -> Result<HieraMo
         }
     }
 
-    Ok(model)
+    Err(VisionError::WeightLoad(
+        "load_hiera_model is incomplete: stage block weights are not yet mapped; refusing to return a zero-initialized backbone".into(),
+    ))
 }
 
 fn load_hiera_weight(

@@ -1,10 +1,25 @@
 //! Wan DiT blocks and forward pass (CPU reference).
 
+use crate::hss_attention::{hss_attention_forward, HssAttentionConfig, HssPlan};
 use crate::layers::{silu_inplace, LayerNorm, Linear};
 use crate::unet::time_embedding::sinusoidal_embedding;
 
 use super::config::WanDitConfig;
 use super::rope::{apply_rope, RopeTables};
+
+/// Resolve an opt-in CPU HSS attention plan from `KLEARU_WAN_HSS_ATTN`
+/// (taking precedence if set) or `KLEARU_HSS_ATTN`.
+///
+/// Returns `None` when unset or explicitly disabled (`0` / `false` / `off`),
+/// keeping the default Wan CPU forward path 100% bit-identical.
+fn wan_hss_plan_from_env(ppf: usize, pph: usize, ppw: usize) -> Option<HssPlan> {
+    let cfg = if let Ok(raw) = std::env::var("KLEARU_WAN_HSS_ATTN") {
+        HssAttentionConfig::parse_env_spec(&raw, ppf, pph, ppw, 0, false)
+    } else {
+        HssAttentionConfig::from_env_for_grid(ppf, pph, ppw, 0, false)
+    };
+    cfg.map(HssPlan::build)
+}
 
 /// RoPE tables plus the `(f, y, x)` grid position of each query token.
 /// Present for self-attention, absent for cross-attention.
@@ -103,6 +118,39 @@ impl WanAttention {
         rope: Option<RopeArg<'_>>,
         out: &mut [f32],
     ) {
+        self.forward_impl(x, n_q, kv, n_kv, rope, None, out);
+    }
+
+    /// CPU self-attention accelerated with Multi-Scale HSS Attention ([`HssPlan`]).
+    ///
+    /// Applies the exact same Q/K/V projections, across-heads RMSNorm, 3D RoPE,
+    /// and output projection as [`Self::forward`], replacing the scalar `O(N^2)`
+    /// SDPA loop with [`hss_attention_forward`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_hss(
+        &self,
+        x: &[f32],
+        n_q: usize,
+        kv: &[f32],
+        n_kv: usize,
+        rope: Option<RopeArg<'_>>,
+        plan: &HssPlan,
+        out: &mut [f32],
+    ) {
+        self.forward_impl(x, n_q, kv, n_kv, rope, Some(plan), out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_impl(
+        &self,
+        x: &[f32],
+        n_q: usize,
+        kv: &[f32],
+        n_kv: usize,
+        rope: Option<RopeArg<'_>>,
+        hss_plan: Option<&HssPlan>,
+        out: &mut [f32],
+    ) {
         let inner = self.heads * self.head_dim;
         let hd = self.head_dim;
 
@@ -130,26 +178,32 @@ impl WanAttention {
             }
         }
 
-        let scale = 1.0 / (hd as f32).sqrt();
         let mut ctx = vec![0.0; n_q * inner];
-        let mut scores = vec![0.0; n_kv];
-        for h in 0..self.heads {
-            for i in 0..n_q {
-                let qa = i * inner + h * hd;
-                for (j, s) in scores.iter_mut().enumerate() {
-                    let ka = j * inner + h * hd;
-                    let mut acc = 0.0;
-                    for d in 0..hd {
-                        acc += q[qa + d] * k[ka + d];
+        if let Some(plan) = hss_plan {
+            debug_assert_eq!(n_q, n_kv, "HSS attention only applies to self-attention");
+            debug_assert_eq!(plan.seq_len, n_q, "HSS plan seq_len must match n_q");
+            hss_attention_forward(&q, &k, &v, self.heads, self.heads, hd, plan, &mut ctx);
+        } else {
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut scores = vec![0.0; n_kv];
+            for h in 0..self.heads {
+                for i in 0..n_q {
+                    let qa = i * inner + h * hd;
+                    for (j, s) in scores.iter_mut().enumerate() {
+                        let ka = j * inner + h * hd;
+                        let mut acc = 0.0;
+                        for d in 0..hd {
+                            acc += q[qa + d] * k[ka + d];
+                        }
+                        *s = acc * scale;
                     }
-                    *s = acc * scale;
-                }
-                softmax(&mut scores);
-                let oa = i * inner + h * hd;
-                for (j, &p) in scores.iter().enumerate() {
-                    let va = j * inner + h * hd;
-                    for d in 0..hd {
-                        ctx[oa + d] += p * v[va + d];
+                    softmax(&mut scores);
+                    let oa = i * inner + h * hd;
+                    for (j, &p) in scores.iter().enumerate() {
+                        let va = j * inner + h * hd;
+                        for d in 0..hd {
+                            ctx[oa + d] += p * v[va + d];
+                        }
                     }
                 }
             }
@@ -237,6 +291,23 @@ impl WanBlock {
         rope: &RopeTables,
         grid: &[(usize, usize, usize)],
     ) {
+        self.forward_with_hss(x, seq, enc, n_ctx, temb, rope, grid, None);
+    }
+
+    /// Block forward pass with optional precomputed [`HssPlan`] for self-attention (`attn1`).
+    /// Cross-attention (`attn2`) always runs exact dense attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_hss(
+        &self,
+        x: &mut [f32],
+        seq: usize,
+        enc: &[f32],
+        n_ctx: usize,
+        temb: &Modulation,
+        rope: &RopeTables,
+        grid: &[(usize, usize, usize)],
+        hss_plan: Option<&HssPlan>,
+    ) {
         let d = self.dim;
         let mut m = vec![0.0; d];
 
@@ -255,7 +326,11 @@ impl WanBlock {
             }
         }
         let mut attn = vec![0.0; seq * d];
-        self.attn1.forward(&h, seq, &h, seq, Some((rope, grid)), &mut attn);
+        if let Some(plan) = hss_plan {
+            self.attn1.forward_hss(&h, seq, &h, seq, Some((rope, grid)), plan, &mut attn);
+        } else {
+            self.attn1.forward(&h, seq, &h, seq, Some((rope, grid)), &mut attn);
+        }
         for t in 0..seq {
             self.temb_apply(temb, 2, t, &mut m); // gate_msa
             for k in 0..d {
@@ -530,6 +605,9 @@ impl WanDit {
     /// `z` is `[in_c, T, H, W]`. `timesteps` is either a single value (one
     /// modulation for the whole sample) or one per token — the TI2V path,
     /// which must have exactly `seq` entries. `enc` is `[n_ctx, text_dim]`.
+    ///
+    /// Opt-in CPU HSS self-attention is activated when `KLEARU_WAN_HSS_ATTN`
+    /// or `KLEARU_HSS_ATTN` is set; otherwise runs exact dense attention.
     pub fn forward(
         &self,
         z: &[f32],
@@ -537,6 +615,22 @@ impl WanDit {
         timesteps: &[f32],
         enc: &[f32],
         n_ctx: usize,
+    ) -> Vec<f32> {
+        let (pt, ph, pw) = self.cfg.patch();
+        let (ppf, pph, ppw) = (t_len / pt, h_len / ph, w_len / pw);
+        let hss_plan = wan_hss_plan_from_env(ppf, pph, ppw);
+        self.forward_with_hss(z, (t_len, h_len, w_len), timesteps, enc, n_ctx, hss_plan.as_ref())
+    }
+
+    /// One denoising step with an optional precomputed [`HssPlan`] for self-attention.
+    pub fn forward_with_hss(
+        &self,
+        z: &[f32],
+        (t_len, h_len, w_len): (usize, usize, usize),
+        timesteps: &[f32],
+        enc: &[f32],
+        n_ctx: usize,
+        hss_plan: Option<&HssPlan>,
     ) -> Vec<f32> {
         let cfg = &self.cfg;
         let d = cfg.inner_dim();
@@ -579,7 +673,7 @@ impl WanDit {
         };
 
         for block in &self.blocks {
-            block.forward(&mut x, seq, &enc, n_ctx, &modulation, &self.rope, &grid);
+            block.forward_with_hss(&mut x, seq, &enc, n_ctx, &modulation, &self.rope, &grid, hss_plan);
         }
 
         // Final norm with its own two-vector modulation.

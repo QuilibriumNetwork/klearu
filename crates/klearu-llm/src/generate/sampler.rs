@@ -31,9 +31,13 @@ pub fn sample(
     prev_tokens: &[u32],
     rng: &mut impl Rng,
 ) -> u32 {
-    // Apply repetition penalty
-    if config.repetition_penalty != 1.0 {
+    // Apply repetition penalty once per unique previously-seen token (not p^k).
+    if config.repetition_penalty != 1.0 && !prev_tokens.is_empty() {
+        let mut seen = std::collections::HashSet::with_capacity(prev_tokens.len());
         for &tok in prev_tokens {
+            if !seen.insert(tok) {
+                continue;
+            }
             let idx = tok as usize;
             if idx < logits.len() {
                 if logits[idx] > 0.0 {
@@ -82,15 +86,16 @@ fn argmax(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
         .map(|(i, _)| i as u32)
         .unwrap_or(0)
 }
 
 fn top_k_threshold(logits: &[f32], k: usize) -> f32 {
-    let mut sorted: Vec<f32> = logits.to_vec();
-    sorted.sort_unstable_by(|a, b| b.partial_cmp(a).unwrap());
-    sorted[k.min(sorted.len()) - 1]
+    let mut vals: Vec<f32> = logits.to_vec();
+    let idx = k.min(vals.len()) - 1;
+    let (_, nth, _) = vals.select_nth_unstable_by(idx, |a, b| b.total_cmp(a));
+    *nth
 }
 
 fn softmax(logits: &mut [f32]) {
@@ -108,7 +113,7 @@ fn softmax(logits: &mut [f32]) {
 
 fn apply_top_p(probs: &mut [f32], top_p: f32) {
     let mut indices: Vec<usize> = (0..probs.len()).collect();
-    indices.sort_unstable_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+    indices.sort_unstable_by(|&a, &b| probs[b].total_cmp(&probs[a]));
 
     let mut cumsum = 0.0f32;
     let mut cutoff_idx = indices.len();

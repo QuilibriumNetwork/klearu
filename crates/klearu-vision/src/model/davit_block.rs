@@ -71,21 +71,16 @@ impl SpatialBlock {
         // Convert [C, H, W] → [N, C] for MLP
         tokens = channel_first_to_tokens(x, dim, h, w);
 
-        // x = x + mlp(norm2(x))
-        let mut mlp_buf = vec![0.0f32; self.mlp_fc1.out_features()];
-        let mut mlp_out = vec![0.0f32; dim];
+        // x = x + mlp(norm2(x)) using batched BLAS SGEMM
+        let mut normed2 = tokens.clone();
         for t in 0..n {
-            let token = &mut tokens[t * dim..(t + 1) * dim];
-            let mut normed_token = token.to_vec();
-            self.norm2.forward(&mut normed_token);
-
-            self.mlp_fc1.forward(&normed_token, &mut mlp_buf);
-            gelu_inplace(&mut mlp_buf);
-            self.mlp_fc2.forward(&mlp_buf, &mut mlp_out);
-
-            for d in 0..dim {
-                token[d] += mlp_out[d];
-            }
+            self.norm2.forward(&mut normed2[t * dim..(t + 1) * dim]);
+        }
+        let mut hidden = self.mlp_fc1.forward_batch_alloc(&normed2, n);
+        gelu_inplace(&mut hidden);
+        let mlp_out = self.mlp_fc2.forward_batch_alloc(&hidden, n);
+        for (tv, mv) in tokens.iter_mut().zip(mlp_out.iter()) {
+            *tv += mv;
         }
 
         // Convert [N, C] → [C, H, W]
@@ -139,21 +134,16 @@ impl ChannelBlock {
         // Convert [C, H, W] → [N, C] for MLP
         tokens = channel_first_to_tokens(x, dim, h, w);
 
-        // x = x + mlp(norm2(x))
-        let mut mlp_buf = vec![0.0f32; self.mlp_fc1.out_features()];
-        let mut mlp_out = vec![0.0f32; dim];
+        // x = x + mlp(norm2(x)) using batched BLAS SGEMM
+        let mut normed2 = tokens.clone();
         for t in 0..n {
-            let token = &mut tokens[t * dim..(t + 1) * dim];
-            let mut normed_token = token.to_vec();
-            self.norm2.forward(&mut normed_token);
-
-            self.mlp_fc1.forward(&normed_token, &mut mlp_buf);
-            gelu_inplace(&mut mlp_buf);
-            self.mlp_fc2.forward(&mlp_buf, &mut mlp_out);
-
-            for d in 0..dim {
-                token[d] += mlp_out[d];
-            }
+            self.norm2.forward(&mut normed2[t * dim..(t + 1) * dim]);
+        }
+        let mut hidden = self.mlp_fc1.forward_batch_alloc(&normed2, n);
+        gelu_inplace(&mut hidden);
+        let mlp_out = self.mlp_fc2.forward_batch_alloc(&hidden, n);
+        for (tv, mv) in tokens.iter_mut().zip(mlp_out.iter()) {
+            *tv += mv;
         }
 
         // Convert [N, C] → [C, H, W]

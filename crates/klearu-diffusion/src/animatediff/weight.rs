@@ -135,8 +135,10 @@ fn load_temporal_param(
     // Dispatch on param path.
     if param_path == "norm.weight" {
         tt.norm.gamma = floats;
+        tt.has_norm = true;
     } else if param_path == "norm.bias" {
         tt.norm.beta = floats;
+        tt.has_norm = true;
     } else if param_path == "proj_in.weight" {
         tt.proj_in.weight = floats;
     } else if param_path == "proj_in.bias" {

@@ -15,9 +15,38 @@
 //!   - Linear or Conv 1×1 output projection
 //!   - residual + input
 
+use std::sync::OnceLock;
+
 use crate::error::Result;
 use crate::layers::{Attention, GroupNorm, LayerNorm, Linear, Conv2d, gelu_inplace};
 use crate::weight::{ComponentTensors, load_conv2d, load_group_norm, load_layer_norm, load_linear};
+
+#[inline]
+fn btb_trace() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_BTB_TRACE").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+fn disable_fused_norms() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+fn enable_mpsgraph_geglu() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_ENABLE_MPSGRAPH_GEGLU").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+pub(crate) fn disable_gpu_transformer() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_GPU_TRANSFORMER").is_some())
+}
 
 /// Reshape [N, C, H*W] → [N, H*W, C]. Spatially transposes the (C, HW) slab
 /// for each batch. Parallelised across batches.
@@ -84,7 +113,21 @@ impl BasicTransformerBlock {
         text_emb: &[f32],
         text_seq: usize,
     ) {
-        let trace = std::env::var_os("KLEARU_BTB_TRACE").is_some();
+        self.forward_with_grid(x, n, seq, None, text_emb, text_seq);
+    }
+
+    /// Forward over a [n × seq × dim] tensor with optional 2D spatial grid `(h, w)`
+    /// (`h * w == seq`) forwarded to self-attention for opt-in FMM attention.
+    pub fn forward_with_grid(
+        &self,
+        x: &mut Vec<f32>,
+        n: usize,
+        seq: usize,
+        grid_hw: Option<(usize, usize)>,
+        text_emb: &[f32],
+        text_seq: usize,
+    ) {
+        let trace = btb_trace();
         // When n==2 (CFG batch), also logs the per-element mean|batch1 - batch0|
         // — the cond-vs-uncond signal at this point in the network. Should
         // grow at each cross-attn site (where text gets mixed in) and
@@ -119,7 +162,7 @@ impl BasicTransformerBlock {
         self.norm1.forward_inplace(&mut x_norm);
         stat("after norm1", &x_norm);
         let mut sa_out = vec![0.0f32; x.len()];
-        self.self_attn.forward(&x_norm, &x_norm, n, seq, seq, false, &mut sa_out);
+        self.self_attn.forward_with_grid(&x_norm, &x_norm, n, seq, seq, false, grid_hw, &mut sa_out);
         stat("after self_attn", &sa_out);
         for i in 0..x.len() { x[i] += sa_out[i]; }
         stat("after self_attn+res", x);
@@ -159,12 +202,46 @@ impl BasicTransformerBlock {
         text_emb_gpu: &crate::metal_backend::GpuTensor,
         text_seq: usize,
     ) -> crate::metal_backend::GpuTensor {
+        let mut x = x_gpu.clone_data();
+        self.forward_gpu_inplace(&mut x, n, seq, text_emb_gpu, text_seq, None);
+        x
+    }
+
+    /// In-place GPU-resident forward. Avoids a redundant `clone_data()` blit
+    /// between stacked transformer blocks and, when `text_emb_key` is `Some`,
+    /// uses `Attention::forward_cross_cached_gpu` to reuse K/V across steps.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_inplace(
+        &self,
+        x: &mut crate::metal_backend::GpuTensor,
+        n: usize,
+        seq: usize,
+        text_emb_gpu: &crate::metal_backend::GpuTensor,
+        text_seq: usize,
+        text_emb_key: Option<u64>,
+    ) {
+        self.forward_gpu_inplace_with_grid(x, n, seq, None, text_emb_gpu, text_seq, text_emb_key);
+    }
+
+    /// Like [`Self::forward_gpu_inplace`], passing optional 2D spatial grid `(h, w)`
+    /// (`h * w == seq`) to self-attention for opt-in FMM GPU attention.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu_inplace_with_grid(
+        &self,
+        x: &mut crate::metal_backend::GpuTensor,
+        n: usize,
+        seq: usize,
+        grid_hw: Option<(usize, usize)>,
+        text_emb_gpu: &crate::metal_backend::GpuTensor,
+        text_seq: usize,
+        text_emb_key: Option<u64>,
+    ) {
         use crate::metal_backend::*;
         let dim = self.norm1.normalized_shape;
         // KLEARU_DISABLE_FUSED_NORMS=1 reverts to a clone + in-place LN
         // (separate buffers); default uses the fused out-of-place kernel.
-        let disable_fused = std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some();
-        let mut x = x_gpu.clone_data();
+        let disable_fused = disable_fused_norms();
 
         // norm1 + self-attn + residual.
         let n1_g = weight_f16_buffer(&self.norm1.gamma);
@@ -174,11 +251,10 @@ impl BasicTransformerBlock {
             layer_norm_f16_gpu(&mut t, &n1_g, &n1_b, dim, self.norm1.eps);
             t
         } else {
-            layer_norm_f16_gpu_out(&x, &n1_g, &n1_b, dim, self.norm1.eps)
+            layer_norm_f16_gpu_out(x, &n1_g, &n1_b, dim, self.norm1.eps)
         };
-        let sa_out = self.self_attn.forward_gpu_self(&x_norm, n, seq);
-        eadd_f16_gpu(&mut x, &sa_out);
-        drop(sa_out); drop(x_norm);
+        self.self_attn.forward_gpu_self_add_into_with_grid(&x_norm, x, n, seq, grid_hw);
+        drop(x_norm);
 
         // norm2 + cross-attn + residual.
         let n2_g = weight_f16_buffer(&self.norm2.gamma);
@@ -188,11 +264,18 @@ impl BasicTransformerBlock {
             layer_norm_f16_gpu(&mut t, &n2_g, &n2_b, dim, self.norm2.eps);
             t
         } else {
-            layer_norm_f16_gpu_out(&x, &n2_g, &n2_b, dim, self.norm2.eps)
+            layer_norm_f16_gpu_out(x, &n2_g, &n2_b, dim, self.norm2.eps)
         };
-        let ca_out = self.cross_attn.forward_gpu(&x_norm, text_emb_gpu, n, seq, text_seq, false);
-        eadd_f16_gpu(&mut x, &ca_out);
-        drop(ca_out); drop(x_norm);
+        match text_emb_key {
+            Some(key) => self.cross_attn.forward_cross_cached_gpu_add_into(
+                &x_norm, text_emb_gpu, x, n, seq, text_seq, key,
+            ),
+            None => {
+                let ca_out = self.cross_attn.forward_gpu(&x_norm, text_emb_gpu, n, seq, text_seq, false);
+                eadd_f16_gpu(x, &ca_out);
+            }
+        }
+        drop(x_norm);
 
         // norm3 + GeGLU FF + residual.
         let n3_g = weight_f16_buffer(&self.norm3.gamma);
@@ -202,28 +285,29 @@ impl BasicTransformerBlock {
             layer_norm_f16_gpu(&mut t, &n3_g, &n3_b, dim, self.norm3.eps);
             t
         } else {
-            layer_norm_f16_gpu_out(&x, &n3_g, &n3_b, dim, self.norm3.eps)
+            layer_norm_f16_gpu_out(x, &n3_g, &n3_b, dim, self.norm3.eps)
         };
         let n_rows = n * seq;
         // KLEARU_ENABLE_MPSGRAPH_GEGLU=1 routes the feed-forward through
         // an MPSGraph-fused FFN. The default split-kernel path is faster
         // at this scale (per-call MPSGraph dispatch overhead exceeds the
         // fusion benefit) and more numerically stable.
-        let ff_out = if std::env::var_os("KLEARU_ENABLE_MPSGRAPH_GEGLU").is_some() {
-            mpsgraph_geglu_ffn_f16_gpu(
+        if enable_mpsgraph_geglu() {
+            let ff_out = mpsgraph_geglu_ffn_f16_gpu(
                 &x_norm,
                 &self.ff.proj_in.weight, self.ff.proj_in.bias.as_deref(),
                 &self.ff.proj_out.weight, self.ff.proj_out.bias.as_deref(),
                 n_rows, dim, self.ff.hidden, dim,
-            )
+            );
+            drop(x_norm);
+            eadd_f16_gpu(x, &ff_out);
         } else {
             let h = self.ff.proj_in.forward_gpu(&x_norm);
+            drop(x_norm);
             let gated = geglu_split_f16_gpu(&h, n_rows, self.ff.hidden);
-            self.ff.proj_out.forward_gpu(&gated)
-        };
-        drop(x_norm);
-        eadd_f16_gpu(&mut x, &ff_out);
-        x
+            drop(h);
+            self.ff.proj_out.forward_gpu_add_into(&gated, x);
+        }
     }
 }
 
@@ -297,7 +381,7 @@ impl FeedForwardGeGLU {
     }
     pub fn forward(&self, x: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
-        let trace = std::env::var_os("KLEARU_BTB_TRACE").is_some();
+        let trace = btb_trace();
         let stat = |label: &str, v: &[f32]| {
             if trace {
                 let mut mn = f32::INFINITY; let mut mx = f32::NEG_INFINITY;
@@ -365,6 +449,12 @@ pub struct Transformer2DModel {
     pub blocks: Vec<BasicTransformerBlock>,
     pub proj_out: ProjOut,
     pub channels: usize,
+    /// Opt-in 2D-strided Token Merging (ToMeSD) for CPU forward (`KLEARU_TOME_RATIO`).
+    tome_cfg: Option<crate::token_opt::TomeSdConfig>,
+    /// Opt-in ToCa delta-token selective compute for CPU forward (`KLEARU_TOCA_KEEP`).
+    toca_cfg: Option<crate::token_opt::TokenCacheConfig>,
+    /// Per-layer ToCa token delta cache (inactive and zero-overhead when `toca_cfg` is `None`).
+    toca_cache: std::sync::Mutex<crate::token_opt::TokenDeltaCache>,
 }
 
 /// SD 1.5 uses Conv 1×1 for proj_in/out; SDXL uses Linear (when use_linear_projection=true).
@@ -406,7 +496,28 @@ impl Transformer2DModel {
             blocks,
             proj_out,
             channels,
+            tome_cfg: crate::token_opt::TomeSdConfig::from_env(),
+            toca_cfg: crate::token_opt::TokenCacheConfig::from_env(),
+            toca_cache: std::sync::Mutex::new(crate::token_opt::TokenDeltaCache::new()),
         }
+    }
+
+    /// Programmatically enable or disable ToMeSD 2D-strided token merging on CPU.
+    pub fn set_tome_config(&mut self, cfg: Option<crate::token_opt::TomeSdConfig>) {
+        self.tome_cfg = cfg;
+    }
+
+    /// Programmatically enable or disable ToCa delta-token caching on CPU
+    /// (resets any previously cached token state).
+    pub fn set_toca_config(&mut self, cfg: Option<crate::token_opt::TokenCacheConfig>) {
+        self.toca_cfg = cfg;
+        self.reset_toca_cache();
+    }
+
+    /// Clear cached ToCa token state (e.g. between independent generations).
+    pub fn reset_toca_cache(&self) {
+        let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.reset();
     }
 
     /// Forward [N, C, H, W] → [N, C, H, W] residual.
@@ -444,9 +555,46 @@ impl Transformer2DModel {
         // Reshape [N, C, H*W] → [N, H*W, C] (sequence-first for attention)
         let mut seq = nchw_to_nhwc(&x_proj, n, c, hw);
 
-        // Apply each transformer block in sequence.
-        for block in &self.blocks {
-            block.forward(&mut seq, n, hw, text_emb, text_seq);
+        // Apply each transformer block in sequence (with opt-in ToMeSD or ToCa on CPU).
+        if let Some(ref cfg) = self.tome_cfg {
+            if let Some(plan) = crate::token_opt::TomeSdPlan::build(&seq, n, h, w, c, cfg) {
+                let mut merged = plan.merge(&seq, c);
+                let merged_len = plan.merged_len();
+                for block in &self.blocks {
+                    block.forward(&mut merged, n, merged_len, text_emb, text_seq);
+                }
+                seq = plan.unmerge(&merged, c);
+            } else {
+                for block in &self.blocks {
+                    block.forward_with_grid(&mut seq, n, hw, Some((h, w)), text_emb, text_seq);
+                }
+            }
+        } else if let Some(ref cfg) = self.toca_cfg {
+            let active_opt = {
+                let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.select_active_tokens(&seq, n, hw, c, cfg)
+            };
+            if let Some(active) = active_opt {
+                let k = active.first().map_or(0, Vec::len);
+                let mut packed =
+                    crate::token_opt::TokenDeltaCache::gather_tokens(&seq, &active, hw, c);
+                for block in &self.blocks {
+                    block.forward(&mut packed, n, k, text_emb, text_seq);
+                }
+                let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+                seq = cache.scatter_and_update(&seq, &active, &packed, n, hw, c);
+            } else {
+                let seq_in = seq.clone();
+                for block in &self.blocks {
+                    block.forward_with_grid(&mut seq, n, hw, Some((h, w)), text_emb, text_seq);
+                }
+                let mut cache = self.toca_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.update_full(&seq_in, &seq);
+            }
+        } else {
+            for block in &self.blocks {
+                block.forward_with_grid(&mut seq, n, hw, Some((h, w)), text_emb, text_seq);
+            }
         }
 
         // Reshape back [N, H*W, C] → [N, C, H, W]
@@ -511,80 +659,99 @@ impl Transformer2DModel {
         text_emb: &[f32],
         text_seq: usize,
     ) -> crate::metal_backend::GpuTensor {
-        if std::env::var_os("KLEARU_DISABLE_GPU_TRANSFORMER").is_some() {
+        if disable_gpu_transformer() {
             return self.forward_gpu_via_cpu_bridge(input, n, h, w, text_emb, text_seq);
         }
-        use crate::metal_backend::*;
-        let c = self.channels;
-        let hw = h * w;
-
-        // norm (in-place on a clone so the residual `input` is preserved).
-        let mut x = input.clone_data();
-        let no_g = weight_f16_buffer(&self.norm.gamma);
-        let no_b = weight_f16_buffer(&self.norm.beta);
-        groupnorm_f16_gpu(&mut x, &no_g, &no_b,
-                          n, c, h, w,
-                          self.norm.num_groups, self.norm.eps);
-
-        // proj_in: Conv 1×1 (SD 1.5) OR Linear (SDXL with use_linear_projection).
-        let mut x_proj = match &self.proj_in {
-            ProjIn::Conv(conv) => {
-                let (out, _, _) = conv.forward_gpu(&x, n, h, w);
-                out
-            }
-            ProjIn::Linear(lin) => {
-                // Linear path: NCHW → NHWC reshape, Linear, NHWC → NCHW.
-                let nhwc = nchw_to_nhwc_f16_gpu(&x, n, c, hw);
-                let proj = lin.forward_gpu(&nhwc);  // [n*hw, c]
-                drop(nhwc);
-                // proj shape is [n*hw, c]; reshape to [n, hw, c] then to [n, c, h, w].
-                let proj = proj.reshape(vec![n, hw, c]);
-                let nchw = nhwc_to_nchw_f16_gpu(&proj, n, c, hw);
-                drop(proj);
-                // After nhwc_to_nchw the shape is [n, c, hw] — reshape to [n, c, h, w].
-                nchw.reshape(vec![n, c, h, w])
-            }
-        };
-        drop(x);
-
-        // Reshape [N, C, H*W] → [N, H*W, C] for transformer-block sequence layout.
-        let mut seq = nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw);
-
-        // Upload text_emb via the cached path. text_emb is stable across all
-        // ~25 timesteps and is referenced by every Transformer2DModel — the
-        // cache turns this into a single conversion + reuse.
+        use crate::metal_backend::GpuTensor;
+        let text_emb_key = crate::layers::attention::cross_kv_cache_key(text_emb, n, text_seq);
         let text_emb_gpu = GpuTensor::upload_f32_as_f16_cached(
             vec![n, text_seq, text_emb.len() / (n.max(1) * text_seq.max(1))],
             text_emb,
         );
+        self.forward_gpu_with_text(input, n, h, w, &text_emb_gpu, text_seq, text_emb_key)
+    }
+
+    /// Full GPU-resident forward taking a pre-uploaded `text_emb_gpu` and its
+    /// content hash `text_emb_key`. Eliminates per-block `text_emb` uploads
+    /// and enables self-invalidating cross-attention KV caching across steps.
+    #[cfg(feature = "metal")]
+    pub fn forward_gpu_with_text(
+        &self,
+        input: &crate::metal_backend::GpuTensor,
+        n: usize, h: usize, w: usize,
+        text_emb_gpu: &crate::metal_backend::GpuTensor,
+        text_seq: usize,
+        text_emb_key: u64,
+    ) -> crate::metal_backend::GpuTensor {
+        use crate::metal_backend::*;
+        let c = self.channels;
+        let hw = h * w;
+
+        let disable_fused = disable_fused_norms();
+        let no_g = weight_f16_buffer(&self.norm.gamma);
+        let no_b = weight_f16_buffer(&self.norm.beta);
+
+        // norm + proj_in: Conv 1×1 (SD 1.5) → NCHW→NHWC, OR Linear (SDXL) →
+        // fused out-of-place GroupNorm + NCHW→NHWC directly into sequence layout.
+        let mut seq = match &self.proj_in {
+            ProjIn::Conv(conv) => {
+                let mut x = input.clone_data();
+                groupnorm_f16_gpu(&mut x, &no_g, &no_b,
+                                  n, c, h, w,
+                                  self.norm.num_groups, self.norm.eps);
+                let (x_proj, _, _) = conv.forward_gpu(&x, n, h, w);
+                drop(x);
+                nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw)
+            }
+            ProjIn::Linear(lin) => {
+                let nhwc = if disable_fused {
+                    let mut x = input.clone_data();
+                    groupnorm_f16_gpu(&mut x, &no_g, &no_b,
+                                      n, c, h, w,
+                                      self.norm.num_groups, self.norm.eps);
+                    nchw_to_nhwc_f16_gpu(&x, n, c, hw)
+                } else {
+                    groupnorm_nchw_to_nhwc_f16_gpu_out(
+                        input, &no_g, &no_b, n, c, h, w,
+                        self.norm.num_groups, self.norm.eps,
+                    )
+                };
+                lin.forward_gpu(&nhwc).reshape(vec![n, hw, c])
+            }
+        };
 
         for block in &self.blocks {
-            seq = block.forward_gpu(&seq, n, hw, &text_emb_gpu, text_seq);
+            block.forward_gpu_inplace_with_grid(
+                &mut seq,
+                n,
+                hw,
+                Some((h, w)),
+                text_emb_gpu,
+                text_seq,
+                Some(text_emb_key),
+            );
         }
 
-        // Reshape back [N, H*W, C] → [N, C, H, W].
-        x_proj = nhwc_to_nchw_f16_gpu(&seq, n, c, hw).reshape(vec![n, c, h, w]);
-        drop(seq);
-
-        // proj_out: Conv 1×1 OR Linear, then residual add with input.
-        let mut out = match &self.proj_out {
+        // proj_out + residual: Linear fuses NHWC→NCHW + residual add in one kernel.
+        match &self.proj_out {
             ProjOut::Conv(conv) => {
-                let (out, _, _) = conv.forward_gpu(&x_proj, n, h, w);
+                let x_proj = nhwc_to_nchw_f16_gpu(&seq, n, c, hw).reshape(vec![n, c, h, w]);
+                drop(seq);
+                let (mut out, _, _) = conv.forward_gpu(&x_proj, n, h, w);
+                eadd_f16_gpu(&mut out, input);
                 out
             }
             ProjOut::Linear(lin) => {
-                let nhwc = nchw_to_nhwc_f16_gpu(&x_proj, n, c, hw);
-                let proj = lin.forward_gpu(&nhwc).reshape(vec![n, hw, c]);
-                drop(nhwc);
-                let nchw = nhwc_to_nchw_f16_gpu(&proj, n, c, hw);
-                drop(proj);
-                nchw.reshape(vec![n, c, h, w])
+                let proj = lin.forward_gpu(&seq).reshape(vec![n, hw, c]);
+                drop(seq);
+                if disable_fused {
+                    let mut out = nhwc_to_nchw_f16_gpu(&proj, n, c, hw).reshape(vec![n, c, h, w]);
+                    eadd_f16_gpu(&mut out, input);
+                    out
+                } else {
+                    nhwc_to_nchw_add_f16_gpu(&proj, input, n, c, h, w)
+                }
             }
-        };
-        drop(x_proj);
-
-        // Residual: out += input.
-        eadd_f16_gpu(&mut out, input);
-        out
+        }
     }
 }

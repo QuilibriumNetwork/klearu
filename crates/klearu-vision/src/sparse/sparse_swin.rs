@@ -1,17 +1,19 @@
+use klearu_dejavu::predictor::SparsityPredictor;
+
+use crate::config::SwinConfig;
+use crate::layers::gelu_inplace;
 use crate::model::swin::SwinModel;
+use crate::sparse::calibrate::mean_token;
 use crate::sparse::predictor_store::VisionPredictorStore;
-use crate::sparse::sparse_mlp::forward_sparse_mlp;
+use crate::sparse::sparse_mlp::forward_sparse_mlp_batch;
 
 /// Swin Transformer model with SLIDE-based MLP sparsity.
 ///
-/// Attention is kept fully dense (window attention with shifted windows and
-/// relative position bias is too tightly coupled to partition geometry for
-/// per-head pruning to be practical). Only the MLP inside each SwinBlock is
-/// sparsified: a per-block `SparsityPredictor` selects the top-k fc1 neurons,
-/// and `forward_sparse_mlp` does the rest.
+/// Attention is kept fully dense (batched BLAS window attention with shifted
+/// windows and relative position bias), while the MLP inside each `SwinBlock`
+/// uses packed-weight batched sparse SGEMM.
 ///
-/// Block indices are flattened across stages: block 0 is `stages[0].blocks[0]`,
-/// etc.
+/// Block indices are flattened across stages: block 0 is `stages[0].blocks[0]`, etc.
 pub struct SparseSwinModel {
     pub model: SwinModel,
     pub predictors: VisionPredictorStore,
@@ -22,7 +24,50 @@ impl SparseSwinModel {
         Self { model, predictors }
     }
 
-    /// Forward pass with sparse MLPs and dense window attention.
+    /// Build a hierarchical [`VisionPredictorStore`] matching Swin's per-stage
+    /// `embed_dims[s]` and `mlp_hidden_dim(s)`.
+    pub fn build_predictors(
+        config: &SwinConfig,
+        predictor_hidden: usize,
+        neuron_sparsity: f32,
+        seed: u64,
+    ) -> VisionPredictorStore {
+        let total_blocks: usize = config.depths.iter().sum();
+        let mut mlp_predictors = Vec::with_capacity(total_blocks);
+        let mut head_predictors = Vec::with_capacity(total_blocks);
+
+        let mut flat_idx = 0u64;
+        for s in 0..4 {
+            let dim = config.embed_dims[s];
+            let mlp_hidden = config.mlp_hidden_dim(s);
+            let num_heads = config.num_heads[s];
+            for _ in 0..config.depths[s] {
+                mlp_predictors.push(SparsityPredictor::new(
+                    dim,
+                    predictor_hidden,
+                    mlp_hidden,
+                    seed + flat_idx,
+                ));
+                head_predictors.push(SparsityPredictor::new(
+                    dim,
+                    predictor_hidden,
+                    num_heads,
+                    seed + total_blocks as u64 + flat_idx,
+                ));
+                flat_idx += 1;
+            }
+        }
+
+        VisionPredictorStore::from_predictors(
+            mlp_predictors,
+            head_predictors,
+            neuron_sparsity,
+            1.0,
+            false,
+        )
+    }
+
+    /// Forward pass with packed-weight sparse MLPs and dense BLAS window attention.
     pub fn forward(&self, image: &[f32]) -> Vec<f32> {
         let image_size = self.model.config.image_size;
         let dim0 = self.model.config.embed_dims[0];
@@ -57,7 +102,6 @@ impl SparseSwinModel {
         let mut block_idx: usize = 0;
 
         for s in 0..4 {
-            // Downsample (if present)
             if let Some(ref ds) = self.model.stages[s].downsample {
                 tokens = ds.forward(&tokens, h, w, dim);
                 h /= 2;
@@ -70,51 +114,46 @@ impl SparseSwinModel {
             for block in &self.model.stages[s].blocks {
                 let n = h * w;
 
-                // ── Attention (dense — window attention kept intact) ─
-                let mut normed = tokens.clone();
+                // ── Attention (dense BLAS window attention) ──────────
+                let mut normed1 = tokens.clone();
                 for t in 0..n {
-                    block.norm1.forward(&mut normed[t * dim..(t + 1) * dim]);
+                    block.norm1.forward(&mut normed1[t * dim..(t + 1) * dim]);
                 }
                 let attn_out = if block.shift_size > 0 {
-                    block.attn.forward_shifted(&normed, h, w, block.shift_size)
+                    block.attn.forward_shifted(&normed1, h, w, block.shift_size)
                 } else {
-                    block.attn.forward(&normed, h, w)
+                    block.attn.forward(&normed1, h, w)
                 };
                 for (x, a) in tokens.iter_mut().zip(attn_out.iter()) {
                     *x += a;
                 }
 
-                // ── MLP (sparse) ─────────────────────────────────────
-                // Compute a mean token as predictor input.
-                let mut mean_token = vec![0.0f32; dim];
+                // ── Post-attention norm & Sparse/Dense MLP ───────────
+                let mut normed2 = tokens.clone();
                 for t in 0..n {
-                    for d in 0..dim {
-                        mean_token[d] += tokens[t * dim + d];
-                    }
-                }
-                let inv_n = 1.0 / n as f32;
-                for v in &mut mean_token {
-                    *v *= inv_n;
+                    block.norm2.forward(&mut normed2[t * dim..(t + 1) * dim]);
                 }
 
+                let mlp_mean = mean_token(&normed2, n, dim);
                 let active_neurons =
                     self.predictors
-                        .select_neurons(block_idx, &mean_token, mlp_hidden);
+                        .select_neurons(block_idx, &mlp_mean, mlp_hidden);
 
-                for t in 0..n {
-                    let token = &mut tokens[t * dim..(t + 1) * dim];
-                    let mut normed_token = token.to_vec();
-                    block.norm2.forward(&mut normed_token);
-
-                    let mlp_out = forward_sparse_mlp(
+                let mlp_out = if let Some(ref neurons) = active_neurons {
+                    forward_sparse_mlp_batch(
                         &block.mlp_fc1,
                         &block.mlp_fc2,
-                        &normed_token,
-                        &active_neurons,
-                    );
-                    for d in 0..dim {
-                        token[d] += mlp_out[d];
-                    }
+                        &normed2,
+                        n,
+                        neurons,
+                    )
+                } else {
+                    let mut hidden = block.mlp_fc1.forward_batch_alloc(&normed2, n);
+                    gelu_inplace(&mut hidden);
+                    block.mlp_fc2.forward_batch_alloc(&hidden, n)
+                };
+                for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+                    *x += m;
                 }
 
                 block_idx += 1;
@@ -123,17 +162,7 @@ impl SparseSwinModel {
 
         // ── Global average pool + final norm + head ──────────────────
         let n = h * w;
-        let mut pooled = vec![0.0f32; dim];
-        for t in 0..n {
-            for d in 0..dim {
-                pooled[d] += tokens[t * dim + d];
-            }
-        }
-        let inv = 1.0 / n as f32;
-        for v in pooled.iter_mut() {
-            *v *= inv;
-        }
-
+        let mut pooled = mean_token(&tokens, n, dim);
         self.model.final_norm.forward(&mut pooled);
 
         let mut logits = vec![0.0f32; self.model.config.num_classes];
@@ -146,45 +175,7 @@ impl SparseSwinModel {
 mod tests {
     use super::*;
     use crate::config::SwinConfig;
-    use klearu_dejavu::predictor::SparsityPredictor;
-
-    /// Build a `VisionPredictorStore` whose per-block predictors match the
-    /// varying embed dims / MLP hidden dims of a Swin config.
-    fn make_swin_predictors(config: &SwinConfig, neuron_sparsity: f32) -> VisionPredictorStore {
-        let mut mlp_predictors = Vec::new();
-        let mut head_predictors = Vec::new();
-        let predictor_hidden = 8;
-        let mut seed: u64 = 42;
-
-        for s in 0..4 {
-            let dim = config.embed_dims[s];
-            let mlp_hidden = config.mlp_hidden_dim(s);
-            let num_heads = config.num_heads[s];
-            for _ in 0..config.depths[s] {
-                mlp_predictors.push(SparsityPredictor::new(
-                    dim,
-                    predictor_hidden,
-                    mlp_hidden,
-                    seed,
-                ));
-                seed += 1;
-                head_predictors.push(SparsityPredictor::new(
-                    dim,
-                    predictor_hidden,
-                    num_heads,
-                    seed,
-                ));
-                seed += 1;
-            }
-        }
-
-        VisionPredictorStore {
-            mlp_predictors,
-            head_predictors,
-            neuron_sparsity,
-            head_sparsity: 1.0, // ignored for Swin (attention is always dense)
-        }
-    }
+    use crate::sparse::test_utils::{init_swin_nonzero, make_test_image};
 
     fn tiny_test_config() -> SwinConfig {
         SwinConfig {
@@ -193,7 +184,7 @@ mod tests {
             patch_size: 4,
             embed_dims: [8, 16, 32, 64],
             num_heads: [2, 2, 4, 8],
-            depths: [1, 1, 1, 1],
+            depths: [2, 1, 1, 1], // depth=2 in stage 0 exercises shifted window too!
             window_size: 7,
             mlp_ratio: 2.0,
             num_classes: 5,
@@ -202,40 +193,48 @@ mod tests {
     }
 
     #[test]
-    fn test_sparse_swin_runs() {
-        let config = tiny_test_config();
-        let model = SwinModel::new(config.clone());
-        let predictors = make_swin_predictors(&config, 0.5);
-        let sparse_model = SparseSwinModel::new(model, predictors);
-
-        let input = vec![0.1f32; 3 * 56 * 56];
-        let logits = sparse_model.forward(&input);
-        assert_eq!(logits.len(), 5);
-        for &v in &logits {
-            assert!(v.is_finite());
-        }
-    }
-
-    #[test]
-    fn test_sparse_swin_full_sparsity_matches_dense() {
+    fn test_sparse_swin_nonzero_full_sparsity_matches_dense() {
         let config = tiny_test_config();
 
-        let model_dense = SwinModel::new(config.clone());
-        let dense_out = model_dense.forward(&vec![0.1f32; 3 * 56 * 56]);
+        let mut model_dense = SwinModel::new(config.clone());
+        init_swin_nonzero(&mut model_dense, 909);
 
-        let model_sparse = SwinModel::new(config.clone());
-        let predictors = make_swin_predictors(&config, 1.0);
+        let mut model_sparse = SwinModel::new(config.clone());
+        init_swin_nonzero(&mut model_sparse, 909);
+
+        let input = make_test_image(3 * 56 * 56, 29);
+        let dense_out = model_dense.forward(&input);
+        assert!(dense_out.iter().any(|&v| v.abs() > 1e-3));
+
+        let predictors =
+            SparseSwinModel::build_predictors(&config, 8, 1.0, 42).with_calibrated(true);
         let sparse_model = SparseSwinModel::new(model_sparse, predictors);
-        let sparse_out = sparse_model.forward(&vec![0.1f32; 3 * 56 * 56]);
+        let sparse_out = sparse_model.forward(&input);
 
         assert_eq!(dense_out.len(), sparse_out.len());
         for i in 0..dense_out.len() {
             assert!(
-                (dense_out[i] - sparse_out[i]).abs() < 1e-3,
+                (dense_out[i] - sparse_out[i]).abs() < 1e-4,
                 "logit[{i}]: dense={}, sparse={}",
                 dense_out[i],
                 sparse_out[i]
             );
         }
+    }
+
+    #[test]
+    fn test_sparse_swin_calibrated_pruning_runs() {
+        let config = tiny_test_config();
+        let mut model = SwinModel::new(config.clone());
+        init_swin_nonzero(&mut model, 910);
+        let predictors =
+            SparseSwinModel::build_predictors(&config, 8, 0.5, 42).with_calibrated(true);
+        assert_eq!(predictors.mlp_predictors.len(), 5);
+        let sparse_model = SparseSwinModel::new(model, predictors);
+
+        let input = make_test_image(3 * 56 * 56, 31);
+        let logits = sparse_model.forward(&input);
+        assert_eq!(logits.len(), 5);
+        assert!(logits.iter().all(|v| v.is_finite()));
     }
 }

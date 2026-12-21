@@ -311,6 +311,28 @@ impl WanGenConfig {
             .count()
             + self.num_steps
     }
+
+    /// Builder helper to enable opt-in TeaCache with a relative-L1 threshold
+    /// (e.g. `0.15`–`0.20`). `0.0` (the default) disables TeaCache for 100%
+    /// lossless inference.
+    pub fn with_teacache(mut self, thresh: f32) -> Self {
+        self.teacache_thresh = thresh;
+        self
+    }
+
+    /// Resolve the active TeaCache threshold: uses `self.teacache_thresh` when
+    /// positive, otherwise falls back to `KLEARU_WAN_TEACACHE` env var (`0.0`
+    /// if unset or invalid).
+    pub fn effective_teacache_thresh(&self) -> f32 {
+        if self.teacache_thresh.is_finite() && self.teacache_thresh > 0.0 {
+            return self.teacache_thresh;
+        }
+        std::env::var("KLEARU_WAN_TEACACHE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
 }
 
 /// Classifier-free guidance, in place on the conditional prediction:
@@ -338,11 +360,21 @@ pub struct WanGenConfig {
     /// refine detail, so narrowing the band drops forwards for much less
     /// quality than the step count would.
     pub cfg_interval: (f32, f32),
+    /// Opt-in TeaCache relative-L1 threshold (e.g. `0.15`–`0.20`).
+    /// `0.0` (default) disables TeaCache for 100% lossless denoising.
+    /// Can also be enabled via `KLEARU_WAN_TEACACHE=<f32>`.
+    pub teacache_thresh: f32,
 }
 
 impl Default for WanGenConfig {
     fn default() -> Self {
-        Self { num_steps: 50, flow_shift: 5.0, guidance_scale: 5.0, cfg_interval: (0.0, 1.0) }
+        Self {
+            num_steps: 50,
+            flow_shift: 5.0,
+            guidance_scale: 5.0,
+            cfg_interval: (0.0, 1.0),
+            teacache_thresh: 0.0,
+        }
     }
 }
 
@@ -468,6 +500,25 @@ impl GpuWanPipeline {
     #[allow(clippy::too_many_arguments)]
     pub fn denoise(
         &self,
+        latents: Vec<f32>,
+        dims: (usize, usize, usize),
+        prompt: &[f32],
+        negative: Option<&[f32]>,
+        n_ctx: usize,
+        mask: &[f32],
+        cond: Option<&WanConditioning>,
+        cfg: &WanGenConfig,
+        on_step: impl FnMut(usize, usize, &[f32]),
+    ) -> Vec<f32> {
+        self.denoise_with_abort(latents, dims, prompt, negative, n_ctx, mask, cond, cfg, None, on_step)
+    }
+
+    /// Cancellable GPU denoising loop. Precomputes text embeddings and RoPE
+    /// tables once via [`GpuWanDit::prepare`] instead of rebuilding them on
+    /// every CFG step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_with_abort(
+        &self,
         mut latents: Vec<f32>,
         dims: (usize, usize, usize),
         prompt: &[f32],
@@ -476,6 +527,7 @@ impl GpuWanPipeline {
         mask: &[f32],
         cond: Option<&WanConditioning>,
         cfg: &WanGenConfig,
+        abort: Option<&std::sync::atomic::AtomicBool>,
         mut on_step: impl FnMut(usize, usize, &[f32]),
     ) -> Vec<f32> {
         let sigmas = wan_sigmas(cfg.num_steps, cfg.flow_shift);
@@ -488,12 +540,48 @@ impl GpuWanPipeline {
         }
         let patch = self.gpu_dit.cfg.patch();
 
+        // Build timestep-independent prompt embeddings, RoPE tables, and
+        // per-block cross-attention K/V caches once per guidance branch.
+        let prompt_ctx = self.gpu_dit.prepare(dims, prompt, n_ctx);
+        let neg_ctx = negative
+            .filter(|_| cfg.guidance_scale > 1.0)
+            .map(|neg| self.gpu_dit.prepare(dims, neg, n_ctx));
+
+        // Maintain independent TeaCache states for cond and uncond branches
+        // (opt-in; disabled when threshold is 0.0).
+        let tc_thresh = cfg.effective_teacache_thresh();
+        let mut cond_tc = (tc_thresh > 0.0)
+            .then(|| super::gpu::WanTeaCache::new(tc_thresh, timesteps.len()));
+        let cfg_steps = (0..timesteps.len())
+            .filter(|&i| cfg.guidance_scale > 1.0 && cfg.cfg_applies_at(i, timesteps.len()))
+            .count();
+        let mut uncond_tc = (tc_thresh > 0.0 && neg_ctx.is_some() && cfg_steps > 0)
+            .then(|| super::gpu::WanTeaCache::new(tc_thresh, cfg_steps));
+
         for (i, &t) in timesteps.iter().enumerate() {
+            if abort.is_some_and(|a| a.load(std::sync::atomic::Ordering::SeqCst)) {
+                break;
+            }
             let ts = expand_timesteps(mask, dims, patch, t);
-            let mut pred = self.gpu_dit.forward(&latents, dims, &ts, prompt, n_ctx);
-            if let Some(neg) = negative {
-                if cfg.guidance_scale > 1.0 && cfg.cfg_applies_at(i, timesteps.len()) {
-                    let uncond = self.gpu_dit.forward(&latents, dims, &ts, neg, n_ctx);
+            let mut pred = self.gpu_dit.forward_prepared_with_teacache(
+                &latents,
+                dims,
+                &ts,
+                &prompt_ctx,
+                cond_tc.as_mut(),
+            );
+            if let Some(ref nctx) = neg_ctx {
+                if cfg.cfg_applies_at(i, timesteps.len()) {
+                    if abort.is_some_and(|a| a.load(std::sync::atomic::Ordering::SeqCst)) {
+                        break;
+                    }
+                    let uncond = self.gpu_dit.forward_prepared_with_teacache(
+                        &latents,
+                        dims,
+                        &ts,
+                        nctx,
+                        uncond_tc.as_mut(),
+                    );
                     apply_cfg(&mut pred, &uncond, cfg.guidance_scale);
                 }
             }

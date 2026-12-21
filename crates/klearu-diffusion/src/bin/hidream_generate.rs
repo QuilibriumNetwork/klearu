@@ -18,6 +18,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::atomic::AtomicBool;
 
     let args = Args::parse();
+    args.apply_env();
     println!("[hidream] model: {}", args.model_path.display());
 
     // Load the model + tokenizer via the same runner the desktop app uses.
@@ -93,9 +94,71 @@ struct Args {
     strength: f32,
     refs: Vec<PathBuf>,
     snap: bool,
+    weight_quant: Option<String>,
+    wy_rank: Option<String>,
+    text_leech: Option<String>,
+    text_e8: Option<String>,
+    exotic_attn: Option<String>,
+    amg_denoise: Option<String>,
+    toca_keep: Option<String>,
 }
 
 impl Args {
+    fn print_help() {
+        eprintln!("hidream_generate — HiDream-O1-Image pixel-native generation");
+        eprintln!();
+        eprintln!("Model & Generation:");
+        eprintln!("  --model-path DIR        HiDream-O1 model directory (default models/HiDream-O1-Image-Dev)");
+        eprintln!("  --prompt \"...\"          Text prompt");
+        eprintln!("  --width N               Output width (default 2048)");
+        eprintln!("  --height N              Output height (default 2048)");
+        eprintln!("  --steps N               Inference steps (default: 28 dev / 50 full)");
+        eprintln!("  --guidance F            CFG guidance scale for full model (default 5.0; dev uses 0)");
+        eprintln!("  --shift F               Timestep shift (default 3.0)");
+        eprintln!("  --seed N                RNG seed (default 32)");
+        eprintln!("  --model-type dev|full   Model variant (default dev)");
+        eprintln!("  --out FILE              Output PNG (default hidream_out.png)");
+        eprintln!("  --init PNG              Input image for img2img / inpainting");
+        eprintln!("  --mask PNG              Inpainting mask (white=regenerate, black=preserve)");
+        eprintln!("  --strength F            Denoise strength 0..=1 (default 0.6)");
+        eprintln!("  --ref PNG               Reference image for reference editing (repeatable)");
+        eprintln!("  --snap                  Snap output resolution to model preset");
+        eprintln!();
+        eprintln!("Quantization / Exotic Attention / Acceleration:");
+        eprintln!("  --weight-quant SPEC     Weight quantization (bf16|q8|q4|svdq4[:r]|e8|svde8[:r]|");
+        eprintln!("                          leech1.5|leech2.5|svdleech1.5[:r]|svdleech2.5[:r])");
+        eprintln!("  --wy-rank K             Compact WY Householder outlier-alignment rank K");
+        eprintln!("  --text-leech 1.5|2.5    Quantize text encoders with Leech lattice (1.5 or 2.5 bpw)");
+        eprintln!("  --text-e8 2|3           Quantize text encoders with E8 lattice (2 or 3 bpw)");
+        eprintln!("  --exotic-attn SPEC      Sub-quadratic attention (none|maxvol[:r]|fmm[:leaf]|hss)");
+        eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>])");
+        eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95]");
+    }
+
+    fn apply_env(&self) {
+        if let Some(ref v) = self.weight_quant { std::env::set_var("KLEARU_WEIGHT_QUANT", v); }
+        if let Some(ref v) = self.wy_rank {
+            std::env::set_var("KLEARU_WEIGHT_QUANT_WY", v);
+            std::env::set_var("KLEARU_TEXT_ENCODER_WY", v);
+        }
+        if let Some(ref v) = self.text_leech { std::env::set_var("KLEARU_TEXT_ENCODER_LEECH", v); }
+        if let Some(ref v) = self.text_e8 { std::env::set_var("KLEARU_TEXT_ENCODER_E8", v); }
+        if let Some(ref v) = self.exotic_attn {
+            let lower = v.trim().to_ascii_lowercase();
+            if lower == "hss" {
+                std::env::set_var("KLEARU_HSS_ATTN", "1");
+                std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+            } else if let Some(rest) = lower.strip_prefix("hss:") {
+                std::env::set_var("KLEARU_HSS_ATTN", rest);
+                std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+            } else {
+                std::env::set_var("KLEARU_EXOTIC_ATTN", v.trim());
+            }
+        }
+        if let Some(ref v) = self.amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
+        if let Some(ref v) = self.toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+    }
+
     fn parse() -> Self {
         let mut a = Args {
             model_path: PathBuf::from("models/HiDream-O1-Image-Dev"),
@@ -113,6 +176,13 @@ impl Args {
             strength: 0.6,
             refs: Vec::new(),
             snap: false,
+            weight_quant: None,
+            wy_rank: None,
+            text_leech: None,
+            text_e8: None,
+            exotic_attn: None,
+            amg_denoise: None,
+            toca_keep: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
@@ -133,6 +203,17 @@ impl Args {
                 "--strength" => a.strength = val().parse().unwrap(),
                 "--ref" => a.refs.push(PathBuf::from(val())),
                 "--snap" => a.snap = true,
+                "--weight-quant" => a.weight_quant = Some(val()),
+                "--wy-rank" => a.wy_rank = Some(val()),
+                "--text-leech" => a.text_leech = Some(val()),
+                "--text-e8" => a.text_e8 = Some(val()),
+                "--exotic-attn" => a.exotic_attn = Some(val()),
+                "--amg-denoise" => a.amg_denoise = Some(val()),
+                "--toca-keep" => a.toca_keep = Some(val()),
+                "--help" | "-h" => {
+                    Self::print_help();
+                    std::process::exit(0);
+                }
                 other => eprintln!("[hidream] ignoring unknown flag {other}"),
             }
         }

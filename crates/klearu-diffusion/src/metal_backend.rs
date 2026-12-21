@@ -100,6 +100,9 @@ pub fn conv_graph_end_generation() {
                 return true;
             }
             unsafe {
+                let _: () = msg_send![v.input_tensor, release];
+                let _: () = msg_send![v.weight_tensor, release];
+                let _: () = msg_send![v.output_tensor, release];
                 let _: () = msg_send![v.graph, release];
             }
             false
@@ -196,6 +199,40 @@ const MPS_DATA_TYPE_BFLOAT16: u32 = 0x1200_0010;
 const KERNELS_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+
+inline float  bf16_to_f32(ushort v)    { return as_type<float>(uint(v) << 16u); }
+inline float4 bf16x4_to_f32x4(ushort4 v) { return as_type<float4>(uint4(v) << 16u); }
+inline half4  bf16x4_to_f16x4(ushort4 v) { return half4(as_type<float4>(uint4(v) << 16u)); }
+inline half4  load_as_half4(const device bfloat* p) { return bf16x4_to_f16x4(*(const device ushort4*)p); }
+inline half4  load_as_half4(const device half*   p) { return *(const device half4*)p; }
+
+inline float tg_reduce_sum(float v, threadgroup float* partial, uint lane, uint sg, uint tpg) {
+    v = simd_sum(v);
+    if (lane == 0u) partial[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint nsg = (tpg + 31u) >> 5u;
+        float t = (lane < nsg) ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0u) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return partial[0];
+}
+
+inline float tg_reduce_max(float v, threadgroup float* partial, uint lane, uint sg, uint tpg) {
+    v = simd_max(v);
+    if (lane == 0u) partial[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint nsg = (tpg + 31u) >> 5u;
+        float t = (lane < nsg) ? partial[lane] : -INFINITY;
+        t = simd_max(t);
+        if (lane == 0u) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return partial[0];
+}
 
 // SiLU(x) = x * sigmoid(x)
 kernel void silu(
@@ -496,21 +533,29 @@ kernel void sigmoid_gate_f16(
     a[gid] = bfloat(float(a[gid]) / (1.0f + exp(-gv)));
 }
 
-// RMSNorm over the last `dim` of each row, scaled by `weight[dim]`. One thread
-// per row; fp32 accumulation. Handles per-token (dim=hidden) and per-head
-// q/k-norm (dim=head_dim, n_rows = n*heads). In place.
+// RMSNorm over the last `dim` of each row, scaled by `weight[dim]`. One
+// threadgroup per row with coalesced reads and simd_sum reduction.
 kernel void rms_norm_f16(
     device bfloat*       x      [[buffer(0)]],   // [n_rows, dim]
     device const bfloat* weight [[buffer(1)]],   // [dim]
     constant uint&       dim    [[buffer(2)]],
     constant float&      eps    [[buffer(3)]],
-    uint row [[thread_position_in_grid]]
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    uint base = row * dim;
-    float ss = 0.0;
-    for (uint i = 0; i < dim; ++i) { float v = float(x[base + i]); ss += v * v; }
-    float inv = rsqrt(ss / float(dim) + eps);
-    for (uint i = 0; i < dim; ++i) {
+    threadgroup float partial[32];
+    ulong base = ulong(row) * dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(x[base + i]);
+        ss += v * v;
+    }
+    float total = tg_reduce_sum(ss, partial, lane, sg, tpg);
+    float inv = rsqrt(total / float(dim) + eps);
+    for (uint i = tid; i < dim; i += tpg) {
         x[base + i] = bfloat(float(x[base + i]) * inv * float(weight[i]));
     }
 }
@@ -552,29 +597,30 @@ kernel void rms_norm_wf32_f16(
 }
 
 // Apply rotary position embedding to x[n, num_heads, head_dim] using cos/sin
-// tables [n, head_dim] (rotate_half convention). One thread per (token, head).
+// tables [n, head_dim] (rotate_half convention). One thread per (token, head, pair)
+// for coalesced memory accesses across the head dimension.
 kernel void rope_apply_f16(
     device bfloat*       x   [[buffer(0)]],   // [n, num_heads, head_dim]
     device const bfloat* cosb [[buffer(1)]],  // [n, head_dim]
     device const bfloat* sinb [[buffer(2)]],  // [n, head_dim]
     constant uint&       num_heads [[buffer(3)]],
     constant uint&       head_dim  [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]      // in [0, n*num_heads)
+    uint gid [[thread_position_in_grid]]      // in [0, n*num_heads*(head_dim/2))
 ) {
-    uint t = gid / num_heads;
-    uint hd2 = head_dim / 2;
-    uint base = gid * head_dim;
-    uint cbase = t * head_dim;
-    for (uint i = 0; i < hd2; ++i) {
-        float a = float(x[base + i]);
-        float b = float(x[base + hd2 + i]);
-        float ci = float(cosb[cbase + i]);
-        float si = float(sinb[cbase + i]);
-        float ch = float(cosb[cbase + hd2 + i]);
-        float sh = float(sinb[cbase + hd2 + i]);
-        x[base + i]       = bfloat(a * ci - b * si);
-        x[base + hd2 + i] = bfloat(b * ch + a * sh);
-    }
+    uint hd2 = head_dim >> 1u;
+    uint i = gid % hd2;
+    uint nh_idx = gid / hd2;
+    uint t = nh_idx / num_heads;
+    ulong base = ulong(nh_idx) * head_dim;
+    ulong cbase = ulong(t) * head_dim;
+    float a = float(x[base + i]);
+    float b = float(x[base + hd2 + i]);
+    float ci = float(cosb[cbase + i]);
+    float si = float(sinb[cbase + i]);
+    float ch = float(cosb[cbase + hd2 + i]);
+    float sh = float(sinb[cbase + hd2 + i]);
+    x[base + i]       = bfloat(a * ci - b * si);
+    x[base + hd2 + i] = bfloat(b * ch + a * sh);
 }
 
 // Grouped-query repeat: in[nkv, block] -> out[nh, block], out[h] = in[h/nrep].
@@ -606,39 +652,60 @@ kernel void elementwise_add_scaled_f16(
 }
 
 kernel void layer_norm_f16(
-    device bfloat*       x       [[buffer(0)]],
+    device bfloat*     x       [[buffer(0)]],
     device bfloat*     gamma   [[buffer(1)]],
     device bfloat*     beta    [[buffer(2)]],
     constant uint&     dim     [[buffer(3)]],
     constant float&    eps     [[buffer(4)]],
     threadgroup float* scratch [[threadgroup(0)]],
-    uint   tid [[thread_position_in_threadgroup]],
-    uint   tpg [[threads_per_threadgroup]],
-    uint   gid [[threadgroup_position_in_grid]]
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
 ) {
-    uint row = gid;
-    uint row_off = row * dim;
-    float ls = 0.0;
-    float lss = 0.0;
-    for (uint i = tid; i < dim; i += tpg) {
-        float v = float(x[row_off + i]);
-        ls += v;
-        lss += v * v;
-    }
-    scratch[tid] = ls;
-    scratch[tpg + tid] = lss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-            scratch[tpg + tid] += scratch[tpg + tid + stride];
+    ulong row_off = ulong(gid) * dim;
+    if (dim <= 2048u && tpg == 256u) {
+        float vals[8];
+        float ls = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            float v = (i < dim) ? float(x[row_off + i]) : 0.0f;
+            vals[k] = v;
+            ls += v;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+        float lvar = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                float d = vals[k] - mean;
+                lvar += d * d;
+            }
+        }
+        float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+        float inv_std = rsqrt(var + eps);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                x[row_off + i] = bfloat((vals[k] - mean) * inv_std * float(gamma[i]) + float(beta[i]));
+            }
+        }
+        return;
     }
-    float mean = scratch[0] / float(dim);
-    float var  = scratch[tpg] / float(dim) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    float inv_std = 1.0 / sqrt(var + eps);
+    float ls = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) ls += float(x[row_off + i]);
+    float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+    float lvar = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float d = float(x[row_off + i]) - mean;
+        lvar += d * d;
+    }
+    float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+    float inv_std = rsqrt(var + eps);
     for (uint i = tid; i < dim; i += tpg) {
         float v = float(x[row_off + i]);
         x[row_off + i] = bfloat((v - mean) * inv_std * float(gamma[i]) + float(beta[i]));
@@ -648,55 +715,134 @@ kernel void layer_norm_f16(
 // Out-of-place LayerNorm. Reads from `src`, writes to `dst`. Saves the
 // `clone_data + in-place LN` two-step pattern in transformer blocks where
 // the input is needed both for LN and as a residual.
-//
-// `src` uses `device` (not `constant`) because the constant address space
-// has a per-binding size limit (~64KB on Apple Silicon). SDXL transformer
-// LN inputs reach ~10MB, far exceeding that — using `constant` would
-// silently produce wrong results. `gamma`/`beta` are tiny (per-channel)
-// so `constant` is fine and gives a small cache-locality win.
+// Register-caches up to 8 elements/thread when dim <= 2048 so `src` is read
+// once from global memory instead of three times.
 kernel void layer_norm_f16_out(
-    device   bfloat*     src     [[buffer(0)]],
-    device   bfloat*     dst     [[buffer(1)]],
+    device bfloat*     src     [[buffer(0)]],
+    device bfloat*     dst     [[buffer(1)]],
     device bfloat*     gamma   [[buffer(2)]],
     device bfloat*     beta    [[buffer(3)]],
     constant uint&     dim     [[buffer(4)]],
     constant float&    eps     [[buffer(5)]],
     threadgroup float* scratch [[threadgroup(0)]],
-    uint   tid [[thread_position_in_threadgroup]],
-    uint   tpg [[threads_per_threadgroup]],
-    uint   gid [[threadgroup_position_in_grid]]
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
 ) {
-    uint row = gid;
-    uint row_off = row * dim;
-    float ls = 0.0;
-    float lss = 0.0;
-    for (uint i = tid; i < dim; i += tpg) {
-        float v = float(src[row_off + i]);
-        ls += v;
-        lss += v * v;
-    }
-    scratch[tid] = ls;
-    scratch[tpg + tid] = lss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-            scratch[tpg + tid] += scratch[tpg + tid + stride];
+    ulong row_off = ulong(gid) * dim;
+    if (dim <= 2048u && tpg == 256u) {
+        float vals[8];
+        float ls = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            float v = (i < dim) ? float(src[row_off + i]) : 0.0f;
+            vals[k] = v;
+            ls += v;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+        float lvar = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                float d = vals[k] - mean;
+                lvar += d * d;
+            }
+        }
+        float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+        float inv_std = rsqrt(var + eps);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                dst[row_off + i] = bfloat((vals[k] - mean) * inv_std * float(gamma[i]) + float(beta[i]));
+            }
+        }
+        return;
     }
-    float mean = scratch[0] / float(dim);
-    float var  = scratch[tpg] / float(dim) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    float inv_std = 1.0 / sqrt(var + eps);
+    float ls = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) ls += float(src[row_off + i]);
+    float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+    float lvar = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float d = float(src[row_off + i]) - mean;
+        lvar += d * d;
+    }
+    float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+    float inv_std = rsqrt(var + eps);
     for (uint i = tid; i < dim; i += tpg) {
         float v = float(src[row_off + i]);
         dst[row_off + i] = bfloat((v - mean) * inv_std * float(gamma[i]) + float(beta[i]));
     }
 }
 
+kernel void layer_norm_h16_out(
+    device half*       src     [[buffer(0)]],
+    device half*       dst     [[buffer(1)]],
+    device half*       gamma   [[buffer(2)]],
+    device half*       beta    [[buffer(3)]],
+    constant uint&     dim     [[buffer(4)]],
+    constant float&    eps     [[buffer(5)]],
+    threadgroup float* scratch [[threadgroup(0)]],
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
+) {
+    ulong row_off = ulong(gid) * dim;
+    if (dim <= 2048u && tpg == 256u) {
+        float vals[8];
+        float ls = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            float v = (i < dim) ? float(src[row_off + i]) : 0.0f;
+            vals[k] = v;
+            ls += v;
+        }
+        float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+        float lvar = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                float d = vals[k] - mean;
+                lvar += d * d;
+            }
+        }
+        float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+        float inv_std = rsqrt(var + eps);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                dst[row_off + i] = half((vals[k] - mean) * inv_std * float(gamma[i]) + float(beta[i]));
+            }
+        }
+        return;
+    }
+    float ls = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) ls += float(src[row_off + i]);
+    float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+    float lvar = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float d = float(src[row_off + i]) - mean;
+        lvar += d * d;
+    }
+    float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+    float inv_std = rsqrt(var + eps);
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(src[row_off + i]);
+        dst[row_off + i] = half((v - mean) * inv_std * float(gamma[i]) + float(beta[i]));
+    }
+}
+
 kernel void groupnorm_f16(
-    device bfloat*       x          [[buffer(0)]],
+    device bfloat*     x          [[buffer(0)]],
     device bfloat*     gamma      [[buffer(1)]],
     device bfloat*     beta       [[buffer(2)]],
     constant uint&     group_size [[buffer(3)]],
@@ -705,51 +851,80 @@ kernel void groupnorm_f16(
     constant uint&     num_groups [[buffer(6)]],
     constant float&    eps        [[buffer(7)]],
     threadgroup float* scratch    [[threadgroup(0)]],
-    uint   tid [[thread_position_in_threadgroup]],
-    uint   tpg [[threads_per_threadgroup]],
-    uint   gid [[threadgroup_position_in_grid]]
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
 ) {
     uint group_idx = gid;
-    uint group_offset = group_idx * group_size;
-    float local_sum = 0.0;
-    float local_sum_sq = 0.0;
-    for (uint i = tid; i < group_size; i += tpg) {
-        float v = float(x[group_offset + i]);
-        local_sum += v;
-        local_sum_sq += v * v;
-    }
-    scratch[tid] = local_sum;
-    scratch[tpg + tid] = local_sum_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-            scratch[tpg + tid] += scratch[tpg + tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float mean = scratch[0] / float(group_size);
-    float var  = scratch[tpg] / float(group_size) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    float inv_std = 1.0 / sqrt(var + eps);
+    ulong group_offset = ulong(group_idx) * group_size;
     uint g = group_idx % num_groups;
+    if ((hw & 3u) == 0u) {
+        const device ushort* x_u16 = (const device ushort*)x;
+        uint hw4 = hw >> 2u;
+        float local_sum = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(x_u16 + c_off + (j4 << 2u)));
+                local_sum += (v.x + v.y) + (v.z + v.w);
+            }
+        }
+        float mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+        float local_var = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(x_u16 + c_off + (j4 << 2u)));
+                float4 d = v - mean;
+                local_var += dot(d, d);
+            }
+        }
+        float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+        float inv_std = rsqrt(var + eps);
+        for (uint ci = 0u; ci < cg; ++ci) {
+            uint ch = g * cg + ci;
+            float sc = inv_std * float(gamma[ch]);
+            float sh = float(beta[ch]) - mean * sc;
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                ulong idx = c_off + (j4 << 2u);
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(x_u16 + idx));
+                float4 r = v * sc + sh;
+                x[idx + 0u] = bfloat(r.x);
+                x[idx + 1u] = bfloat(r.y);
+                x[idx + 2u] = bfloat(r.z);
+                x[idx + 3u] = bfloat(r.w);
+            }
+        }
+        return;
+    }
+    float local_sum = 0.0f;
+    for (uint i = tid; i < group_size; i += tpg) local_sum += float(x[group_offset + i]);
+    float mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+    float local_var = 0.0f;
     for (uint i = tid; i < group_size; i += tpg) {
-        uint ci_in_group = i / hw;
-        uint channel_idx = g * cg + ci_in_group;
-        float v = float(x[group_offset + i]);
-        x[group_offset + i] = bfloat((v - mean) * inv_std * float(gamma[channel_idx]) + float(beta[channel_idx]));
+        float d = float(x[group_offset + i]) - mean;
+        local_var += d * d;
+    }
+    float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+    float inv_std = rsqrt(var + eps);
+    for (uint ci = 0u; ci < cg; ++ci) {
+        uint ch = g * cg + ci;
+        float sc = inv_std * float(gamma[ch]);
+        float sh = float(beta[ch]) - mean * sc;
+        ulong c_off = group_offset + ulong(ci) * hw;
+        for (uint j = tid; j < hw; j += tpg) {
+            x[c_off + j] = bfloat(float(x[c_off + j]) * sc + sh);
+        }
     }
 }
 
-// Out-of-place fused GroupNorm + SiLU. `src` and `dst` must be distinct
-// buffers — for in-place, use `groupnorm_silu_f16_inplace` instead.
-//
-// `src` uses `device` (not `constant`) because SDXL resnet inputs at
-// stage 1 are ~10MB (320ch × 128×128 fp16), far over the ~64KB constant
-// address space limit. `gamma`/`beta` are small enough for `constant`.
+// Out-of-place fused GroupNorm + SiLU.
 kernel void groupnorm_silu_f16_out(
-    device   bfloat*     src        [[buffer(0)]],
-    device   bfloat*     dst        [[buffer(1)]],
+    device bfloat*     src        [[buffer(0)]],
+    device bfloat*     dst        [[buffer(1)]],
     device bfloat*     gamma      [[buffer(2)]],
     device bfloat*     beta       [[buffer(3)]],
     constant uint&     group_size [[buffer(4)]],
@@ -758,50 +933,81 @@ kernel void groupnorm_silu_f16_out(
     constant uint&     num_groups [[buffer(7)]],
     constant float&    eps        [[buffer(8)]],
     threadgroup float* scratch    [[threadgroup(0)]],
-    uint   tid [[thread_position_in_threadgroup]],
-    uint   tpg [[threads_per_threadgroup]],
-    uint   gid [[threadgroup_position_in_grid]]
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
 ) {
     uint group_idx = gid;
-    uint group_offset = group_idx * group_size;
-    float local_sum = 0.0;
-    float local_sum_sq = 0.0;
-    for (uint i = tid; i < group_size; i += tpg) {
-        float v = float(src[group_offset + i]);
-        local_sum += v;
-        local_sum_sq += v * v;
-    }
-    scratch[tid] = local_sum;
-    scratch[tpg + tid] = local_sum_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-            scratch[tpg + tid] += scratch[tpg + tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float mean = scratch[0] / float(group_size);
-    float var  = scratch[tpg] / float(group_size) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    float inv_std = 1.0 / sqrt(var + eps);
+    ulong group_offset = ulong(group_idx) * group_size;
     uint g = group_idx % num_groups;
+    if ((hw & 3u) == 0u) {
+        const device ushort* src_u16 = (const device ushort*)src;
+        uint hw4 = hw >> 2u;
+        float local_sum = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(src_u16 + c_off + (j4 << 2u)));
+                local_sum += (v.x + v.y) + (v.z + v.w);
+            }
+        }
+        float mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+        float local_var = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(src_u16 + c_off + (j4 << 2u)));
+                float4 d = v - mean;
+                local_var += dot(d, d);
+            }
+        }
+        float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+        float inv_std = rsqrt(var + eps);
+        for (uint ci = 0u; ci < cg; ++ci) {
+            uint ch = g * cg + ci;
+            float sc = inv_std * float(gamma[ch]);
+            float sh = float(beta[ch]) - mean * sc;
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                ulong idx = c_off + (j4 << 2u);
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(src_u16 + idx));
+                float4 n = v * sc + sh;
+                float4 s = n / (1.0f + exp(-n));
+                dst[idx + 0u] = bfloat(s.x);
+                dst[idx + 1u] = bfloat(s.y);
+                dst[idx + 2u] = bfloat(s.z);
+                dst[idx + 3u] = bfloat(s.w);
+            }
+        }
+        return;
+    }
+    float local_sum = 0.0f;
+    for (uint i = tid; i < group_size; i += tpg) local_sum += float(src[group_offset + i]);
+    float mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+    float local_var = 0.0f;
     for (uint i = tid; i < group_size; i += tpg) {
-        uint ci_in_group = i / hw;
-        uint channel_idx = g * cg + ci_in_group;
-        float v = float(src[group_offset + i]);
-        float n = (v - mean) * inv_std * float(gamma[channel_idx]) + float(beta[channel_idx]);
-        // SiLU: x * sigmoid(x) = x / (1 + exp(-x))
-        float s = n / (1.0 + exp(-n));
-        dst[group_offset + i] = bfloat(s);
+        float d = float(src[group_offset + i]) - mean;
+        local_var += d * d;
+    }
+    float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+    float inv_std = rsqrt(var + eps);
+    for (uint ci = 0u; ci < cg; ++ci) {
+        uint ch = g * cg + ci;
+        float sc = inv_std * float(gamma[ch]);
+        float sh = float(beta[ch]) - mean * sc;
+        ulong c_off = group_offset + ulong(ci) * hw;
+        for (uint j = tid; j < hw; j += tpg) {
+            float n = float(src[c_off + j]) * sc + sh;
+            dst[c_off + j] = bfloat(n / (1.0f + exp(-n)));
+        }
     }
 }
 
-// In-place fused GroupNorm + SiLU. Single buffer; reads in the reduction
-// pass complete (via threadgroup barrier) before any writes happen, and
-// in the apply pass each thread reads-then-writes its own disjoint indices.
+// In-place fused GroupNorm + SiLU.
 kernel void groupnorm_silu_f16_inplace(
-    device   bfloat*     x          [[buffer(0)]],
+    device bfloat*     x          [[buffer(0)]],
     device bfloat*     gamma      [[buffer(1)]],
     device bfloat*     beta       [[buffer(2)]],
     constant uint&     group_size [[buffer(3)]],
@@ -810,42 +1016,75 @@ kernel void groupnorm_silu_f16_inplace(
     constant uint&     num_groups [[buffer(6)]],
     constant float&    eps        [[buffer(7)]],
     threadgroup float* scratch    [[threadgroup(0)]],
-    uint   tid [[thread_position_in_threadgroup]],
-    uint   tpg [[threads_per_threadgroup]],
-    uint   gid [[threadgroup_position_in_grid]]
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
 ) {
     uint group_idx = gid;
-    uint group_offset = group_idx * group_size;
-    float local_sum = 0.0;
-    float local_sum_sq = 0.0;
-    for (uint i = tid; i < group_size; i += tpg) {
-        float v = float(x[group_offset + i]);
-        local_sum += v;
-        local_sum_sq += v * v;
-    }
-    scratch[tid] = local_sum;
-    scratch[tpg + tid] = local_sum_sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-            scratch[tpg + tid] += scratch[tpg + tid + stride];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float mean = scratch[0] / float(group_size);
-    float var  = scratch[tpg] / float(group_size) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    float inv_std = 1.0 / sqrt(var + eps);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong group_offset = ulong(group_idx) * group_size;
     uint g = group_idx % num_groups;
+    if ((hw & 3u) == 0u) {
+        const device ushort* x_u16 = (const device ushort*)x;
+        uint hw4 = hw >> 2u;
+        float local_sum = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(x_u16 + c_off + (j4 << 2u)));
+                local_sum += (v.x + v.y) + (v.z + v.w);
+            }
+        }
+        float mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+        float local_var = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(x_u16 + c_off + (j4 << 2u)));
+                float4 d = v - mean;
+                local_var += dot(d, d);
+            }
+        }
+        float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+        float inv_std = rsqrt(var + eps);
+        for (uint ci = 0u; ci < cg; ++ci) {
+            uint ch = g * cg + ci;
+            float sc = inv_std * float(gamma[ch]);
+            float sh = float(beta[ch]) - mean * sc;
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                ulong idx = c_off + (j4 << 2u);
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(x_u16 + idx));
+                float4 n = v * sc + sh;
+                float4 s = n / (1.0f + exp(-n));
+                x[idx + 0u] = bfloat(s.x);
+                x[idx + 1u] = bfloat(s.y);
+                x[idx + 2u] = bfloat(s.z);
+                x[idx + 3u] = bfloat(s.w);
+            }
+        }
+        return;
+    }
+    float local_sum = 0.0f;
+    for (uint i = tid; i < group_size; i += tpg) local_sum += float(x[group_offset + i]);
+    float mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+    float local_var = 0.0f;
     for (uint i = tid; i < group_size; i += tpg) {
-        uint ci_in_group = i / hw;
-        uint channel_idx = g * cg + ci_in_group;
-        float v = float(x[group_offset + i]);
-        float n = (v - mean) * inv_std * float(gamma[channel_idx]) + float(beta[channel_idx]);
-        float s = n / (1.0 + exp(-n));
-        x[group_offset + i] = bfloat(s);
+        float d = float(x[group_offset + i]) - mean;
+        local_var += d * d;
+    }
+    float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+    float inv_std = rsqrt(var + eps);
+    for (uint ci = 0u; ci < cg; ++ci) {
+        uint ch = g * cg + ci;
+        float sc = inv_std * float(gamma[ch]);
+        float sh = float(beta[ch]) - mean * sc;
+        ulong c_off = group_offset + ulong(ci) * hw;
+        for (uint j = tid; j < hw; j += tpg) {
+            float n = float(x[c_off + j]) * sc + sh;
+            x[c_off + j] = bfloat(n / (1.0f + exp(-n)));
+        }
     }
 }
 
@@ -1820,6 +2059,626 @@ kernel void NAME(                                                    \
         Q, K, V, O, L_q, L_kv, L_valid, scale, smem, tid, sgid, gid);\
 }
 
+// Next-gen Apple7 FlashAttention (half8x8 MMA, float32 accumulation, ZERO
+// spill arena, 12 KB smem at D=128). Supports BOTH bfloat and half I/O,
+// arbitrary ragged L_q / L_kv / L_valid >= 1, native GQA (n_q_heads / n_kv_heads),
+// and built-in full / causal / hybrid-prefix-causal masking with early KV exit.
+template<typename InT, uint D>
+void flash_attention_fast_impl(
+    const device InT* Q,
+    const device InT* K,
+    const device InT* V,
+    device InT*       O,
+    uint L_q, uint L_kv, float scale_log2, uint L_valid,
+    uint n_q_heads, uint n_kv_heads, uint mask_mode, uint prefix_len,
+    threadgroup float* smem,
+    uint tid, uint sgid, uint gid)
+{
+    constexpr uint NDK = D / 8u;
+    constexpr uint BMR = 32u;
+    constexpr uint BNR = 16u;
+    constexpr uint NS  = 2u;
+
+    const uint n_qb = (L_q + BMR - 1u) / BMR;
+    const uint nh   = gid / n_qb;
+    const uint qb   = gid % n_qb;
+    const uint q0   = qb * BMR;
+    const uint batch_idx = nh / n_q_heads;
+    const uint qh_idx    = nh % n_q_heads;
+    const uint nrep      = n_q_heads / n_kv_heads;
+    const uint nh_kv     = batch_idx * n_kv_heads + (qh_idx / nrep);
+
+    const ulong q_base  = ulong(nh)    * L_q  * D;
+    const ulong kv_base = ulong(nh_kv) * L_kv * D;
+    const uint r0 = sgid * 8u;
+
+    const uint lane = tid & 31u;
+    const uint qid  = lane >> 2u;
+    const uint frow = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fcol = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    const uint gq_lane = q0 + r0 + frow;
+
+    threadgroup half* qtile  = (threadgroup half*)smem;
+    threadgroup half* kvtile = qtile + BMR * D;
+
+    for (uint i = tid * 4u; i < BMR * D; i += 512u) {
+        uint r = i / D, c = i % D;
+        uint gq = q0 + r;
+        *(threadgroup half4*)(qtile + i) =
+            (gq < L_q) ? load_as_half4(Q + q_base + ulong(gq) * D + c) : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 o_frag[NDK];
+    #pragma unroll
+    for (uint dk = 0; dk < NDK; ++dk) {
+        o_frag[dk] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    uint kv_end = L_valid;
+    if (mask_mode == 1u) {
+        kv_end = min(L_valid, q0 + BMR);
+    } else if (mask_mode == 2u && (q0 + BMR) <= prefix_len) {
+        kv_end = min(L_valid, q0 + BMR);
+    }
+
+    for (uint kv0 = 0; kv0 < kv_end; kv0 += BNR) {
+        for (uint i = tid * 4u; i < BNR * D; i += 512u) {
+            uint r = i / D, c = i % D;
+            uint gk = kv0 + r;
+            *(threadgroup half4*)(kvtile + i) =
+                (gk < L_valid) ? load_as_half4(K + kv_base + ulong(gk) * D + c) : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s_frag[NS];
+        s_frag[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        s_frag[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            simdgroup_half8x8 qf, kf0, kf1;
+            simdgroup_load(qf, qtile + r0 * D + dk * 8u, D);
+            simdgroup_load(kf0, kvtile + 0u * D + dk * 8u, D, ulong2(0, 0), true);
+            simdgroup_load(kf1, kvtile + 8u * D + dk * 8u, D, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s_frag[0], qf, kf0, s_frag[0]);
+            simdgroup_multiply_accumulate(s_frag[1], qf, kf1, s_frag[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid * 4u; i < BNR * D; i += 512u) {
+            uint r = i / D, c = i % D;
+            uint gk = kv0 + r;
+            *(threadgroup half4*)(kvtile + i) =
+                (gk < L_valid) ? load_as_half4(V + kv_base + ulong(gk) * D + c) : half4(0.0h);
+        }
+
+        float m_loc = m_run;
+        #pragma unroll
+        for (uint j = 0; j < NS; ++j) {
+            const uint gc = kv0 + j * 8u + fcol;
+            const bool v0 = (gc < L_valid) && (mask_mode == 0u || (mask_mode == 1u ? (gc <= gq_lane) : (gq_lane >= prefix_len || gc <= gq_lane)));
+            const bool v1 = (gc + 1u < L_valid) && (mask_mode == 0u || (mask_mode == 1u ? (gc + 1u <= gq_lane) : (gq_lane >= prefix_len || gc + 1u <= gq_lane)));
+            if (v0) m_loc = max(m_loc, s_frag[j].thread_elements()[0] * scale_log2);
+            if (v1) m_loc = max(m_loc, s_frag[j].thread_elements()[1] * scale_log2);
+        }
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 8u));
+        const float factor = (m_run == -INFINITY) ? 0.0f : exp2(m_run - m_loc);
+
+        simdgroup_half8x8 pf[NS];
+        float lsum = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < NS; ++j) {
+            const uint gc = kv0 + j * 8u + fcol;
+            const bool v0 = (gc < L_valid) && (mask_mode == 0u || (mask_mode == 1u ? (gc <= gq_lane) : (gq_lane >= prefix_len || gc <= gq_lane)));
+            const bool v1 = (gc + 1u < L_valid) && (mask_mode == 0u || (mask_mode == 1u ? (gc + 1u <= gq_lane) : (gq_lane >= prefix_len || gc + 1u <= gq_lane)));
+            const float p0 = v0 ? exp2(s_frag[j].thread_elements()[0] * scale_log2 - m_loc) : 0.0f;
+            const float p1 = v1 ? exp2(s_frag[j].thread_elements()[1] * scale_log2 - m_loc) : 0.0f;
+            pf[j].thread_elements()[0] = half(p0);
+            pf[j].thread_elements()[1] = half(p1);
+            lsum += p0 + p1;
+        }
+        lsum += simd_shuffle_xor(lsum, 1u);
+        lsum += simd_shuffle_xor(lsum, 8u);
+        m_run = m_loc;
+        l_run = l_run * factor + lsum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            o_frag[dk].thread_elements()[0] *= factor;
+            o_frag[dk].thread_elements()[1] *= factor;
+            simdgroup_half8x8 vf0, vf1;
+            simdgroup_load(vf0, kvtile + 0u * D + dk * 8u, D);
+            simdgroup_load(vf1, kvtile + 8u * D + dk * 8u, D);
+            simdgroup_multiply_accumulate(o_frag[dk], pf[0], vf0, o_frag[dk]);
+            simdgroup_multiply_accumulate(o_frag[dk], pf[1], vf1, o_frag[dk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    if (gq_lane < L_q) {
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            const uint gc = dk * 8u + fcol;
+            O[q_base + ulong(gq_lane) * D + gc]      = InT(o_frag[dk].thread_elements()[0] * inv_l);
+            O[q_base + ulong(gq_lane) * D + gc + 1u] = InT(o_frag[dk].thread_elements()[1] * inv_l);
+        }
+    }
+}
+
+#define FA_FAST_KERNEL(NAME, T, DVAL)                                    \
+kernel void NAME(                                                        \
+    const device T* Q        [[buffer(0)]],                              \
+    const device T* K        [[buffer(1)]],                              \
+    const device T* V        [[buffer(2)]],                              \
+    device T*       O        [[buffer(3)]],                              \
+    constant uint&  L_q      [[buffer(4)]],                              \
+    constant uint&  L_kv     [[buffer(5)]],                              \
+    constant float& sc_log2  [[buffer(6)]],                              \
+    constant uint&  L_valid  [[buffer(7)]],                              \
+    constant uint&  n_qh     [[buffer(8)]],                              \
+    constant uint&  n_kvh    [[buffer(9)]],                              \
+    constant uint&  mask_m   [[buffer(10)]],                             \
+    constant uint&  pref_len [[buffer(11)]],                             \
+    threadgroup float* smem  [[threadgroup(0)]],                         \
+    uint tid  [[thread_position_in_threadgroup]],                        \
+    uint sgid [[simdgroup_index_in_threadgroup]],                        \
+    uint gid  [[threadgroup_position_in_grid]]                           \
+) {                                                                      \
+    flash_attention_fast_impl<T, DVAL>(                                  \
+        Q, K, V, O, L_q, L_kv, sc_log2, L_valid,                         \
+        n_qh, n_kvh, mask_m, pref_len, smem, tid, sgid, gid);            \
+}
+
+FA_FAST_KERNEL(flash_attention_fast_bf16_d32,  bfloat, 32)
+FA_FAST_KERNEL(flash_attention_fast_bf16_d64,  bfloat, 64)
+FA_FAST_KERNEL(flash_attention_fast_bf16_d96,  bfloat, 96)
+FA_FAST_KERNEL(flash_attention_fast_bf16_d128, bfloat, 128)
+FA_FAST_KERNEL(flash_attention_fast_h16_d32,   half,   32)
+FA_FAST_KERNEL(flash_attention_fast_h16_d64,   half,   64)
+FA_FAST_KERNEL(flash_attention_fast_h16_d96,   half,   96)
+FA_FAST_KERNEL(flash_attention_fast_h16_d128,  half,   128)
+
+// Zero-permute strided D=64 FlashAttention (half8x8 MMA -> f32 accum).
+// Reads Q/K/V and writes O directly using arbitrary row/head/batch strides
+// (e.g., fused [N, L, 3*H*D] QKV for self-attn, or [N, L_q, H*D] Q + [N, H, L_kv, D]
+// cached K/V for cross-attn), eliminating all 420 attention permutes/step in SDXL.
+// Separate bank-conflict-free ktile & vtile (LD=72, 9 KB total smem) cut
+// threadgroup barriers per KV tile from 4 down to 2.
+struct StridedFaParams {
+    uint  L_q;
+    uint  L_kv;
+    float scale_log2;
+    uint  n_heads;
+    uint  q_row_s;
+    uint  q_head_s;
+    uint  q_batch_s;
+    uint  k_row_s;
+    uint  k_head_s;
+    uint  k_batch_s;
+    uint  v_row_s;
+    uint  v_head_s;
+    uint  v_batch_s;
+    uint  o_row_s;
+    uint  o_head_s;
+    uint  o_batch_s;
+};
+
+template<typename InT>
+void flash_attention_strided_d64_impl(
+    const device InT* Q,
+    const device InT* K,
+    const device InT* V,
+    device InT*       O,
+    constant StridedFaParams& p,
+    threadgroup half* smem,
+    uint tid, uint sgid, uint gid
+) {
+    constexpr uint D   = 64u;
+    constexpr uint NDK = 8u;
+    constexpr uint BMR = 32u;
+    constexpr uint BNR = 16u;
+    constexpr uint NS  = 2u;
+    constexpr uint LD  = 72u; // 64 + 8 padding: 16-byte aligned rows, zero bank conflicts
+
+    threadgroup half* qtile = smem;
+    threadgroup half* ktile = qtile + BMR * LD;
+    threadgroup half* vtile = ktile + BNR * LD;
+
+    const uint L_q = p.L_q;
+    const uint L_kv = p.L_kv;
+    const float scale_log2 = p.scale_log2;
+    const uint n_qb = (L_q + BMR - 1u) / BMR;
+    const uint nh   = gid / n_qb;
+    const uint qb   = gid % n_qb;
+    const uint q0   = qb * BMR;
+    const uint batch_idx = nh / p.n_heads;
+    const uint qh_idx    = nh % p.n_heads;
+
+    const ulong q_base = ulong(batch_idx) * p.q_batch_s + ulong(qh_idx) * p.q_head_s;
+    const ulong k_base = ulong(batch_idx) * p.k_batch_s + ulong(qh_idx) * p.k_head_s;
+    const ulong v_base = ulong(batch_idx) * p.v_batch_s + ulong(qh_idx) * p.v_head_s;
+    const ulong o_base = ulong(batch_idx) * p.o_batch_s + ulong(qh_idx) * p.o_head_s;
+    const uint r0 = sgid * 8u;
+
+    const uint lane = tid & 31u;
+    const uint qid  = lane >> 2u;
+    const uint frow = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fcol = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    const uint gq_lane = q0 + r0 + frow;
+
+    #pragma unroll
+    for (uint i = tid * 4u; i < BMR * D; i += 512u) {
+        uint r = i >> 6u;
+        uint c = i & 63u;
+        uint gq = q0 + r;
+        *(threadgroup half4*)(qtile + r * LD + c) =
+            (gq < L_q) ? load_as_half4(Q + q_base + ulong(gq) * p.q_row_s + c) : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 o_frag[NDK];
+    #pragma unroll
+    for (uint dk = 0; dk < NDK; ++dk) {
+        o_frag[dk] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    for (uint kv0 = 0; kv0 < L_kv; kv0 += BNR) {
+        #pragma unroll
+        for (uint i = tid * 4u; i < BNR * D; i += 512u) {
+            uint r = i >> 6u;
+            uint c = i & 63u;
+            uint gk = kv0 + r;
+            bool ok = gk < L_kv;
+            *(threadgroup half4*)(ktile + r * LD + c) =
+                ok ? load_as_half4(K + k_base + ulong(gk) * p.k_row_s + c) : half4(0.0h);
+            *(threadgroup half4*)(vtile + r * LD + c) =
+                ok ? load_as_half4(V + v_base + ulong(gk) * p.v_row_s + c) : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s_frag[NS];
+        s_frag[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        s_frag[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            simdgroup_half8x8 qf, kf0, kf1;
+            simdgroup_load(qf,  qtile + r0 * LD + dk * 8u, LD);
+            simdgroup_load(kf0, ktile + 0u * LD + dk * 8u, LD, ulong2(0, 0), true);
+            simdgroup_load(kf1, ktile + 8u * LD + dk * 8u, LD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s_frag[0], qf, kf0, s_frag[0]);
+            simdgroup_multiply_accumulate(s_frag[1], qf, kf1, s_frag[1]);
+        }
+
+        const bool full_kv = (kv0 + BNR <= L_kv);
+        float m_loc = m_run;
+        if (full_kv) {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                m_loc = max(m_loc, s_frag[j].thread_elements()[0] * scale_log2);
+                m_loc = max(m_loc, s_frag[j].thread_elements()[1] * scale_log2);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                const uint gc = kv0 + j * 8u + fcol;
+                if (gc < L_kv)      m_loc = max(m_loc, s_frag[j].thread_elements()[0] * scale_log2);
+                if (gc + 1u < L_kv) m_loc = max(m_loc, s_frag[j].thread_elements()[1] * scale_log2);
+            }
+        }
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 8u));
+        const float factor = (m_run == -INFINITY) ? 0.0f : exp2(m_run - m_loc);
+
+        simdgroup_half8x8 pf[NS];
+        float lsum = 0.0f;
+        if (full_kv) {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                const float p0 = exp2(s_frag[j].thread_elements()[0] * scale_log2 - m_loc);
+                const float p1 = exp2(s_frag[j].thread_elements()[1] * scale_log2 - m_loc);
+                pf[j].thread_elements()[0] = half(p0);
+                pf[j].thread_elements()[1] = half(p1);
+                lsum += p0 + p1;
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                const uint gc = kv0 + j * 8u + fcol;
+                const float p0 = (gc < L_kv)      ? exp2(s_frag[j].thread_elements()[0] * scale_log2 - m_loc) : 0.0f;
+                const float p1 = (gc + 1u < L_kv) ? exp2(s_frag[j].thread_elements()[1] * scale_log2 - m_loc) : 0.0f;
+                pf[j].thread_elements()[0] = half(p0);
+                pf[j].thread_elements()[1] = half(p1);
+                lsum += p0 + p1;
+            }
+        }
+        lsum += simd_shuffle_xor(lsum, 1u);
+        lsum += simd_shuffle_xor(lsum, 8u);
+        m_run = m_loc;
+        l_run = l_run * factor + lsum;
+
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            o_frag[dk].thread_elements()[0] *= factor;
+            o_frag[dk].thread_elements()[1] *= factor;
+            simdgroup_half8x8 vf0, vf1;
+            simdgroup_load(vf0, vtile + 0u * LD + dk * 8u, LD);
+            simdgroup_load(vf1, vtile + 8u * LD + dk * 8u, LD);
+            simdgroup_multiply_accumulate(o_frag[dk], pf[0], vf0, o_frag[dk]);
+            simdgroup_multiply_accumulate(o_frag[dk], pf[1], vf1, o_frag[dk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    if (gq_lane < L_q) {
+        const ulong o_row_off = o_base + ulong(gq_lane) * p.o_row_s;
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            const uint gc = dk * 8u + fcol;
+            O[o_row_off + gc]      = InT(o_frag[dk].thread_elements()[0] * inv_l);
+            O[o_row_off + gc + 1u] = InT(o_frag[dk].thread_elements()[1] * inv_l);
+        }
+    }
+}
+
+kernel void flash_attention_strided_bf16_d64(
+    const device bfloat*      Q [[buffer(0)]],
+    const device bfloat*      K [[buffer(1)]],
+    const device bfloat*      V [[buffer(2)]],
+    device bfloat*            O [[buffer(3)]],
+    constant StridedFaParams& p [[buffer(4)]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint gid  [[threadgroup_position_in_grid]]
+) {
+    threadgroup half4 smem_raw[1152u]; // (32 + 16 + 16) * 72 halves = 9,216 bytes
+    flash_attention_strided_d64_impl<bfloat>(Q, K, V, O, p, (threadgroup half*)smem_raw, tid, sgid, gid);
+}
+
+kernel void flash_attention_strided_h16_d64(
+    const device half*        Q [[buffer(0)]],
+    const device half*        K [[buffer(1)]],
+    const device half*        V [[buffer(2)]],
+    device half*              O [[buffer(3)]],
+    constant StridedFaParams& p [[buffer(4)]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint gid  [[threadgroup_position_in_grid]]
+) {
+    threadgroup half4 smem_raw[1152u];
+    flash_attention_strided_d64_impl<half>(Q, K, V, O, p, (threadgroup half*)smem_raw, tid, sgid, gid);
+}
+
+// Tiled MMA FlashAttention for D=512 (SDXL / SD 1.5 VAE mid_attn).
+// Uses simdgroup_float8x8 MMA throughout so large VAE activations never
+// overflow fp16. BM=16 queries, BN=64 keys/tile, 8 simdgroups (256 threads),
+// 20.6 KB threadgroup memory (Q+K aliased with V slice).
+kernel void flash_attention_d512_bf16(
+    const device bfloat* Q          [[buffer(0)]],
+    const device bfloat* K          [[buffer(1)]],
+    const device bfloat* V          [[buffer(2)]],
+    device bfloat*       O          [[buffer(3)]],
+    constant uint&       L_q        [[buffer(4)]],
+    constant uint&       L_kv       [[buffer(5)]],
+    constant float&      scale_log2 [[buffer(6)]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint gid  [[threadgroup_position_in_grid]]
+) {
+    constexpr uint D   = 512u;
+    constexpr uint BM  = 16u;
+    constexpr uint BN  = 64u;
+    constexpr uint KD  = 32u;
+    constexpr uint LDQ = 36u;
+    constexpr uint LDS = 68u;
+    constexpr uint LDV = 516u;
+
+    if (L_kv == 0u) return;
+
+    threadgroup float4 union_raw[1032u]; // max(16*36 + 64*36 = 2880, 8*516 = 4128) floats, 16-byte aligned
+    threadgroup float S_tile[BM * LDS];  // 16 * 68 = 1088
+    threadgroup float m_row[BM];
+    threadgroup float l_row[BM];
+    threadgroup float f_row[BM];
+
+    threadgroup float* union_buf = (threadgroup float*)union_raw;
+    threadgroup float* Q_buf = union_buf;
+    threadgroup float* K_buf = union_buf + BM * LDQ; // offset 576 floats (16-byte aligned)
+    threadgroup float* V_buf = union_buf;
+
+    const uint n_qb = (L_q + BM - 1u) / BM;
+    const uint nh   = gid / n_qb;
+    const uint qb   = gid % n_qb;
+    const uint q0   = qb * BM;
+
+    const ulong q_base  = ulong(nh) * L_q  * D;
+    const ulong kv_base = ulong(nh) * L_kv * D;
+    const device ushort* Q_u16 = (const device ushort*)Q;
+    const device ushort* K_u16 = (const device ushort*)K;
+    const device ushort* V_u16 = (const device ushort*)V;
+
+    const uint lane = tid & 31u;
+    const uint qid  = lane >> 2u;
+    const uint frow = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fcol = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+
+    // Output partitioning: each simdgroup owns all 16 query rows and 64 output dims.
+    const uint d_off = sgid * 64u;
+    // Score partitioning: 8 simdgroups cover 16x64 as 2 row-blocks x 4 col-blocks (8x16 each).
+    const uint sr = (sgid >> 2u) * 8u;
+    const uint sc = (sgid & 3u) * 16u;
+
+    simdgroup_float8x8 o_frag[2][8];
+    #pragma unroll
+    for (uint r = 0; r < 2u; ++r) {
+        #pragma unroll
+        for (uint dk = 0; dk < 8u; ++dk) {
+            o_frag[r][dk] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    if (tid < BM) {
+        m_row[tid] = -INFINITY;
+        l_row[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint qr_load = tid >> 3u;         // 0..15 for tid < 128
+    const uint qc_load = (tid & 7u) << 2u;  // 0, 4, ..., 28
+    const uint kr_load = tid >> 3u;         // 0..31 for tid < 256
+    const uint kc_load = (tid & 7u) << 2u;  // 0, 4, ..., 28
+    const uint vr_sub  = tid >> 7u;         // 0 or 1
+    const uint vc_load = (tid & 127u) << 2u;// 0, 4, ..., 508
+
+    for (uint kv0 = 0; kv0 < L_kv; kv0 += BN) {
+        // Phase A: S[16, 64] = Q[16, 512] @ K[64, 512]^T in chunks of KD=32.
+        simdgroup_float8x8 s_acc[2];
+        s_acc[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        s_acc[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint d0 = 0; d0 < D; d0 += KD) {
+            if (tid < 128u) {
+                uint gq = q0 + qr_load;
+                *(threadgroup float4*)(Q_buf + qr_load * LDQ + qc_load) = (gq < L_q)
+                    ? bf16x4_to_f32x4(*(const device ushort4*)(Q_u16 + q_base + ulong(gq) * D + d0 + qc_load))
+                    : float4(0.0f);
+            }
+            uint gk0 = kv0 + kr_load;
+            uint gk1 = kv0 + kr_load + 32u;
+            *(threadgroup float4*)(K_buf + kr_load * LDQ + kc_load) = (gk0 < L_kv)
+                ? bf16x4_to_f32x4(*(const device ushort4*)(K_u16 + kv_base + ulong(gk0) * D + d0 + kc_load))
+                : float4(0.0f);
+            *(threadgroup float4*)(K_buf + (kr_load + 32u) * LDQ + kc_load) = (gk1 < L_kv)
+                ? bf16x4_to_f32x4(*(const device ushort4*)(K_u16 + kv_base + ulong(gk1) * D + d0 + kc_load))
+                : float4(0.0f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < KD; kk += 8u) {
+                simdgroup_float8x8 qf, kf0, kf1;
+                simdgroup_load(qf,  Q_buf + sr * LDQ + kk, LDQ);
+                simdgroup_load(kf0, K_buf + (sc + 0u) * LDQ + kk, LDQ, ulong2(0, 0), true);
+                simdgroup_load(kf1, K_buf + (sc + 8u) * LDQ + kk, LDQ, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_acc[0], qf, kf0, s_acc[0]);
+                simdgroup_multiply_accumulate(s_acc[1], qf, kf1, s_acc[1]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(s_acc[0], S_tile + sr * LDS + sc + 0u, LDS);
+        simdgroup_store(s_acc[1], S_tile + sr * LDS + sc + 8u, LDS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase B: All-threads online softmax (16 rows x 16 lanes/row).
+        {
+            const uint s_row = tid >> 4u;
+            const uint rlane = tid & 15u;
+            const uint j0    = rlane * 4u;
+            threadgroup float* rowp = S_tile + s_row * LDS;
+            float m_old = m_row[s_row];
+            float m_loc = m_old;
+            float sv[4];
+            #pragma unroll
+            for (uint u = 0; u < 4u; ++u) {
+                float v = rowp[j0 + u] * scale_log2;
+                sv[u] = v;
+                if (kv0 + j0 + u < L_kv) m_loc = max(m_loc, v);
+            }
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 4u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 8u));
+            const float m_new = m_loc;
+            const float factor = (m_old == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+            float lsum = 0.0f;
+            #pragma unroll
+            for (uint u = 0; u < 4u; ++u) {
+                float pv = (kv0 + j0 + u < L_kv) ? exp2(sv[u] - m_new) : 0.0f;
+                rowp[j0 + u] = pv;
+                lsum += pv;
+            }
+            lsum += simd_shuffle_xor(lsum, 1u);
+            lsum += simd_shuffle_xor(lsum, 2u);
+            lsum += simd_shuffle_xor(lsum, 4u);
+            lsum += simd_shuffle_xor(lsum, 8u);
+            if (rlane == 0u) {
+                m_row[s_row] = m_new;
+                l_row[s_row] = l_row[s_row] * factor + lsum;
+                f_row[s_row] = factor;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase C: Rescale o_frag and accumulate P[16, 64] @ V[64, 512] in 8-row V slices.
+        const float fac0 = f_row[0u + frow];
+        const float fac1 = f_row[8u + frow];
+        #pragma unroll
+        for (uint dk = 0; dk < 8u; ++dk) {
+            o_frag[0][dk].thread_elements()[0] *= fac0;
+            o_frag[0][dk].thread_elements()[1] *= fac0;
+            o_frag[1][dk].thread_elements()[0] *= fac1;
+            o_frag[1][dk].thread_elements()[1] *= fac1;
+        }
+
+        for (uint j = 0; j < BN; j += 8u) {
+            #pragma unroll
+            for (uint rb = 0; rb < 8u; rb += 2u) {
+                uint vr = rb + vr_sub;
+                uint gk = kv0 + j + vr;
+                *(threadgroup float4*)(V_buf + vr * LDV + vc_load) = (gk < L_kv)
+                    ? bf16x4_to_f32x4(*(const device ushort4*)(V_u16 + kv_base + ulong(gk) * D + vc_load))
+                    : float4(0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 pf0, pf1;
+            simdgroup_load(pf0, S_tile + 0u * LDS + j, LDS);
+            simdgroup_load(pf1, S_tile + 8u * LDS + j, LDS);
+            #pragma unroll
+            for (uint dk = 0; dk < 8u; ++dk) {
+                simdgroup_float8x8 vf;
+                simdgroup_load(vf, V_buf + d_off + dk * 8u, LDV);
+                simdgroup_multiply_accumulate(o_frag[0][dk], pf0, vf, o_frag[0][dk]);
+                simdgroup_multiply_accumulate(o_frag[1][dk], pf1, vf, o_frag[1][dk]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Phase D: Normalize and store O directly from fragments.
+    const float inv0 = (l_row[0u + frow] > 0.0f) ? (1.0f / l_row[0u + frow]) : 0.0f;
+    const float inv1 = (l_row[8u + frow] > 0.0f) ? (1.0f / l_row[8u + frow]) : 0.0f;
+    const uint gq0 = q0 + 0u + frow;
+    const uint gq1 = q0 + 8u + frow;
+    if (gq0 < L_q) {
+        const ulong row_off = q_base + ulong(gq0) * D;
+        #pragma unroll
+        for (uint dk = 0; dk < 8u; ++dk) {
+            uint gc = d_off + dk * 8u + fcol;
+            O[row_off + gc]      = bfloat(o_frag[0][dk].thread_elements()[0] * inv0);
+            O[row_off + gc + 1u] = bfloat(o_frag[0][dk].thread_elements()[1] * inv0);
+        }
+    }
+    if (gq1 < L_q) {
+        const ulong row_off = q_base + ulong(gq1) * D;
+        #pragma unroll
+        for (uint dk = 0; dk < 8u; ++dk) {
+            uint gc = d_off + dk * 8u + fcol;
+            O[row_off + gc]      = bfloat(o_frag[1][dk].thread_elements()[0] * inv1);
+            O[row_off + gc + 1u] = bfloat(o_frag[1][dk].thread_elements()[1] * inv1);
+        }
+    }
+}
+
 FA_REG_KERNEL(flash_attention_reg_d96,  96)
 FA_REG_KERNEL(flash_attention_reg_d128, 128)
 
@@ -2056,27 +2915,21 @@ kernel void pad_end_1_f16(
 }
 
 kernel void nearest_upsample_2x_f16(
-    device bfloat*     input  [[buffer(0)]],
-    device bfloat*       output [[buffer(1)]],
-    constant uint&     c      [[buffer(2)]],
-    constant uint&     h      [[buffer(3)]],
-    constant uint&     w      [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]
+    const device ushort* input  [[buffer(0)]],
+    device ushort*       output [[buffer(1)]],
+    constant uint&       h      [[buffer(2)]],
+    constant uint&       w      [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
 ) {
-    uint w_up  = w * 2u;
-    uint h_up  = h * 2u;
-    uint hw_up = h_up * w_up;
-    uint chw_up = c * hw_up;
-    uint ni = gid / chw_up;
-    uint pos_in_n = gid % chw_up;
-    uint ci = pos_in_n / hw_up;
-    uint pos_in_c = pos_in_n % hw_up;
-    uint hi_up = pos_in_c / w_up;
-    uint wi_up = pos_in_c % w_up;
-    uint hi_in = hi_up / 2u;
-    uint wi_in = wi_up / 2u;
-    uint in_idx = ni * c * h * w + ci * h * w + hi_in * w + wi_in;
-    output[gid] = input[in_idx];
+    if (gid.x >= w || gid.y >= h) return;
+    uint nc = gid.z;
+    uint hi = gid.y;
+    uint wi = gid.x;
+    ushort v = input[(ulong(nc) * h + hi) * w + wi];
+    uint w2 = w * 2u;
+    ulong out_base = (ulong(nc) * (h * 2u) + (hi * 2u)) * w2 + (wi * 2u);
+    *(device ushort2*)(output + out_base)      = ushort2(v, v);
+    *(device ushort2*)(output + out_base + w2) = ushort2(v, v);
 }
 
 // Per-batch per-channel bias add: x[n, c, hw] += bias[n, c]. Used by
@@ -2277,71 +3130,38 @@ kernel void flash_attention_causal(
     threadgroup float*  smem    [[threadgroup(0)]],
     uint                tid     [[thread_position_in_threadgroup]],
     uint                tpg     [[threads_per_threadgroup]],
+    uint                lane    [[thread_index_in_simdgroup]],
+    uint                sg      [[simdgroup_index_in_threadgroup]],
     uint                gid     [[threadgroup_position_in_grid]]
 ) {
     uint nh = gid / L_q;
     uint lq = gid % L_q;
-    uint q_base = (nh * L_q + lq) * D;
-    uint kv_nh_base = nh * L_kv * D;
+    ulong q_base = ulong(nh * L_q + lq) * D;
+    ulong kv_nh_base = ulong(nh) * L_kv * D;
 
-    threadgroup float* k_row  = smem;
-    threadgroup float* v_row  = smem + tpg;
-    threadgroup float* reduce = smem + 2u * tpg;
+    threadgroup float* reduce = smem;
 
-    float q_d = (tid < D) ? Q[q_base + tid] * scale : 0.0;
-    float o_d = 0.0;
+    float q_d = (tid < D) ? Q[q_base + tid] * scale : 0.0f;
+    float o_d = 0.0f;
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
 
-    threadgroup float m_tg;
-    threadgroup float l_tg;
-    if (tid == 0) {
-        m_tg = -INFINITY;
-        l_tg = 0.0;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint lk_end = min(L_kv, lq + 1u);
+    for (uint lk = 0; lk < lk_end; ++lk) {
+        float k_d = (tid < D) ? K[kv_nh_base + ulong(lk) * D + tid] : 0.0f;
+        float v_d = (tid < D) ? V[kv_nh_base + ulong(lk) * D + tid] : 0.0f;
+        float s = tg_reduce_sum(q_d * k_d, reduce, lane, sg, tpg);
 
-    for (uint lk = 0; lk < L_kv; ++lk) {
-        if (tid < D) {
-            k_row[tid] = K[kv_nh_base + lk * D + tid];
-            v_row[tid] = V[kv_nh_base + lk * D + tid];
-        } else {
-            k_row[tid] = 0.0;
-            v_row[tid] = 0.0;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        reduce[tid] = q_d * k_row[tid];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-            if (tid < stride) reduce[tid] += reduce[tid + stride];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float s = (lk > lq) ? -INFINITY : reduce[0];
-
-        float m_old = m_tg;
-        float m_new = max(m_old, s);
-        float factor = exp(m_old - m_new);
-        float p      = exp(s - m_new);
-
-        if (tid < D) {
-            o_d = o_d * factor + p * v_row[tid];
-        }
-        // Every thread read m_tg above and thread 0 overwrites it below. With
-        // tpg up to 128 (four simdgroups) those do not run in lockstep, so
-        // without this barrier thread 0 can clobber m_tg before another
-        // simdgroup has read it — a rare, data-dependent wrong answer.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            l_tg = l_tg * factor + p;
-            m_tg = m_new;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m_new = max(m_run, s);
+        float factor = (m_run == -INFINITY) ? 0.0f : exp(m_run - m_new);
+        float p = exp(s - m_new);
+        o_d = o_d * factor + p * v_d;
+        l_run = l_run * factor + p;
+        m_run = m_new;
     }
 
     if (tid < D) {
-        // l_tg may be 0 if every K position was masked (lq == 0 path is
-        // fine because lk=0 satisfies lk <= lq). Guard against division
-        // by zero defensively.
-        O[q_base + tid] = (l_tg > 0.0) ? (o_d / l_tg) : 0.0;
+        O[q_base + tid] = (l_run > 0.0f) ? (o_d / l_run) : 0.0f;
     }
 }
 
@@ -2471,29 +3291,28 @@ kernel void gelu_erf_f16(
     x[gid] = bfloat(0.5f * v * (1.0f + erf));
 }
 
-// Interleaved-pair RoPE (Flux convention): rotates pairs (2k, 2k+1) using
-// cos/sin indexed at 2k (build_rope_2d duplicates cos[2k]==cos[2k+1]). This
-// differs from `rope_apply_f16` which uses the cat-half (NeoX) pairing.
+// Interleaved-pair RoPE (Flux convention): rotates pairs (2k, 2k+1).
+// One thread per (token, head, pair) for coalesced memory accesses.
 kernel void rope_pairs_f16(
     device bfloat*       x    [[buffer(0)]],  // [n, num_heads, head_dim]
     device const bfloat* cosb [[buffer(1)]],  // [n, head_dim]
     device const bfloat* sinb [[buffer(2)]],
     constant uint&       num_heads [[buffer(3)]],
     constant uint&       head_dim  [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]       // in [0, n*num_heads)
+    uint gid [[thread_position_in_grid]]       // in [0, n*num_heads*(head_dim/2))
 ) {
-    uint t = gid / num_heads;
-    uint hd2 = head_dim / 2;
-    uint base = gid * head_dim;
-    uint cbase = t * head_dim;
-    for (uint k = 0; k < hd2; ++k) {
-        float a = float(x[base + 2 * k]);
-        float b = float(x[base + 2 * k + 1]);
-        float c = float(cosb[cbase + 2 * k]);
-        float s = float(sinb[cbase + 2 * k]);
-        x[base + 2 * k]     = bfloat(a * c - b * s);
-        x[base + 2 * k + 1] = bfloat(a * s + b * c);
-    }
+    uint hd2 = head_dim >> 1u;
+    uint k = gid % hd2;
+    uint nh_idx = gid / hd2;
+    uint t = nh_idx / num_heads;
+    ulong base = ulong(nh_idx) * head_dim + 2u * k;
+    ulong cbase = ulong(t) * head_dim + 2u * k;
+    float a = float(x[base]);
+    float b = float(x[base + 1u]);
+    float c = float(cosb[cbase]);
+    float s = float(sinb[cbase]);
+    x[base]      = bfloat(a * c - b * s);
+    x[base + 1u] = bfloat(a * s + b * c);
 }
 
 // AdaLN modulate: x[t,di] = x[t,di] * (1 + scale[di]) + shift[di], broadcasting
@@ -2524,6 +3343,21 @@ kernel void slice_cols_f16(
     uint t = gid / blk;
     uint j = gid % blk;
     out[gid] = inp[t * stride + off + j];
+}
+
+// Bit-preserving rectangular copy for either bf16 or IEEE half storage.
+// Used to pack/scatter column tiles without converting their representation.
+kernel void copy_matrix_u16(
+    device const ushort* src [[buffer(0)]],
+    device ushort* dst [[buffer(1)]],
+    constant uint& src_stride [[buffer(2)]],
+    constant uint& dst_stride [[buffer(3)]],
+    constant uint& cols [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong row = gid / cols;
+    uint col = gid % cols;
+    dst[row * dst_stride + col] = src[row * src_stride + col];
 }
 
 // Gate: x[t,di] *= gate[di], broadcasting gate [d] across n token rows.
@@ -2611,28 +3445,34 @@ kernel void rms_norm_channels_f16(
     }
 }
 
-// Row softmax with the attention scale folded in, for the VAE's single-head
-// spatial attention. One thread per row; the row length is the number of
-// spatial positions, ~1000 at the mid block's resolution.
+// Row softmax with attention scale folded in — one threadgroup per row with
+// simd_max/simd_sum reductions and coalesced memory access.
 kernel void softmax_rows_scaled_f16(
     device bfloat*    x     [[buffer(0)]],
     constant uint&    width [[buffer(1)]],
     constant float&   scale [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    uint base = gid * width;
-    float m = -INFINITY;
-    for (uint j = 0; j < width; ++j) {
-        m = max(m, float(x[base + j]) * scale);
+    threadgroup float partial[32];
+    ulong base = ulong(row) * width;
+    float lm = -INFINITY;
+    for (uint j = tid; j < width; j += tpg) {
+        lm = max(lm, float(x[base + j]) * scale);
     }
-    float sum = 0.0f;
-    for (uint j = 0; j < width; ++j) {
+    float m = tg_reduce_max(lm, partial, lane, sg, tpg);
+    float lsum = 0.0f;
+    for (uint j = tid; j < width; j += tpg) {
         float e = exp(float(x[base + j]) * scale - m);
         x[base + j] = bfloat(e);
-        sum += e;
+        lsum += e;
     }
-    float inv = 1.0f / sum;
-    for (uint j = 0; j < width; ++j) {
+    float sum = tg_reduce_sum(lsum, partial, lane, sg, tpg);
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (uint j = tid; j < width; j += tpg) {
         x[base + j] = bfloat(float(x[base + j]) * inv);
     }
 }
@@ -2944,27 +3784,21 @@ kernel void pad_end_1_h16(
 }
 
 kernel void nearest_upsample_2x_h16(
-    device half*     input  [[buffer(0)]],
-    device half*       output [[buffer(1)]],
-    constant uint&     c      [[buffer(2)]],
-    constant uint&     h      [[buffer(3)]],
-    constant uint&     w      [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]
+    const device ushort* input  [[buffer(0)]],
+    device ushort*       output [[buffer(1)]],
+    constant uint&       h      [[buffer(2)]],
+    constant uint&       w      [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
 ) {
-    uint w_up  = w * 2u;
-    uint h_up  = h * 2u;
-    uint hw_up = h_up * w_up;
-    uint chw_up = c * hw_up;
-    uint ni = gid / chw_up;
-    uint pos_in_n = gid % chw_up;
-    uint ci = pos_in_n / hw_up;
-    uint pos_in_c = pos_in_n % hw_up;
-    uint hi_up = pos_in_c / w_up;
-    uint wi_up = pos_in_c % w_up;
-    uint hi_in = hi_up / 2u;
-    uint wi_in = wi_up / 2u;
-    uint in_idx = ni * c * h * w + ci * h * w + hi_in * w + wi_in;
-    output[gid] = input[in_idx];
+    if (gid.x >= w || gid.y >= h) return;
+    uint nc = gid.z;
+    uint hi = gid.y;
+    uint wi = gid.x;
+    ushort v = input[(ulong(nc) * h + hi) * w + wi];
+    uint w2 = w * 2u;
+    ulong out_base = (ulong(nc) * (h * 2u) + (hi * 2u)) * w2 + (wi * 2u);
+    *(device ushort2*)(output + out_base)      = ushort2(v, v);
+    *(device ushort2*)(output + out_base + w2) = ushort2(v, v);
 }
 kernel void rms_norm_channels_h16(
     device half*       x     [[buffer(0)]],  // [C, P]
@@ -2988,21 +3822,28 @@ kernel void softmax_rows_scaled_h16(
     device half*    x     [[buffer(0)]],
     constant uint&    width [[buffer(1)]],
     constant float&   scale [[buffer(2)]],
-    uint gid [[thread_position_in_grid]]
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    uint base = gid * width;
-    float m = -INFINITY;
-    for (uint j = 0; j < width; ++j) {
-        m = max(m, float(x[base + j]) * scale);
+    threadgroup float partial[32];
+    ulong base = ulong(row) * width;
+    float lm = -INFINITY;
+    for (uint j = tid; j < width; j += tpg) {
+        lm = max(lm, float(x[base + j]) * scale);
     }
-    float sum = 0.0f;
-    for (uint j = 0; j < width; ++j) {
+    float m = tg_reduce_max(lm, partial, lane, sg, tpg);
+    float lsum = 0.0f;
+    for (uint j = tid; j < width; j += tpg) {
         float e = exp(float(x[base + j]) * scale - m);
         x[base + j] = half(e);
-        sum += e;
+        lsum += e;
     }
-    float inv = 1.0f / sum;
-    for (uint j = 0; j < width; ++j) {
+    float sum = tg_reduce_sum(lsum, partial, lane, sg, tpg);
+    float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    for (uint j = tid; j < width; j += tpg) {
         x[base + j] = half(float(x[base + j]) * inv);
     }
 }
@@ -3105,38 +3946,59 @@ kernel void add_shifted_h16(
 
 kernel void layer_norm_h16(
     device half*       x       [[buffer(0)]],
-    device half*     gamma   [[buffer(1)]],
-    device half*     beta    [[buffer(2)]],
+    device half*       gamma   [[buffer(1)]],
+    device half*       beta    [[buffer(2)]],
     constant uint&     dim     [[buffer(3)]],
     constant float&    eps     [[buffer(4)]],
     threadgroup float* scratch [[threadgroup(0)]],
-    uint   tid [[thread_position_in_threadgroup]],
-    uint   tpg [[threads_per_threadgroup]],
-    uint   gid [[threadgroup_position_in_grid]]
+    uint   tid  [[thread_position_in_threadgroup]],
+    uint   tpg  [[threads_per_threadgroup]],
+    uint   lane [[thread_index_in_simdgroup]],
+    uint   sg   [[simdgroup_index_in_threadgroup]],
+    uint   gid  [[threadgroup_position_in_grid]]
 ) {
-    uint row = gid;
-    uint row_off = row * dim;
-    float ls = 0.0;
-    float lss = 0.0;
-    for (uint i = tid; i < dim; i += tpg) {
-        float v = float(x[row_off + i]);
-        ls += v;
-        lss += v * v;
-    }
-    scratch[tid] = ls;
-    scratch[tpg + tid] = lss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint stride = tpg / 2u; stride > 0u; stride /= 2u) {
-        if (tid < stride) {
-            scratch[tid] += scratch[tid + stride];
-            scratch[tpg + tid] += scratch[tpg + tid + stride];
+    ulong row_off = ulong(gid) * dim;
+    if (dim <= 2048u && tpg == 256u) {
+        float vals[8];
+        float ls = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            float v = (i < dim) ? float(x[row_off + i]) : 0.0f;
+            vals[k] = v;
+            ls += v;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+        float lvar = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                float d = vals[k] - mean;
+                lvar += d * d;
+            }
+        }
+        float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+        float inv_std = rsqrt(var + eps);
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            uint i = tid + k * 256u;
+            if (i < dim) {
+                x[row_off + i] = half((vals[k] - mean) * inv_std * float(gamma[i]) + float(beta[i]));
+            }
+        }
+        return;
     }
-    float mean = scratch[0] / float(dim);
-    float var  = scratch[tpg] / float(dim) - mean * mean;
-    if (var < 0.0) var = 0.0;
-    float inv_std = 1.0 / sqrt(var + eps);
+    float ls = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) ls += float(x[row_off + i]);
+    float mean = tg_reduce_sum(ls, scratch, lane, sg, tpg) / float(dim);
+    float lvar = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float d = float(x[row_off + i]) - mean;
+        lvar += d * d;
+    }
+    float var = tg_reduce_sum(lvar, scratch, lane, sg, tpg) / float(dim);
+    float inv_std = rsqrt(var + eps);
     for (uint i = tid; i < dim; i += tpg) {
         float v = float(x[row_off + i]);
         x[row_off + i] = half((v - mean) * inv_std * float(gamma[i]) + float(beta[i]));
@@ -3147,13 +4009,22 @@ kernel void rms_norm_h16(
     device const half* weight [[buffer(1)]],   // [dim]
     constant uint&       dim    [[buffer(2)]],
     constant float&      eps    [[buffer(3)]],
-    uint row [[thread_position_in_grid]]
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
 ) {
-    uint base = row * dim;
-    float ss = 0.0;
-    for (uint i = 0; i < dim; ++i) { float v = float(x[base + i]); ss += v * v; }
-    float inv = rsqrt(ss / float(dim) + eps);
-    for (uint i = 0; i < dim; ++i) {
+    threadgroup float partial[32];
+    ulong base = ulong(row) * dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(x[base + i]);
+        ss += v * v;
+    }
+    float total = tg_reduce_sum(ss, partial, lane, sg, tpg);
+    float inv = rsqrt(total / float(dim) + eps);
+    for (uint i = tid; i < dim; i += tpg) {
         x[base + i] = half(float(x[base + i]) * inv * float(weight[i]));
     }
 }
@@ -3163,20 +4034,20 @@ kernel void rope_pairs_h16(
     device const half* sinb [[buffer(2)]],
     constant uint&       num_heads [[buffer(3)]],
     constant uint&       head_dim  [[buffer(4)]],
-    uint gid [[thread_position_in_grid]]       // in [0, n*num_heads)
+    uint gid [[thread_position_in_grid]]       // in [0, n*num_heads*(head_dim/2))
 ) {
-    uint t = gid / num_heads;
-    uint hd2 = head_dim / 2;
-    uint base = gid * head_dim;
-    uint cbase = t * head_dim;
-    for (uint k = 0; k < hd2; ++k) {
-        float a = float(x[base + 2 * k]);
-        float b = float(x[base + 2 * k + 1]);
-        float c = float(cosb[cbase + 2 * k]);
-        float s = float(sinb[cbase + 2 * k]);
-        x[base + 2 * k]     = half(a * c - b * s);
-        x[base + 2 * k + 1] = half(a * s + b * c);
-    }
+    uint hd2 = head_dim >> 1u;
+    uint k = gid % hd2;
+    uint nh_idx = gid / hd2;
+    uint t = nh_idx / num_heads;
+    ulong base = ulong(nh_idx) * head_dim + 2u * k;
+    ulong cbase = ulong(t) * head_dim + 2u * k;
+    float a = float(x[base]);
+    float b = float(x[base + 1u]);
+    float c = float(cosb[cbase]);
+    float s = float(sinb[cbase]);
+    x[base]      = half(a * c - b * s);
+    x[base + 1u] = half(a * s + b * c);
 }
 kernel void modulate_rows_h16(
     device half*       x         [[buffer(0)]],  // [n, d]
@@ -3282,116 +4153,4064 @@ kernel void permute_hl_to_lh_h16(
     dst[gid] = src[src_idx];
 }
 
-// ---------- Native bf16 GEMM (simdgroup MMA) ------------------------------
+// ---------- Fused elementwise, layout & video-VAE kernels -----------------
+
+kernel void swiglu_f16(
+    device bfloat*       gate [[buffer(0)]],
+    device const bfloat* up   [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float g = float(gate[gid]);
+    gate[gid] = bfloat((g / (1.0f + exp(-g))) * float(up[gid]));
+}
+
+kernel void swiglu_h16(
+    device half*       gate [[buffer(0)]],
+    device const half* up   [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float g = float(gate[gid]);
+    gate[gid] = half((g / (1.0f + exp(-g))) * float(up[gid]));
+}
+
+// dst[t, d] += src[t, d] * gate[d]
+kernel void gate_add_f16(
+    device bfloat*       dst  [[buffer(0)]],
+    device const bfloat* src  [[buffer(1)]],
+    device const bfloat* gate [[buffer(2)]],
+    constant uint&       d    [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint di = gid % d;
+    dst[gid] = bfloat(float(dst[gid]) + float(src[gid]) * float(gate[di]));
+}
+
+// dst[t, d] += src[t, d] * (table[gate_i, d] + temb[t * temb_str + gate_i * d + d])
+kernel void gate_rows_add_f16(
+    device bfloat*       dst       [[buffer(0)]],
+    device const bfloat* src       [[buffer(1)]],
+    device const bfloat* table     [[buffer(2)]],
+    device const bfloat* temb      [[buffer(3)]],
+    constant uint&       d         [[buffer(4)]],
+    constant uint&       temb_str  [[buffer(5)]],
+    constant uint&       gate_i    [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint ti = gid / d;
+    uint di = gid % d;
+    float g = float(table[gate_i * d + di]) + float(temb[ti * temb_str + gate_i * d + di]);
+    dst[gid] = bfloat(float(dst[gid]) + float(src[gid]) * g);
+}
+
+kernel void gate_rows_add_h16(
+    device half*       dst       [[buffer(0)]],
+    device const half* src       [[buffer(1)]],
+    device const half* table     [[buffer(2)]],
+    device const half* temb      [[buffer(3)]],
+    constant uint&     d         [[buffer(4)]],
+    constant uint&     temb_str  [[buffer(5)]],
+    constant uint&     gate_i    [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint ti = gid / d;
+    uint di = gid % d;
+    float g = float(table[gate_i * d + di]) + float(temb[ti * temb_str + gate_i * d + di]);
+    dst[gid] = half(float(dst[gid]) + float(src[gid]) * g);
+}
+
+// x[t, d] = gelu(x[t, d] + bias[d])
+kernel void bias_gelu_f16(
+    device bfloat*       x    [[buffer(0)]],
+    device const bfloat* bias [[buffer(1)]],
+    constant uint&       d    [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float v = float(x[gid]) + float(bias[gid % d]);
+    float arg = clamp(0.7978845608028654f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+    x[gid] = bfloat(0.5f * v * (1.0f + tanh(arg)));
+}
+
+kernel void bias_gelu_h16(
+    device half*       x    [[buffer(0)]],
+    device const half* bias [[buffer(1)]],
+    constant uint&     d    [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float v = float(x[gid]) + float(bias[gid % d]);
+    float arg = clamp(0.7978845608028654f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+    x[gid] = half(0.5f * v * (1.0f + tanh(arg)));
+}
+
+// Column concatenation: out[t, 0..da] = a[t, :], out[t, da..da+db] = b[t, :]
+// Bit-preserving u16 copy so it works for both bf16 and half.
+kernel void concat_cols_u16(
+    device const ushort* a   [[buffer(0)]],
+    device const ushort* b   [[buffer(1)]],
+    device ushort*       out [[buffer(2)]],
+    constant uint&       da  [[buffer(3)]],
+    constant uint&       db  [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint d_tot = da + db;
+    ulong t = gid / d_tot;
+    uint col = gid % d_tot;
+    out[gid] = (col < da) ? a[t * da + col] : b[t * db + (col - da)];
+}
+
+// Extract last `keep` frames from [C, T, P] -> [C, keep, P] in one dispatch.
+kernel void tail_frames_u16(
+    device const ushort* src  [[buffer(0)]],
+    device ushort*       dst  [[buffer(1)]],
+    constant uint&       t    [[buffer(2)]],
+    constant uint&       keep [[buffer(3)]],
+    constant uint&       p    [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint kp = keep * p;
+    uint ci = gid / kp;
+    uint rem = gid % kp;
+    uint fi = rem / p;
+    uint pi = rem % p;
+    uint src_f = (t - keep) + fi;
+    dst[gid] = src[(ulong(ci) * t + src_f) * p + pi];
+}
+
+// Concatenate [C, ta, P] and [C, tb, P] along time -> [C, ta+tb, P] in one dispatch.
+kernel void concat_time_u16(
+    device const ushort* a   [[buffer(0)]],
+    device const ushort* b   [[buffer(1)]],
+    device ushort*       out [[buffer(2)]],
+    constant uint&       ta  [[buffer(3)]],
+    constant uint&       tb  [[buffer(4)]],
+    constant uint&       p   [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint ttot = ta + tb;
+    uint tp = ttot * p;
+    uint ci = gid / tp;
+    uint rem = gid % tp;
+    uint fi = rem / p;
+    uint pi = rem % p;
+    if (fi < ta) {
+        out[gid] = a[(ulong(ci) * ta + fi) * p + pi];
+    } else {
+        out[gid] = b[(ulong(ci) * tb + (fi - ta)) * p + pi];
+    }
+}
+
+// Fused Wan VAE channel RMSNorm + SiLU (out-of-place and in-place, bf16 & half).
+kernel void rms_norm_channels_silu_f16_out(
+    device const bfloat* src   [[buffer(0)]],
+    device bfloat*       dst   [[buffer(1)]],
+    device const bfloat* gamma [[buffer(2)]],
+    constant uint&       c     [[buffer(3)]],
+    constant uint&       p     [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float sum = 0.0f;
+    for (uint i = 0; i < c; ++i) {
+        float v = float(src[ulong(i) * p + gid]);
+        sum += v * v;
+    }
+    float inv_scale = sqrt(float(c)) / max(sqrt(sum), 1e-12f);
+    for (uint i = 0; i < c; ++i) {
+        ulong idx = ulong(i) * p + gid;
+        float v = float(src[idx]) * inv_scale * float(gamma[i]);
+        dst[idx] = bfloat(v / (1.0f + exp(-v)));
+    }
+}
+
+kernel void rms_norm_channels_silu_h16_out(
+    device const half* src   [[buffer(0)]],
+    device half*       dst   [[buffer(1)]],
+    device const half* gamma [[buffer(2)]],
+    constant uint&     c     [[buffer(3)]],
+    constant uint&     p     [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float sum = 0.0f;
+    for (uint i = 0; i < c; ++i) {
+        float v = float(src[ulong(i) * p + gid]);
+        sum += v * v;
+    }
+    float inv_scale = sqrt(float(c)) / max(sqrt(sum), 1e-12f);
+    for (uint i = 0; i < c; ++i) {
+        ulong idx = ulong(i) * p + gid;
+        float v = float(src[idx]) * inv_scale * float(gamma[i]);
+        dst[idx] = half(v / (1.0f + exp(-v)));
+    }
+}
+
+kernel void rms_norm_channels_silu_f16_inplace(
+    device bfloat*       x     [[buffer(0)]],
+    device const bfloat* gamma [[buffer(1)]],
+    constant uint&       c     [[buffer(2)]],
+    constant uint&       p     [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float sum = 0.0f;
+    for (uint i = 0; i < c; ++i) {
+        float v = float(x[ulong(i) * p + gid]);
+        sum += v * v;
+    }
+    float inv_scale = sqrt(float(c)) / max(sqrt(sum), 1e-12f);
+    for (uint i = 0; i < c; ++i) {
+        ulong idx = ulong(i) * p + gid;
+        float v = float(x[idx]) * inv_scale * float(gamma[i]);
+        x[idx] = bfloat(v / (1.0f + exp(-v)));
+    }
+}
+
+kernel void rms_norm_channels_silu_h16_inplace(
+    device half*       x     [[buffer(0)]],
+    device const half* gamma [[buffer(1)]],
+    constant uint&     c     [[buffer(2)]],
+    constant uint&     p     [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    float sum = 0.0f;
+    for (uint i = 0; i < c; ++i) {
+        float v = float(x[ulong(i) * p + gid]);
+        sum += v * v;
+    }
+    float inv_scale = sqrt(float(c)) / max(sqrt(sum), 1e-12f);
+    for (uint i = 0; i < c; ++i) {
+        ulong idx = ulong(i) * p + gid;
+        float v = float(x[idx]) * inv_scale * float(gamma[i]);
+        x[idx] = half(v / (1.0f + exp(-v)));
+    }
+}
+
+// ---------- Native Apple7 Hardware-MMA GEMM & GEMV ------------------------
 //
-// C[M,N] = A[M,K] * B[N,K]^T, bfloat storage throughout, float accumulation.
-// This is the `Linear` shape: PyTorch stores weights [out, in], so the second
-// operand is used transposed.
-//
-// Why this exists rather than MPS: MPSMatrixMultiplication has no bf16 mode,
-// so everything went through a cast to fp32 (safe, but capped at ~2.2 TFLOP/s
-// on M1 Max) or to IEEE fp16 (faster, but it loses precision in accumulation
-// and clips its output at 65504). bfloat has fp32's exponent range, so an MMA
-// kernel with bfloat inputs and a float accumulator has neither problem.
-//
-// 128 threads = 4 simdgroups in a 2x2 arrangement over a 64x64 output tile;
-// each simdgroup owns a 32x32 quadrant as 4x4 float8x8 accumulators (32
-// floats per thread, which fits without spilling).
+// On Apple7 (M1 Max), `simdgroup_bfloat8x8` is software-emulated (~0.15 TF/s),
+// whereas `simdgroup_float8x8` (unpacking bf16 via `<< 16` into threadgroup
+// float tiles) reaches ~5.9 TF/s and `simdgroup_half8x8 -> float8x8` reaches
+// ~6.4-7.3 TF/s — beating MPS across all orientations with zero scratch
+// buffers, zero casts, zero 4 GiB boundary bugs, and exact bounds checks.
 
-#define GM 64u   // output rows per threadgroup
-#define GN 64u   // output cols per threadgroup
-#define GK 32u   // K-slice staged per iteration
-#define GT 128u  // threads per threadgroup
+struct BatchedGemmParams {
+    uint  M;
+    uint  N;
+    uint  K;
+    uint  align_ok;
+    ulong stride_a;
+    ulong stride_b;
+    ulong stride_c;
+};
 
-kernel void sgemm_bf16_btrans(
-    const device bfloat* A          [[buffer(0)]],
-    const device bfloat* B          [[buffer(1)]],
-    device bfloat*       C          [[buffer(2)]],
-    constant uint&       M          [[buffer(3)]],
-    constant uint&       N          [[buffer(4)]],
-    constant uint&       K          [[buffer(5)]],
-    threadgroup float*   sh         [[threadgroup(0)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]],
-    uint  sgid [[simdgroup_index_in_threadgroup]])
-{
-    // The staging area is used for two different things at two different
-    // times: bfloat A/B tiles during the K loop (8 KB), then a float C tile
-    // for the bounds-checked write-out (16 KB). They alias; the barrier
-    // before the switch is what makes that safe.
-    threadgroup bfloat* As = (threadgroup bfloat*)sh;
-    threadgroup bfloat* Bs = As + GM * GK;   // staged TRANSPOSED, as [GK][GN]
+// 1. BF16 NT (C[M,N] = A[M,K] * B[N,K]^T [+ bias] [+ C]), full fp32 range & accum.
+// Vectorized float4 stores to untransposed Bs + hardware simdgroup_load transpose.
+template<bool HAS_BIAS, bool ADD_C>
+void sgemm_bf16_f32_nt_impl(
+    const device ushort* A,
+    const device ushort* B,
+    device bfloat*       C,
+    const device ushort* bias,
+    uint M, uint N, uint K, uint align_ok,
+    threadgroup float* As,
+    threadgroup float* Bs,
+    uint2 tgid, uint2 ntg, uint tid, uint sgid
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BK + 4u, LDB = BK + 4u;
 
-    const uint m0 = tgid.y * GM;
-    const uint n0 = tgid.x * GN;
-    const uint sm = (sgid / 2u) * 32u;
-    const uint sn = (sgid % 2u) * 32u;
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 16u, sn = (sgid & 1u) * 32u;
 
-    simdgroup_float8x8 acc[4][4];
-    for (uint i = 0; i < 4; ++i)
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i)
+        #pragma unroll
         for (uint j = 0; j < 4; ++j)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint k0 = 0; k0 < K; k0 += GK) {
-        // Out-of-range elements are staged as zero rather than skipped, so a
-        // ragged edge tile contributes nothing to the dot product and needs no
-        // special case in the MMA loop below.
-        for (uint e = tid; e < GM * GK; e += GT) {
-            uint r = e / GK, c = e % GK;
-            uint gr = m0 + r, gc = k0 + c;
-            As[e] = (gr < M && gc < K) ? A[gr * K + gc] : bfloat(0.0f);
+    const uint lr = tid >> 2u, lc = (tid & 3u) << 2u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 15u) == 0u);
+
+    if (fast_tile) {
+        const device ushort* Ap = A + ulong(m0 + lr) * K + lc;
+        const device ushort* Bp = B + ulong(n0 + lr) * K + lc;
+        threadgroup float4* As_dst = (threadgroup float4*)(As + lr * LDA + lc);
+        threadgroup float4* Bs_dst = (threadgroup float4*)(Bs + lr * LDB + lc);
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            *As_dst = bf16x4_to_f32x4(*(const device ushort4*)(Ap + k0));
+            *Bs_dst = bf16x4_to_f32x4(*(const device ushort4*)(Bp + k0));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + (sn + 0u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + (sn + 16u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 24u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        // Transpose B on the way INTO threadgroup memory, not on the way out.
-        // The MMA wants B as [k][n]; staging it that way costs one scalar
-        // scatter per element per tile, whereas a transposing `simdgroup_load`
-        // pays for the transpose 4 times per 8-deep K step, every step.
-        for (uint e = tid; e < GN * GK; e += GT) {
-            uint r = e / GK, c = e % GK;
-            uint gr = n0 + r, gc = k0 + c;
-            Bs[c * GN + r] = (gr < N && gc < K) ? B[gr * K + gc] : bfloat(0.0f);
+    } else {
+        const uint gr = m0 + lr;
+        const uint br = n0 + lr;
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            #pragma unroll
+            for (uint u = 0; u < 4u; ++u) {
+                const uint gc = k0 + lc + u;
+                As[lr * LDA + lc + u] = (gr < M && gc < K) ? bf16_to_f32(A[ulong(gr) * K + gc]) : 0.0f;
+                Bs[lr * LDB + lc + u] = (br < N && gc < K) ? bf16_to_f32(B[ulong(br) * K + gc]) : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + (sn + 0u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + (sn + 16u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 24u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    float b0[4], b1[4];
+    if (HAS_BIAS) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            uint gc = n0 + sn + j * 8u + fn;
+            b0[j] = (gc < N)      ? bf16_to_f32(bias[gc])      : 0.0f;
+            b1[j] = (gc + 1u < N) ? bf16_to_f32(bias[gc + 1u]) : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            const ulong row_base = ulong(gr) * N;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    float v0 = acc[i][j].thread_elements()[0];
+                    if (HAS_BIAS) v0 += b0[j];
+                    if (ADD_C)    v0 += float(C[row_base + gc]);
+                    C[row_base + gc] = bfloat(v0);
+                }
+                if (gc + 1u < N) {
+                    float v1 = acc[i][j].thread_elements()[1];
+                    if (HAS_BIAS) v1 += b1[j];
+                    if (ADD_C)    v1 += float(C[row_base + gc + 1u]);
+                    C[row_base + gc + 1u] = bfloat(v1);
+                }
+            }
+        }
+    }
+}
+
+kernel void sgemm_bf16_f32_nt(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float4 As_raw[320u]; // 64 * 20 floats
+    threadgroup float4 Bs_raw[320u]; // 64 * 20 floats
+    sgemm_bf16_f32_nt_impl<false, false>(
+        A, B, C, A, M, N, K, align_ok,
+        (threadgroup float*)As_raw, (threadgroup float*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_f32_nt_bias(
+    const device ushort* A    [[buffer(0)]],
+    const device ushort* B    [[buffer(1)]],
+    device bfloat*       C    [[buffer(2)]],
+    constant uint&       M    [[buffer(3)]],
+    constant uint&       N    [[buffer(4)]],
+    constant uint&       K    [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    const device ushort* bias [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float4 As_raw[320u];
+    threadgroup float4 Bs_raw[320u];
+    sgemm_bf16_f32_nt_impl<true, false>(
+        A, B, C, bias, M, N, K, align_ok,
+        (threadgroup float*)As_raw, (threadgroup float*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_f32_nt_add(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float4 As_raw[320u];
+    threadgroup float4 Bs_raw[320u];
+    sgemm_bf16_f32_nt_impl<false, true>(
+        A, B, C, A, M, N, K, align_ok,
+        (threadgroup float*)As_raw, (threadgroup float*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_f32_nt_bias_add(
+    const device ushort* A    [[buffer(0)]],
+    const device ushort* B    [[buffer(1)]],
+    device bfloat*       C    [[buffer(2)]],
+    constant uint&       M    [[buffer(3)]],
+    constant uint&       N    [[buffer(4)]],
+    constant uint&       K    [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    const device ushort* bias [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float4 As_raw[320u];
+    threadgroup float4 Bs_raw[320u];
+    sgemm_bf16_f32_nt_impl<true, true>(
+        A, B, C, bias, M, N, K, align_ok,
+        (threadgroup float*)As_raw, (threadgroup float*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_f32_nt_batched(
+    const device ushort*        A [[buffer(0)]],
+    const device ushort*        B [[buffer(1)]],
+    device bfloat*              C [[buffer(2)]],
+    constant BatchedGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float4 As_raw[320u];
+    threadgroup float4 Bs_raw[320u];
+    const ulong b = ulong(tgid.z);
+    const uint ok = (p.align_ok != 0u && ((p.stride_a & 7ul) == 0ul) && ((p.stride_b & 7ul) == 0ul)) ? 1u : 0u;
+    sgemm_bf16_f32_nt_impl<false, false>(
+        A + b * p.stride_a, B + b * p.stride_b, C + b * p.stride_c, A,
+        p.M, p.N, p.K, ok,
+        (threadgroup float*)As_raw, (threadgroup float*)Bs_raw, tgid.xy, ntg.xy, tid, sgid);
+}
+
+// 2. BF16 NN (C[M,N] = A[M,K] * B[K,N]), full fp32 range & accum (~5.85 TF/s)
+kernel void sgemm_bf16_f32_nn(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BK + 4u, LDB = BN + 4u;
+    threadgroup float As[BM * LDA];
+    threadgroup float Bs[BK * LDB];
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 16u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint ar = tid >> 2u, ac = (tid & 3u) << 2u;
+    const uint br = tid >> 4u, bc = (tid & 15u) << 2u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 15u) == 0u) && ((N & 3u) == 0u);
+
+    if (fast_tile) {
+        const device ushort* Ap = A + ulong(m0 + ar) * K + ac;
+        const device ushort* Bp = B + ulong(br) * N + n0 + bc;
+        threadgroup float4* As_dst = (threadgroup float4*)(As + ar * LDA + ac);
+        threadgroup float4* Bs_dst = (threadgroup float4*)(Bs + br * LDB + bc);
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            *As_dst = bf16x4_to_f32x4(*(const device ushort4*)(Ap + k0));
+            *Bs_dst = bf16x4_to_f32x4(*(const device ushort4*)(Bp + ulong(k0) * N));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 0u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 8u), LDB);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 16u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 24u), LDB);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            const uint gr = m0 + ar;
+            const uint bk = k0 + br;
+            #pragma unroll
+            for (uint u = 0; u < 4u; ++u) {
+                const uint ak = k0 + ac + u;
+                const uint bn = n0 + bc + u;
+                As[ar * LDA + ac + u] = (gr < M && ak < K) ? bf16_to_f32(A[ulong(gr) * K + ak]) : 0.0f;
+                Bs[br * LDB + bc + u] = (bk < K && bn < N) ? bf16_to_f32(B[ulong(bk) * N + bn]) : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 0u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 8u), LDB);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 16u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 24u), LDB);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N)      C[ulong(gr) * N + gc]      = bfloat(acc[i][j].thread_elements()[0]);
+                if (gc + 1u < N) C[ulong(gr) * N + gc + 1u] = bfloat(acc[i][j].thread_elements()[1]);
+            }
+        }
+    }
+}
+
+// 3. Double-buffered BF16 I/O via half8x8 MMA -> float32 accum -> bfloat out
+// (NT, BK=16, 12 KB smem, 1 barrier/tile, hardware transpose, ~7.51 TF/s).
+template<bool HAS_BIAS, bool ADD_C>
+void sgemm_bf16_h16_nt_impl(
+    const device ushort* A,
+    const device ushort* B,
+    device bfloat*       C,
+    const device ushort* bias,
+    uint M, uint N, uint K, uint align_ok,
+    threadgroup half* As,
+    threadgroup half* Bs,
+    uint2 tgid, uint2 ntg, uint tid, uint sgid
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BK + 8u, LDB = BK + 8u;
+    constexpr uint STRIDE_BUF = BM * LDA; // 64 * 24 = 1536 halves
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 32u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint lr = tid >> 1u, lc = (tid & 1u) << 3u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 15u) == 0u) && (K > 0u);
+
+    if (fast_tile) {
+        const device ushort* Ap = A + ulong(m0 + lr) * K + lc;
+        const device ushort* Bp = B + ulong(n0 + lr) * K + lc;
+        // Prologue: load k0 = 0 into buffer 0
+        uint4 av = *(const device uint4*)(Ap);
+        uint4 bv = *(const device uint4*)(Bp);
+        *(threadgroup half4*)(As + lr * LDA + lc)      = bf16x4_to_f16x4(as_type<ushort4>(av.xy));
+        *(threadgroup half4*)(As + lr * LDA + lc + 4u) = bf16x4_to_f16x4(as_type<ushort4>(av.zw));
+        *(threadgroup half4*)(Bs + lr * LDB + lc)      = bf16x4_to_f16x4(as_type<ushort4>(bv.xy));
+        *(threadgroup half4*)(Bs + lr * LDB + lc + 4u) = bf16x4_to_f16x4(as_type<ushort4>(bv.zw));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint buf = 0u;
+        for (uint k0 = BK; k0 < K; k0 += BK) {
+            uint nxt = buf ^ 1u;
+            uint4 nav = *(const device uint4*)(Ap + k0);
+            uint4 nbv = *(const device uint4*)(Bp + k0);
+
+            threadgroup half* As_cur = As + buf * STRIDE_BUF;
+            threadgroup half* Bs_cur = Bs + buf * STRIDE_BUF;
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    simdgroup_load(af[i], As_cur + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_load(bf[j], Bs_cur + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+
+            threadgroup half* As_nxt = As + nxt * STRIDE_BUF;
+            threadgroup half* Bs_nxt = Bs + nxt * STRIDE_BUF;
+            *(threadgroup half4*)(As_nxt + lr * LDA + lc)      = bf16x4_to_f16x4(as_type<ushort4>(nav.xy));
+            *(threadgroup half4*)(As_nxt + lr * LDA + lc + 4u) = bf16x4_to_f16x4(as_type<ushort4>(nav.zw));
+            *(threadgroup half4*)(Bs_nxt + lr * LDB + lc)      = bf16x4_to_f16x4(as_type<ushort4>(nbv.xy));
+            *(threadgroup half4*)(Bs_nxt + lr * LDB + lc + 4u) = bf16x4_to_f16x4(as_type<ushort4>(nbv.zw));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf = nxt;
+        }
+
+        // Epilogue: compute final tile in `buf`
+        threadgroup half* As_cur = As + buf * STRIDE_BUF;
+        threadgroup half* Bs_cur = Bs + buf * STRIDE_BUF;
+        #pragma unroll
+        for (uint kk = 0; kk < BK; kk += 8u) {
+            simdgroup_half8x8 af[4], bf[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(af[i], As_cur + (sm + i * 8u) * LDA + kk, LDA);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(bf[j], Bs_cur + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+        }
+    } else {
+        const uint gr = m0 + lr;
+        const uint br = n0 + lr;
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            #pragma unroll
+            for (uint u = 0; u < 8u; ++u) {
+                const uint gc = k0 + lc + u;
+                As[lr * LDA + lc + u] = (gr < M && gc < K) ? half(bf16_to_f32(A[ulong(gr) * K + gc])) : 0.0h;
+                Bs[lr * LDB + lc + u] = (br < N && gc < K) ? half(bf16_to_f32(B[ulong(br) * K + gc])) : 0.0h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_load(bf[j], Bs + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    float b0[4], b1[4];
+    if (HAS_BIAS) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            uint gc = n0 + sn + j * 8u + fn;
+            b0[j] = (gc < N)      ? bf16_to_f32(bias[gc])      : 0.0f;
+            b1[j] = (gc + 1u < N) ? bf16_to_f32(bias[gc + 1u]) : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            const ulong row_base = ulong(gr) * N;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    float v0 = acc[i][j].thread_elements()[0];
+                    if (HAS_BIAS) v0 += b0[j];
+                    if (ADD_C)    v0 += float(C[row_base + gc]);
+                    C[row_base + gc] = bfloat(v0);
+                }
+                if (gc + 1u < N) {
+                    float v1 = acc[i][j].thread_elements()[1];
+                    if (HAS_BIAS) v1 += b1[j];
+                    if (ADD_C)    v1 += float(C[row_base + gc + 1u]);
+                    C[row_base + gc + 1u] = bfloat(v1);
+                }
+            }
+        }
+    }
+}
+
+kernel void sgemm_bf16_h16_nt(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 As_raw[384u]; // 2 * 64 * 24 halves = 6,144 bytes, 16-byte aligned
+    threadgroup uint4 Bs_raw[384u]; // 2 * 64 * 24 halves = 6,144 bytes, 16-byte aligned
+    sgemm_bf16_h16_nt_impl<false, false>(
+        A, B, C, A, M, N, K, align_ok,
+        (threadgroup half*)As_raw, (threadgroup half*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_h16_nt_bias(
+    const device ushort* A    [[buffer(0)]],
+    const device ushort* B    [[buffer(1)]],
+    device bfloat*       C    [[buffer(2)]],
+    constant uint&       M    [[buffer(3)]],
+    constant uint&       N    [[buffer(4)]],
+    constant uint&       K    [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    const device ushort* bias [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 As_raw[384u];
+    threadgroup uint4 Bs_raw[384u];
+    sgemm_bf16_h16_nt_impl<true, false>(
+        A, B, C, bias, M, N, K, align_ok,
+        (threadgroup half*)As_raw, (threadgroup half*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_h16_nt_add(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 As_raw[384u];
+    threadgroup uint4 Bs_raw[384u];
+    sgemm_bf16_h16_nt_impl<false, true>(
+        A, B, C, A, M, N, K, align_ok,
+        (threadgroup half*)As_raw, (threadgroup half*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_h16_nt_bias_add(
+    const device ushort* A    [[buffer(0)]],
+    const device ushort* B    [[buffer(1)]],
+    device bfloat*       C    [[buffer(2)]],
+    constant uint&       M    [[buffer(3)]],
+    constant uint&       N    [[buffer(4)]],
+    constant uint&       K    [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    const device ushort* bias [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 As_raw[384u];
+    threadgroup uint4 Bs_raw[384u];
+    sgemm_bf16_h16_nt_impl<true, true>(
+        A, B, C, bias, M, N, K, align_ok,
+        (threadgroup half*)As_raw, (threadgroup half*)Bs_raw, tgid, ntg, tid, sgid);
+}
+
+kernel void sgemm_bf16_h16_nt_batched(
+    const device ushort*        A [[buffer(0)]],
+    const device ushort*        B [[buffer(1)]],
+    device bfloat*              C [[buffer(2)]],
+    constant BatchedGemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 As_raw[384u];
+    threadgroup uint4 Bs_raw[384u];
+    const ulong b = ulong(tgid.z);
+    const uint ok = (p.align_ok != 0u && ((p.stride_a & 7ul) == 0ul) && ((p.stride_b & 7ul) == 0ul)) ? 1u : 0u;
+    sgemm_bf16_h16_nt_impl<false, false>(
+        A + b * p.stride_a, B + b * p.stride_b, C + b * p.stride_c, A,
+        p.M, p.N, p.K, ok,
+        (threadgroup half*)As_raw, (threadgroup half*)Bs_raw, tgid.xy, ntg.xy, tid, sgid);
+}
+
+// 4. BF16 I/O via half8x8 MMA -> float32 accum -> bfloat out (NN)
+kernel void sgemm_bf16_h16_nn(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 32u;
+    constexpr uint LDA = BK + 8u, LDB = BN + 8u;
+    threadgroup half As[BM * LDA];
+    threadgroup half Bs[BK * LDB];
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 32u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint ar = tid >> 2u, ac = (tid & 3u) << 3u;
+    const uint br = tid >> 3u, bc = (tid & 7u) << 3u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 31u) == 0u) && ((N & 7u) == 0u);
+
+    if (fast_tile) {
+        const device ushort* Ap0 = A + ulong(m0 + ar) * K + ac;
+        const device ushort* Ap1 = A + ulong(m0 + ar + 32u) * K + ac;
+        const device ushort* Bp0 = B + ulong(br) * N + n0 + bc;
+        const device ushort* Bp1 = B + ulong(br + 16u) * N + n0 + bc;
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            const ulong k0N = ulong(k0) * N;
+            uint4 a0 = *(const device uint4*)(Ap0 + k0);
+            uint4 a1 = *(const device uint4*)(Ap1 + k0);
+            uint4 b0 = *(const device uint4*)(Bp0 + k0N);
+            uint4 b1 = *(const device uint4*)(Bp1 + k0N);
+            *(threadgroup half4*)(As + ar * LDA + ac)              = bf16x4_to_f16x4(as_type<ushort4>(a0.xy));
+            *(threadgroup half4*)(As + ar * LDA + ac + 4u)         = bf16x4_to_f16x4(as_type<ushort4>(a0.zw));
+            *(threadgroup half4*)(As + (ar + 32u) * LDA + ac)      = bf16x4_to_f16x4(as_type<ushort4>(a1.xy));
+            *(threadgroup half4*)(As + (ar + 32u) * LDA + ac + 4u) = bf16x4_to_f16x4(as_type<ushort4>(a1.zw));
+            *(threadgroup half4*)(Bs + br * LDB + bc)              = bf16x4_to_f16x4(as_type<ushort4>(b0.xy));
+            *(threadgroup half4*)(Bs + br * LDB + bc + 4u)         = bf16x4_to_f16x4(as_type<ushort4>(b0.zw));
+            *(threadgroup half4*)(Bs + (br + 16u) * LDB + bc)      = bf16x4_to_f16x4(as_type<ushort4>(b1.xy));
+            *(threadgroup half4*)(Bs + (br + 16u) * LDB + bc + 4u) = bf16x4_to_f16x4(as_type<ushort4>(b1.zw));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) simdgroup_load(bf[j], Bs + kk * LDB + (sn + j * 8u), LDB);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            const uint gr0 = m0 + ar, gr1 = gr0 + 32u;
+            const uint bk0 = k0 + br, bk1 = bk0 + 16u;
+            #pragma unroll
+            for (uint u = 0; u < 8u; ++u) {
+                const uint ak = k0 + ac + u;
+                const uint bn = n0 + bc + u;
+                As[ar * LDA + ac + u]         = (gr0 < M && ak < K) ? half(bf16_to_f32(A[ulong(gr0) * K + ak])) : 0.0h;
+                As[(ar + 32u) * LDA + ac + u] = (gr1 < M && ak < K) ? half(bf16_to_f32(A[ulong(gr1) * K + ak])) : 0.0h;
+                Bs[br * LDB + bc + u]         = (bk0 < K && bn < N) ? half(bf16_to_f32(B[ulong(bk0) * N + bn])) : 0.0h;
+                Bs[(br + 16u) * LDB + bc + u] = (bk1 < K && bn < N) ? half(bf16_to_f32(B[ulong(bk1) * N + bn])) : 0.0h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) simdgroup_load(bf[j], Bs + kk * LDB + (sn + j * 8u), LDB);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N)      C[ulong(gr) * N + gc]      = bfloat(acc[i][j].thread_elements()[0]);
+                if (gc + 1u < N) C[ulong(gr) * N + gc + 1u] = bfloat(acc[i][j].thread_elements()[1]);
+            }
+        }
+    }
+}
+
+// 5. Double-buffered IEEE half NT (C[M,N] = A[M,K] * B[N,K]^T), float32 accum (~7.88 TF/s)
+kernel void sgemm_h16_nt(
+    const device half* A [[buffer(0)]],
+    const device half* B [[buffer(1)]],
+    device half*       C [[buffer(2)]],
+    constant uint&     M [[buffer(3)]],
+    constant uint&     N [[buffer(4)]],
+    constant uint&     K [[buffer(5)]],
+    constant uint&     align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BK + 8u, LDB = BK + 8u;
+    constexpr uint STRIDE_BUF = BM * LDA;
+    threadgroup uint4 As_raw[384u];
+    threadgroup uint4 Bs_raw[384u];
+    threadgroup half* As = (threadgroup half*)As_raw;
+    threadgroup half* Bs = (threadgroup half*)Bs_raw;
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 32u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint lr = tid >> 1u, lc = (tid & 1u) << 3u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 15u) == 0u) && (K > 0u);
+
+    if (fast_tile) {
+        const device half* Ap = A + ulong(m0 + lr) * K + lc;
+        const device half* Bp = B + ulong(n0 + lr) * K + lc;
+        *(threadgroup uint4*)(As + lr * LDA + lc) = *(const device uint4*)(Ap);
+        *(threadgroup uint4*)(Bs + lr * LDB + lc) = *(const device uint4*)(Bp);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint buf = 0u;
+        for (uint k0 = BK; k0 < K; k0 += BK) {
+            uint nxt = buf ^ 1u;
+            uint4 nav = *(const device uint4*)(Ap + k0);
+            uint4 nbv = *(const device uint4*)(Bp + k0);
+
+            threadgroup half* As_cur = As + buf * STRIDE_BUF;
+            threadgroup half* Bs_cur = Bs + buf * STRIDE_BUF;
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    simdgroup_load(af[i], As_cur + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_load(bf[j], Bs_cur + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+
+            *(threadgroup uint4*)(As + nxt * STRIDE_BUF + lr * LDA + lc) = nav;
+            *(threadgroup uint4*)(Bs + nxt * STRIDE_BUF + lr * LDB + lc) = nbv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf = nxt;
+        }
+
+        threadgroup half* As_cur = As + buf * STRIDE_BUF;
+        threadgroup half* Bs_cur = Bs + buf * STRIDE_BUF;
+        #pragma unroll
+        for (uint kk = 0; kk < BK; kk += 8u) {
+            simdgroup_half8x8 af[4], bf[4];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(af[i], As_cur + (sm + i * 8u) * LDA + kk, LDA);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(bf[j], Bs_cur + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+        }
+    } else {
+        const uint gr = m0 + lr;
+        const uint br = n0 + lr;
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            #pragma unroll
+            for (uint u = 0; u < 8u; ++u) {
+                const uint gc = k0 + lc + u;
+                As[lr * LDA + lc + u] = (gr < M && gc < K) ? A[ulong(gr) * K + gc] : 0.0h;
+                Bs[lr * LDB + lc + u] = (br < N && gc < K) ? B[ulong(br) * K + gc] : 0.0h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_load(bf[j], Bs + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N)      C[ulong(gr) * N + gc]      = half(acc[i][j].thread_elements()[0]);
+                if (gc + 1u < N) C[ulong(gr) * N + gc + 1u] = half(acc[i][j].thread_elements()[1]);
+            }
+        }
+    }
+}
+
+// 6. IEEE half NN (C[M,N] = A[M,K] * B[K,N]), float32 accum (~7.0 TF/s)
+kernel void sgemm_h16_nn(
+    const device half* A [[buffer(0)]],
+    const device half* B [[buffer(1)]],
+    device half*       C [[buffer(2)]],
+    constant uint&     M [[buffer(3)]],
+    constant uint&     N [[buffer(4)]],
+    constant uint&     K [[buffer(5)]],
+    constant uint&     align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 32u;
+    constexpr uint LDA = BK + 8u, LDB = BN + 8u;
+    threadgroup half As[BM * LDA];
+    threadgroup half Bs[BK * LDB];
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 32u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint ar = tid >> 2u, ac = (tid & 3u) << 3u;
+    const uint br = tid >> 3u, bc = (tid & 7u) << 3u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 31u) == 0u) && ((N & 7u) == 0u);
+
+    if (fast_tile) {
+        const device half* Ap0 = A + ulong(m0 + ar) * K + ac;
+        const device half* Ap1 = A + ulong(m0 + ar + 32u) * K + ac;
+        const device half* Bp0 = B + ulong(br) * N + n0 + bc;
+        const device half* Bp1 = B + ulong(br + 16u) * N + n0 + bc;
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            *(threadgroup uint4*)(As + ar * LDA + ac)         = *(const device uint4*)(Ap0 + k0);
+            *(threadgroup uint4*)(As + (ar + 32u) * LDA + ac) = *(const device uint4*)(Ap1 + k0);
+            const ulong k0N = ulong(k0) * N;
+            *(threadgroup uint4*)(Bs + br * LDB + bc)         = *(const device uint4*)(Bp0 + k0N);
+            *(threadgroup uint4*)(Bs + (br + 16u) * LDB + bc) = *(const device uint4*)(Bp1 + k0N);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) simdgroup_load(bf[j], Bs + kk * LDB + (sn + j * 8u), LDB);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (uint k0 = 0; k0 < K; k0 += BK) {
+            const uint gr0 = m0 + ar, gr1 = gr0 + 32u;
+            const uint bk0 = k0 + br, bk1 = bk0 + 16u;
+            #pragma unroll
+            for (uint u = 0; u < 8u; ++u) {
+                const uint ak = k0 + ac + u;
+                const uint bn = n0 + bc + u;
+                As[ar * LDA + ac + u]         = (gr0 < M && ak < K) ? A[ulong(gr0) * K + ak] : 0.0h;
+                As[(ar + 32u) * LDA + ac + u] = (gr1 < M && ak < K) ? A[ulong(gr1) * K + ak] : 0.0h;
+                Bs[br * LDB + bc + u]         = (bk0 < K && bn < N) ? B[ulong(bk0) * N + bn] : 0.0h;
+                Bs[(br + 16u) * LDB + bc + u] = (bk1 < K && bn < N) ? B[ulong(bk1) * N + bn] : 0.0h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0; kk < BK; kk += 8u) {
+                simdgroup_half8x8 af[4], bf[4];
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) simdgroup_load(bf[j], Bs + kk * LDB + (sn + j * 8u), LDB);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N)      C[ulong(gr) * N + gc]      = half(acc[i][j].thread_elements()[0]);
+                if (gc + 1u < N) C[ulong(gr) * N + gc + 1u] = half(acc[i][j].thread_elements()[1]);
+            }
+        }
+    }
+}
+
+// 7. Bandwidth-saturated GEMV / small-M (M <= 8) kernels (NT & NN, bf16 & half)
+template<typename T, bool HAS_BIAS, bool ADD_C>
+void gemv_nt_epilogue_impl(
+    const device T* A, const device T* B, device T* C, const device T* bias,
+    uint M, uint N, uint K,
+    uint tgid, uint sgid, uint lane
+) {
+    const uint n = tgid * 8u + sgid;
+    if (n >= N) return;
+    float acc[8];
+    #pragma unroll
+    for (uint m = 0; m < 8u; ++m) acc[m] = 0.0f;
+    const device T* brow = B + ulong(n) * K;
+    for (uint k = lane; k < K; k += 32u) {
+        float bv = float(brow[k]);
+        for (uint m = 0; m < M; ++m) {
+            acc[m] += float(A[ulong(m) * K + k]) * bv;
+        }
+    }
+    const float bval = (HAS_BIAS && lane == 0u) ? float(bias[n]) : 0.0f;
+    for (uint m = 0; m < M; ++m) {
+        float sum = simd_sum(acc[m]);
+        if (lane == 0u) {
+            if (HAS_BIAS) sum += bval;
+            if (ADD_C)    sum += float(C[ulong(m) * N + n]);
+            C[ulong(m) * N + n] = T(sum);
+        }
+    }
+}
+
+kernel void gemv_bf16_nt(
+    const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { gemv_nt_epilogue_impl<bfloat, false, false>(A, B, C, A, M, N, K, tgid, sgid, lane); }
+
+kernel void gemv_bf16_nt_bias(
+    const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    const device bfloat* bias [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { gemv_nt_epilogue_impl<bfloat, true, false>(A, B, C, bias, M, N, K, tgid, sgid, lane); }
+
+kernel void gemv_bf16_nt_add(
+    const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { gemv_nt_epilogue_impl<bfloat, false, true>(A, B, C, A, M, N, K, tgid, sgid, lane); }
+
+kernel void gemv_bf16_nt_bias_add(
+    const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    const device bfloat* bias [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { gemv_nt_epilogue_impl<bfloat, true, true>(A, B, C, bias, M, N, K, tgid, sgid, lane); }
+
+kernel void gemv_h16_nt(
+    const device half* A [[buffer(0)]], const device half* B [[buffer(1)]], device half* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) { gemv_nt_epilogue_impl<half, false, false>(A, B, C, A, M, N, K, tgid, sgid, lane); }
+
+template<typename T>
+void gemv_nn_impl(
+    const device T* A, const device T* B, device T* C,
+    uint M, uint N, uint K,
+    threadgroup float* As,
+    uint tgid, uint tid
+) {
+    constexpr uint BK = 32u;
+    const uint n = tgid * 256u + tid;
+    float acc[8];
+    #pragma unroll
+    for (uint m = 0; m < 8u; ++m) acc[m] = 0.0f;
+    for (uint k0 = 0; k0 < K; k0 += BK) {
+        if (tid < M * BK) {
+            uint m = tid / BK, kk = tid % BK;
+            uint gk = k0 + kk;
+            As[tid] = (gk < K) ? float(A[ulong(m) * K + gk]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (n < N) {
+            uint k_lim = min(BK, K - k0);
+            for (uint kk = 0; kk < k_lim; ++kk) {
+                float bv = float(B[ulong(k0 + kk) * N + n]);
+                for (uint m = 0; m < M; ++m) {
+                    acc[m] += As[m * BK + kk] * bv;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (n < N) {
+        for (uint m = 0; m < M; ++m) {
+            C[ulong(m) * N + n] = T(acc[m]);
+        }
+    }
+}
+
+kernel void gemv_bf16_nn(
+    const device bfloat* A [[buffer(0)]], const device bfloat* B [[buffer(1)]], device bfloat* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float As[8u * 32u];
+    gemv_nn_impl<bfloat>(A, B, C, M, N, K, As, tgid, tid);
+}
+
+kernel void gemv_h16_nn(
+    const device half* A [[buffer(0)]], const device half* B [[buffer(1)]], device half* C [[buffer(2)]],
+    constant uint& M [[buffer(3)]], constant uint& N [[buffer(4)]], constant uint& K [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float As[8u * 32u];
+    gemv_nn_impl<half>(A, B, C, M, N, K, As, tgid, tid);
+}
+
+// Legacy alias kept for pipeline symbol compatibility (routes to fast f32-unpacked MMA).
+kernel void sgemm_bf16_btrans(
+    const device ushort* A [[buffer(0)]],
+    const device ushort* B [[buffer(1)]],
+    device bfloat*       C [[buffer(2)]],
+    constant uint&       M [[buffer(3)]],
+    constant uint&       N [[buffer(4)]],
+    constant uint&       K [[buffer(5)]],
+    constant uint&       align_ok [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    // Dispatched via sgemm_bf16_f32_nt directly; stub kept only if referenced.
+    (void)A; (void)B; (void)C; (void)M; (void)N; (void)K; (void)align_ok;
+    (void)tgid; (void)ntg; (void)tid; (void)sgid;
+}
+
+// ============================================================================
+// Shared fused kernels for HiDream, Wan 2.2, Krea 2, and SDXL
+// ============================================================================
+
+// Out-of-place RMSNorm (bf16 & half): eliminates clone_data() before RMSNorm.
+template <typename T>
+inline void rms_norm_out_impl(
+    const device T* src,
+    device T*       dst,
+    const device T* weight,
+    uint            dim,
+    float           eps,
+    threadgroup float* partial,
+    uint            row,
+    uint            tid,
+    uint            tpg,
+    uint            lane,
+    uint            sg
+) {
+    ulong base = ulong(row) * dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(src[base + i]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt(partial[0] / float(dim) + eps);
+    for (uint i = tid; i < dim; i += tpg) {
+        dst[base + i] = T(float(src[base + i]) * inv * float(weight[i]));
+    }
+}
+
+kernel void rms_norm_f16_out(
+    const device bfloat* src    [[buffer(0)]],
+    device bfloat*       dst    [[buffer(1)]],
+    const device bfloat* weight [[buffer(2)]],
+    constant uint&       dim    [[buffer(3)]],
+    constant float&      eps    [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_out_impl<bfloat>(src, dst, weight, dim, eps, partial, row, tid, tpg, lane, sg);
+}
+
+kernel void rms_norm_h16_out(
+    const device half* src    [[buffer(0)]],
+    device half*       dst    [[buffer(1)]],
+    const device half* weight [[buffer(2)]],
+    constant uint&     dim    [[buffer(3)]],
+    constant float&    eps    [[buffer(4)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_out_impl<half>(src, dst, weight, dim, eps, partial, row, tid, tpg, lane, sg);
+}
+
+// Fused out-of-place RMSNorm(f32 weight) + row modulation:
+//   dst[r, i] = (src[r, i] * rsqrt(mean(src^2)+eps) * weight[i]) * (1 + scale) + shift
+// Replaces clone_data() + rms_norm_wf32 + modulate_rows (3 passes -> 1 pass).
+template <typename T>
+inline void rms_norm_wf32_modulate_out_impl(
+    const device T*     src,
+    device T*           dst,
+    const device float* weight,
+    const device T*     table,
+    const device T*     temb,
+    uint                dim,
+    float               eps,
+    uint                temb_str,
+    uint                scale_i,
+    uint                shift_i,
+    threadgroup float*  partial,
+    uint                row,
+    uint                tid,
+    uint                tpg,
+    uint                lane,
+    uint                sg
+) {
+    ulong base = ulong(row) * dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float v = float(src[base + i]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt(partial[0] / float(dim) + eps);
+    ulong tbase = ulong(row) * temb_str;
+    uint s_off = scale_i * dim;
+    uint h_off = shift_i * dim;
+    for (uint i = tid; i < dim; i += tpg) {
+        float normed = float(src[base + i]) * inv * weight[i];
+        float scale = float(table[s_off + i]) + float(temb[tbase + s_off + i]);
+        float shift = float(table[h_off + i]) + float(temb[tbase + h_off + i]);
+        dst[base + i] = T(normed * (1.0f + scale) + shift);
+    }
+}
+
+kernel void rms_norm_wf32_modulate_f16_out(
+    const device bfloat* src      [[buffer(0)]],
+    device bfloat*       dst      [[buffer(1)]],
+    const device float*  weight   [[buffer(2)]],
+    const device bfloat* table    [[buffer(3)]],
+    const device bfloat* temb     [[buffer(4)]],
+    constant uint&       dim      [[buffer(5)]],
+    constant float&      eps      [[buffer(6)]],
+    constant uint&       temb_str [[buffer(7)]],
+    constant uint&       scale_i  [[buffer(8)]],
+    constant uint&       shift_i  [[buffer(9)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_wf32_modulate_out_impl<bfloat>(
+        src, dst, weight, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+kernel void rms_norm_wf32_modulate_h16_out(
+    const device half*  src      [[buffer(0)]],
+    device half*        dst      [[buffer(1)]],
+    const device float* weight   [[buffer(2)]],
+    const device half*  table    [[buffer(3)]],
+    const device half*  temb     [[buffer(4)]],
+    constant uint&      dim      [[buffer(5)]],
+    constant float&     eps      [[buffer(6)]],
+    constant uint&      temb_str [[buffer(7)]],
+    constant uint&      scale_i  [[buffer(8)]],
+    constant uint&      shift_i  [[buffer(9)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    rms_norm_wf32_modulate_out_impl<half>(
+        src, dst, weight, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+// Fused out-of-place non-affine LayerNorm + row modulation (Wan 2.2 blocks):
+//   dst[r, i] = ((src[r, i] - mean) * inv_std) * (1 + scale) + shift
+// Replaces layer_norm_f16_gpu_out + modulate_rows_f16_gpu (2 full passes -> 1 pass).
+template <typename T>
+inline void layer_norm_modulate_out_impl(
+    const device T* src,
+    device T*       dst,
+    const device T* table,
+    const device T* temb,
+    uint            dim,
+    float           eps,
+    uint            temb_str,
+    uint            scale_i,
+    uint            shift_i,
+    threadgroup float* partial,
+    uint            row,
+    uint            tid,
+    uint            tpg,
+    uint            lane,
+    uint            sg
+) {
+    ulong base = ulong(row) * dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) sum += float(src[base + i]);
+    sum = simd_sum(sum);
+    if (lane == 0) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = partial[0] / float(dim);
+
+    float var = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        float d = float(src[base + i]) - mean;
+        var += d * d;
+    }
+    var = simd_sum(var);
+    if (lane == 0) partial[sg] = var;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        uint nsg = (tpg + 31) / 32;
+        float t = lane < nsg ? partial[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0) partial[0] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = rsqrt(partial[0] / float(dim) + eps);
+
+    ulong tbase = ulong(row) * temb_str;
+    uint s_off = scale_i * dim;
+    uint h_off = shift_i * dim;
+    for (uint i = tid; i < dim; i += tpg) {
+        float normed = (float(src[base + i]) - mean) * inv_std;
+        float scale = float(table[s_off + i]) + float(temb[tbase + s_off + i]);
+        float shift = float(table[h_off + i]) + float(temb[tbase + h_off + i]);
+        dst[base + i] = T(normed * (1.0f + scale) + shift);
+    }
+}
+
+kernel void layer_norm_modulate_f16_out(
+    const device bfloat* src      [[buffer(0)]],
+    device bfloat*       dst      [[buffer(1)]],
+    const device bfloat* table    [[buffer(2)]],
+    const device bfloat* temb     [[buffer(3)]],
+    constant uint&       dim      [[buffer(4)]],
+    constant float&      eps      [[buffer(5)]],
+    constant uint&       temb_str [[buffer(6)]],
+    constant uint&       scale_i  [[buffer(7)]],
+    constant uint&       shift_i  [[buffer(8)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    layer_norm_modulate_out_impl<bfloat>(
+        src, dst, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+kernel void layer_norm_modulate_h16_out(
+    const device half* src      [[buffer(0)]],
+    device half*       dst      [[buffer(1)]],
+    const device half* table    [[buffer(2)]],
+    const device half* temb     [[buffer(3)]],
+    constant uint&     dim      [[buffer(4)]],
+    constant float&    eps      [[buffer(5)]],
+    constant uint&     temb_str [[buffer(6)]],
+    constant uint&     scale_i  [[buffer(7)]],
+    constant uint&     shift_i  [[buffer(8)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    layer_norm_modulate_out_impl<half>(
+        src, dst, table, temb, dim, eps, temb_str, scale_i, shift_i, partial, row, tid, tpg, lane, sg);
+}
+
+// Fused SwiGLU split: input [n_rows, 2*hidden] ([gate | up]) -> out [n_rows, hidden]
+// out[r, j] = silu(in[r, j]) * in[r, hidden + j].
+kernel void swiglu_split_f16(
+    const device bfloat* in_buf [[buffer(0)]],
+    device bfloat*       out    [[buffer(1)]],
+    constant uint&       hidden [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong r = ulong(gid) / hidden;
+    ulong j = ulong(gid) % hidden;
+    ulong base = r * (ulong(hidden) * 2u);
+    float g = float(in_buf[base + j]);
+    float u = float(in_buf[base + hidden + j]);
+    out[gid] = bfloat((g / (1.0f + exp(-g))) * u);
+}
+
+kernel void swiglu_split_h16(
+    const device half* in_buf [[buffer(0)]],
+    device half*       out    [[buffer(1)]],
+    constant uint&     hidden [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong r = ulong(gid) / hidden;
+    ulong j = ulong(gid) % hidden;
+    ulong base = r * (ulong(hidden) * 2u);
+    float g = float(in_buf[base + j]);
+    float u = float(in_buf[base + hidden + j]);
+    out[gid] = half((g / (1.0f + exp(-g))) * u);
+}
+
+// Single-dispatch 3-way column split [rows, ca + cb + cc] -> a[rows, ca], b[rows, cb], c[rows, cc].
+// Works on both bfloat and half (raw 16-bit elements).
+kernel void split_3_u16(
+    const device ushort* src [[buffer(0)]],
+    device ushort*       a   [[buffer(1)]],
+    device ushort*       b   [[buffer(2)]],
+    device ushort*       c   [[buffer(3)]],
+    constant uint&       ca  [[buffer(4)]],
+    constant uint&       cb  [[buffer(5)]],
+    constant uint&       cc  [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = ca + cb + cc;
+    ulong row = ulong(gid) / total;
+    uint col = uint(ulong(gid) % total);
+    ushort v = src[gid];
+    if (col < ca) {
+        a[row * ca + col] = v;
+    } else if (col < ca + cb) {
+        b[row * cb + (col - ca)] = v;
+    } else {
+        c[row * cc + (col - ca - cb)] = v;
+    }
+}
+
+// Single-dispatch 4-way column split [rows, ca + cb + cc + cd] -> a, b, c, d.
+kernel void split_4_u16(
+    const device ushort* src [[buffer(0)]],
+    device ushort*       a   [[buffer(1)]],
+    device ushort*       b   [[buffer(2)]],
+    device ushort*       c   [[buffer(3)]],
+    device ushort*       d   [[buffer(4)]],
+    constant uint&       ca  [[buffer(5)]],
+    constant uint&       cb  [[buffer(6)]],
+    constant uint&       cc  [[buffer(7)]],
+    constant uint&       cd  [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = ca + cb + cc + cd;
+    ulong row = ulong(gid) / total;
+    uint col = uint(ulong(gid) % total);
+    ushort v = src[gid];
+    if (col < ca) {
+        a[row * ca + col] = v;
+    } else if (col < ca + cb) {
+        b[row * cb + (col - ca)] = v;
+    } else if (col < ca + cb + cc) {
+        c[row * cc + (col - ca - cb)] = v;
+    } else {
+        d[row * cd + (col - ca - cb - cc)] = v;
+    }
+}
+
+// Single-dispatch per-head sequence concatenation:
+//   prefix [h, l_pre, dh] ++ suffix [h, l_suf, dh] -> out [h, l_pre + l_suf, dh]
+kernel void concat_seq_hl_u16(
+    const device ushort* pre [[buffer(0)]],
+    const device ushort* suf [[buffer(1)]],
+    device ushort*       out [[buffer(2)]],
+    constant uint&       l_pre [[buffer(3)]],
+    constant uint&       l_suf [[buffer(4)]],
+    constant uint&       dh    [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint l_tot = l_pre + l_suf;
+    uint elem = gid % dh;
+    ulong tok = ulong(gid) / dh;
+    uint t = uint(tok % l_tot);
+    ulong h = tok / l_tot;
+    if (t < l_pre) {
+        out[gid] = pre[(h * l_pre + t) * dh + elem];
+    } else {
+        out[gid] = suf[(h * l_suf + (t - l_pre)) * dh + elem];
+    }
+}
+
+// Batched im2col producing row-major [N * H_out * W_out, C_in * kH * kW]
+// so a single sgemm_a_btrans computes Conv2d across all batches (e.g. N=2 CFG)
+// reading conv weights once instead of N times.
+kernel void im2col_batched_nhwc_f16(
+    const device bfloat* inp   [[buffer(0)]],  // [N, C_in, H_in, W_in]
+    device bfloat*       col   [[buffer(1)]],  // [N * H_out * W_out, C_in * kH * kW]
+    constant uint&       c_in  [[buffer(2)]],
+    constant uint&       h_in  [[buffer(3)]],
+    constant uint&       w_in  [[buffer(4)]],
+    constant uint&       kh    [[buffer(5)]],
+    constant uint&       kw    [[buffer(6)]],
+    constant uint&       stride [[buffer(7)]],
+    constant uint&       pad   [[buffer(8)]],
+    constant uint&       h_out [[buffer(9)]],
+    constant uint&       w_out [[buffer(10)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint kk = c_in * kh * kw;
+    uint hw_out = h_out * w_out;
+    uint col_idx = gid % kk;
+    ulong row_idx = ulong(gid) / kk;
+    uint n_idx = uint(row_idx / hw_out);
+    uint spatial = uint(row_idx % hw_out);
+    uint oh = spatial / w_out;
+    uint ow = spatial % w_out;
+    uint kh_kw = kh * kw;
+    uint ci = col_idx / kh_kw;
+    uint kpos = col_idx % kh_kw;
+    uint ky = kpos / kw;
+    uint kx = kpos % kw;
+    int ih = int(oh * stride + ky) - int(pad);
+    int iw = int(ow * stride + kx) - int(pad);
+    if (ih >= 0 && ih < int(h_in) && iw >= 0 && iw < int(w_in)) {
+        ulong src_off = ((ulong(n_idx) * c_in + ci) * h_in + uint(ih)) * w_in + uint(iw);
+        col[gid] = inp[src_off];
+    } else {
+        col[gid] = bfloat(0.0f);
+    }
+}
+
+// Fused NHWC -> NCHW + optional per-channel bias:
+//   src [N, HW, C] -> dst [N, C, HW], dst[n, c, j] = src[n, j, c] + bias[c]
+kernel void nhwc_to_nchw_bias_f16(
+    const device bfloat* src  [[buffer(0)]],
+    device bfloat*       dst  [[buffer(1)]],
+    const device bfloat* bias [[buffer(2)]],
+    constant uint&       c    [[buffer(3)]],
+    constant uint&       hw   [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint chw = c * hw;
+    uint ni = gid / chw;
+    uint pos = gid % chw;
+    uint ci = pos / hw;
+    uint j  = pos % hw;
+    ulong src_idx = (ulong(ni) * hw + j) * c + ci;
+    dst[gid] = bfloat(float(src[src_idx]) + float(bias[ci]));
+}
+
+// ---------- Winograd F(2x2, 3x3), direct small-C 3x3 conv & SDXL fused ops ---
+
+struct WinogradInParams {
+    uint N;
+    uint C_in;
+    uint H;
+    uint W;
+    uint n_tw;
+    uint th_start;
+    uint n_th_strip;
+};
+
+// Winograd F(2x2, 3x3) input transform: NCHW [N, C_in, H, W] -> V [16, P, C_in]
+// where P = N * n_th_strip * n_tw. 128 threads/TG, BC=32 channels, BW=8 tiles.
+// Coalesced NCHW reads into 9.1 KB bank-conflict-free smem -> B^T d B -> coalesced V writes.
+kernel void winograd_in_f16(
+    const device bfloat*       inp   [[buffer(0)]],
+    device bfloat*             V_buf [[buffer(1)]],
+    constant WinogradInParams& p     [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    // 32 channels x (4 rows x 18 cols + 1 pad = 73 floats/ch) = 2336 floats = 9,344 bytes.
+    constexpr uint CH_STRIDE = 73u;
+    threadgroup float patch[32u * CH_STRIDE];
+
+    const uint tw0 = tgid.x * 8u;
+    const uint c0  = tgid.y * 32u;
+    const uint n_idx    = tgid.z / p.n_th_strip;
+    const uint th_local = tgid.z % p.n_th_strip;
+    const uint th_abs   = p.th_start + th_local;
+
+    // Phase 1: coalesced NCHW load (16 consecutive lanes read 16 consecutive W pixels).
+    const uint grp16 = tid >> 4u;  // 0..7
+    const uint lx    = tid & 15u;  // 0..15
+    for (uint it = 0u; it < 16u; ++it) {
+        uint row_id = it * 8u + grp16; // 0..127 -> (lc 0..31, r 0..3)
+        uint lc = row_id >> 2u;
+        uint r  = row_id & 3u;
+        uint c  = c0 + lc;
+        int  ih = int(2u * th_abs + r) - 1;
+        uint dst_off = lc * CH_STRIDE + r * 18u;
+        if (c < p.C_in && ih >= 0 && ih < int(p.H)) {
+            const device bfloat* row_p = inp + ((ulong(n_idx) * p.C_in + c) * p.H + uint(ih)) * p.W;
+            int iw0 = int(2u * tw0 + lx) - 1;
+            patch[dst_off + lx] = (iw0 >= 0 && iw0 < int(p.W)) ? float(row_p[uint(iw0)]) : 0.0f;
+            if (lx < 2u) {
+                int iw1 = int(2u * tw0 + 16u + lx) - 1;
+                patch[dst_off + 16u + lx] = (iw1 >= 0 && iw1 < int(p.W)) ? float(row_p[uint(iw1)]) : 0.0f;
+            }
+        } else {
+            patch[dst_off + lx] = 0.0f;
+            if (lx < 2u) {
+                patch[dst_off + 16u + lx] = 0.0f;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: B^T d B transform + coalesced writes along C_in (32 consecutive lanes = 32 channels).
+    const uint lc  = tid & 31u;
+    const uint sg  = tid >> 5u; // 0..3
+    const uint c   = c0 + lc;
+    const ulong P  = ulong(p.N) * p.n_th_strip * p.n_tw;
+    const ulong stride_alpha = P * p.C_in;
+
+    if (c < p.C_in) {
+        const uint ch_base = lc * CH_STRIDE;
+        for (uint ltw = sg; ltw < 8u; ltw += 4u) {
+            uint tw = tw0 + ltw;
+            if (tw >= p.n_tw) continue;
+            uint s0 = 2u * ltw;
+            float d00 = patch[ch_base +  0u + s0 + 0u], d01 = patch[ch_base +  0u + s0 + 1u], d02 = patch[ch_base +  0u + s0 + 2u], d03 = patch[ch_base +  0u + s0 + 3u];
+            float d10 = patch[ch_base + 18u + s0 + 0u], d11 = patch[ch_base + 18u + s0 + 1u], d12 = patch[ch_base + 18u + s0 + 2u], d13 = patch[ch_base + 18u + s0 + 3u];
+            float d20 = patch[ch_base + 36u + s0 + 0u], d21 = patch[ch_base + 36u + s0 + 1u], d22 = patch[ch_base + 36u + s0 + 2u], d23 = patch[ch_base + 36u + s0 + 3u];
+            float d30 = patch[ch_base + 54u + s0 + 0u], d31 = patch[ch_base + 54u + s0 + 1u], d32 = patch[ch_base + 54u + s0 + 2u], d33 = patch[ch_base + 54u + s0 + 3u];
+
+            // t = B^T * d
+            float t00 = d00 - d20, t01 = d01 - d21, t02 = d02 - d22, t03 = d03 - d23;
+            float t10 = d10 + d20, t11 = d11 + d21, t12 = d12 + d22, t13 = d13 + d23;
+            float t20 = d20 - d10, t21 = d21 - d11, t22 = d22 - d12, t23 = d23 - d13;
+            float t30 = d10 - d30, t31 = d11 - d31, t32 = d12 - d32, t33 = d13 - d33;
+
+            // v = t * B
+            const ulong p_idx = ulong(tgid.z) * p.n_tw + tw;
+            const ulong base  = p_idx * p.C_in + c;
+            V_buf[ 0ul * stride_alpha + base] = bfloat(t00 - t02);
+            V_buf[ 1ul * stride_alpha + base] = bfloat(t01 + t02);
+            V_buf[ 2ul * stride_alpha + base] = bfloat(t02 - t01);
+            V_buf[ 3ul * stride_alpha + base] = bfloat(t01 - t03);
+
+            V_buf[ 4ul * stride_alpha + base] = bfloat(t10 - t12);
+            V_buf[ 5ul * stride_alpha + base] = bfloat(t11 + t12);
+            V_buf[ 6ul * stride_alpha + base] = bfloat(t12 - t11);
+            V_buf[ 7ul * stride_alpha + base] = bfloat(t11 - t13);
+
+            V_buf[ 8ul * stride_alpha + base] = bfloat(t20 - t22);
+            V_buf[ 9ul * stride_alpha + base] = bfloat(t21 + t22);
+            V_buf[10ul * stride_alpha + base] = bfloat(t22 - t21);
+            V_buf[11ul * stride_alpha + base] = bfloat(t21 - t23);
+
+            V_buf[12ul * stride_alpha + base] = bfloat(t30 - t32);
+            V_buf[13ul * stride_alpha + base] = bfloat(t31 + t32);
+            V_buf[14ul * stride_alpha + base] = bfloat(t32 - t31);
+            V_buf[15ul * stride_alpha + base] = bfloat(t31 - t33);
+        }
+    }
+}
+
+struct WinogradOutParams {
+    uint N;
+    uint C_out;
+    uint H;
+    uint W;
+    uint n_tw;
+    uint th_start;
+    uint n_th_strip;
+    uint flags; // bit0=bias[C_out], bit1=temb[N,C_out], bit2=residual[N,C_out,H,W]
+};
+
+// Winograd F(2x2, 3x3) output transform: M [16, P, C_out] -> NCHW [N, C_out, H, W]
+// with optional fused bias, per-batch temb broadcast add, and residual add.
+kernel void winograd_out_f16(
+    const device bfloat*        M_buf    [[buffer(0)]],
+    device bfloat*              out      [[buffer(1)]],
+    const device bfloat*        bias     [[buffer(2)]],
+    const device bfloat*        temb     [[buffer(3)]],
+    const device bfloat*        residual [[buffer(4)]],
+    constant WinogradOutParams& p        [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    // 32 channels x (2 rows x 16 cols + 1 pad = 33 floats/ch) = 1056 floats = 4,224 bytes.
+    constexpr uint Y_STRIDE = 33u;
+    threadgroup float y_stg[32u * Y_STRIDE];
+
+    const uint tw0 = tgid.x * 8u;
+    const uint c0  = tgid.y * 32u;
+    const uint n_idx    = tgid.z / p.n_th_strip;
+    const uint th_local = tgid.z % p.n_th_strip;
+    const uint th_abs   = p.th_start + th_local;
+
+    const bool has_bias = (p.flags & 1u) != 0u;
+    const bool has_temb = (p.flags & 2u) != 0u;
+    const bool has_res  = (p.flags & 4u) != 0u;
+
+    // Phase 1: coalesced reads from M_buf along C_out -> A^T M A + bias/temb -> y_stg.
+    const uint lc  = tid & 31u;
+    const uint sg  = tid >> 5u; // 0..3
+    const uint c   = c0 + lc;
+    const ulong P  = ulong(p.N) * p.n_th_strip * p.n_tw;
+    const ulong stride_alpha = P * p.C_out;
+
+    if (c < p.C_out) {
+        float add_val = 0.0f;
+        if (has_bias) add_val += float(bias[c]);
+        if (has_temb) add_val += float(temb[ulong(n_idx) * p.C_out + c]);
+        const uint ch_base = lc * Y_STRIDE;
+
+        for (uint ltw = sg; ltw < 8u; ltw += 4u) {
+            uint tw = tw0 + ltw;
+            if (tw >= p.n_tw) continue;
+            const ulong p_idx = ulong(tgid.z) * p.n_tw + tw;
+            const ulong base  = p_idx * p.C_out + c;
+
+            float m00 = float(M_buf[ 0ul * stride_alpha + base]);
+            float m01 = float(M_buf[ 1ul * stride_alpha + base]);
+            float m02 = float(M_buf[ 2ul * stride_alpha + base]);
+            float m03 = float(M_buf[ 3ul * stride_alpha + base]);
+            float m10 = float(M_buf[ 4ul * stride_alpha + base]);
+            float m11 = float(M_buf[ 5ul * stride_alpha + base]);
+            float m12 = float(M_buf[ 6ul * stride_alpha + base]);
+            float m13 = float(M_buf[ 7ul * stride_alpha + base]);
+            float m20 = float(M_buf[ 8ul * stride_alpha + base]);
+            float m21 = float(M_buf[ 9ul * stride_alpha + base]);
+            float m22 = float(M_buf[10ul * stride_alpha + base]);
+            float m23 = float(M_buf[11ul * stride_alpha + base]);
+            float m30 = float(M_buf[12ul * stride_alpha + base]);
+            float m31 = float(M_buf[13ul * stride_alpha + base]);
+            float m32 = float(M_buf[14ul * stride_alpha + base]);
+            float m33 = float(M_buf[15ul * stride_alpha + base]);
+
+            // t = A^T * m
+            float t00 = m00 + m10 + m20, t01 = m01 + m11 + m21, t02 = m02 + m12 + m22, t03 = m03 + m13 + m23;
+            float t10 = m10 - m20 - m30, t11 = m11 - m21 - m31, t12 = m12 - m22 - m32, t13 = m13 - m23 - m33;
+
+            // y = t * A + add_val
+            y_stg[ch_base +  0u + 2u * ltw + 0u] = (t00 + t01 + t02) + add_val;
+            y_stg[ch_base +  0u + 2u * ltw + 1u] = (t01 - t02 - t03) + add_val;
+            y_stg[ch_base + 16u + 2u * ltw + 0u] = (t10 + t11 + t12) + add_val;
+            y_stg[ch_base + 16u + 2u * ltw + 1u] = (t11 - t12 - t13) + add_val;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: coalesced NCHW stores (16 consecutive lanes write 16 consecutive W pixels).
+    const uint grp16 = tid >> 4u; // 0..7
+    const uint lx    = tid & 15u; // 0..15
+    const uint ow    = 2u * tw0 + lx;
+    if (ow < p.W) {
+        for (uint it = 0u; it < 8u; ++it) {
+            uint row_id = it * 8u + grp16; // 0..63 -> (lc 0..31, dy 0..1)
+            uint lc_w = row_id >> 1u;
+            uint dy   = row_id & 1u;
+            uint c_w  = c0 + lc_w;
+            uint oh   = 2u * th_abs + dy;
+            if (c_w < p.C_out && oh < p.H) {
+                ulong dst_idx = ((ulong(n_idx) * p.C_out + c_w) * p.H + oh) * p.W + ow;
+                float v = y_stg[lc_w * Y_STRIDE + dy * 16u + lx];
+                if (has_res) v += float(residual[dst_idx]);
+                out[dst_idx] = bfloat(v);
+            }
+        }
+    }
+}
+
+struct DirectConv3x3Params {
+    uint N;
+    uint in_c;
+    uint out_c;
+    uint H;
+    uint W;
+    uint has_bias;
+};
+
+// Zero-scratch direct 3x3 stride-1 pad-1 conv for small out_channels <= 16
+// (e.g., VAE conv_out 128->3 @ 1024x1024, UNet conv_out 320->4 @ 128x128).
+// Eliminates 2.4 GB im2col allocation and runs in ~1 ms at 1024x1024.
+kernel void conv2d_3x3_direct_f16(
+    const device bfloat*          inp    [[buffer(0)]],
+    const device bfloat*          weight [[buffer(1)]],
+    const device bfloat*          bias   [[buffer(2)]],
+    device bfloat*                out    [[buffer(3)]],
+    constant DirectConv3x3Params& p      [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float patch[18u * 18u];
+    const uint lx  = lid.x;
+    const uint ly  = lid.y;
+    const uint tid = ly * 16u + lx;
+    const uint ox  = tgid.x * 16u + lx;
+    const uint oy  = tgid.y * 16u + ly;
+    const uint n_idx = tgid.z;
+    const uint oc_n = p.out_c;
+
+    float acc[16];
+    for (uint oc = 0u; oc < oc_n; ++oc) {
+        acc[oc] = (p.has_bias != 0u) ? float(bias[oc]) : 0.0f;
+    }
+
+    const int base_y = int(tgid.y * 16u) - 1;
+    const int base_x = int(tgid.x * 16u) - 1;
+    const ulong n_in_off = ulong(n_idx) * p.in_c;
+
+    for (uint ic = 0u; ic < p.in_c; ++ic) {
+        const ulong ic_off = (n_in_off + ic) * p.H * p.W;
+        for (uint idx = tid; idx < 324u; idx += 256u) {
+            uint py = idx / 18u;
+            uint px = idx % 18u;
+            int iy = base_y + int(py);
+            int ix = base_x + int(px);
+            patch[idx] = (iy >= 0 && iy < int(p.H) && ix >= 0 && ix < int(p.W))
+                ? float(inp[ic_off + ulong(uint(iy)) * p.W + uint(ix)])
+                : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint kk = 0; kk < GK; kk += 8u) {
-            simdgroup_bfloat8x8 af[4], bf[4];
+        const uint p0 = ly * 18u + lx;
+        float v00 = patch[p0 +  0u], v01 = patch[p0 +  1u], v02 = patch[p0 +  2u];
+        float v10 = patch[p0 + 18u], v11 = patch[p0 + 19u], v12 = patch[p0 + 20u];
+        float v20 = patch[p0 + 36u], v21 = patch[p0 + 37u], v22 = patch[p0 + 38u];
+
+        for (uint oc = 0u; oc < oc_n; ++oc) {
+            const device bfloat* w = weight + (ulong(oc) * p.in_c + ic) * 9u;
+            float s = acc[oc];
+            s = fma(v00, float(w[0]), s);
+            s = fma(v01, float(w[1]), s);
+            s = fma(v02, float(w[2]), s);
+            s = fma(v10, float(w[3]), s);
+            s = fma(v11, float(w[4]), s);
+            s = fma(v12, float(w[5]), s);
+            s = fma(v20, float(w[6]), s);
+            s = fma(v21, float(w[7]), s);
+            s = fma(v22, float(w[8]), s);
+            acc[oc] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (oy < p.H && ox < p.W) {
+        const ulong n_out_off = ulong(n_idx) * oc_n;
+        const ulong hw_off = ulong(oy) * p.W + ox;
+        const ulong hw_tot = ulong(p.H) * p.W;
+        for (uint oc = 0u; oc < oc_n; ++oc) {
+            out[(n_out_off + oc) * hw_tot + hw_off] = bfloat(acc[oc]);
+        }
+    }
+}
+
+// Fused out-of-place GroupNorm + NCHW->NHWC transpose.
+// Replaces clone_data + groupnorm_f16 + nchw_to_nhwc_f16 (3 ops -> 1).
+kernel void groupnorm_nchw_to_nhwc_f16_out(
+    const device bfloat* src        [[buffer(0)]],
+    device bfloat*       dst        [[buffer(1)]],
+    const device bfloat* gamma      [[buffer(2)]],
+    const device bfloat* beta       [[buffer(3)]],
+    constant uint&       group_size [[buffer(4)]],
+    constant uint&       cg         [[buffer(5)]],
+    constant uint&       hw         [[buffer(6)]],
+    constant uint&       num_groups [[buffer(7)]],
+    constant float&      eps        [[buffer(8)]],
+    threadgroup float*   scratch    [[threadgroup(0)]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint gid  [[threadgroup_position_in_grid]]
+) {
+    uint group_idx = gid;
+    ulong group_offset = ulong(group_idx) * group_size;
+    uint n_idx = group_idx / num_groups;
+    uint g     = group_idx % num_groups;
+    uint total_c = num_groups * cg;
+
+    float mean, inv_std;
+    if ((hw & 3u) == 0u) {
+        const device ushort* src_u16 = (const device ushort*)src;
+        uint hw4 = hw >> 2u;
+        float local_sum = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(src_u16 + c_off + (j4 << 2u)));
+                local_sum += (v.x + v.y) + (v.z + v.w);
+            }
+        }
+        mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+        float local_var = 0.0f;
+        for (uint ci = 0u; ci < cg; ++ci) {
+            ulong c_off = group_offset + ulong(ci) * hw;
+            for (uint j4 = tid; j4 < hw4; j4 += tpg) {
+                float4 v = bf16x4_to_f32x4(*(const device ushort4*)(src_u16 + c_off + (j4 << 2u)));
+                float4 d = v - mean;
+                local_var += dot(d, d);
+            }
+        }
+        float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+        inv_std = rsqrt(var + eps);
+    } else {
+        float local_sum = 0.0f;
+        for (uint i = tid; i < group_size; i += tpg) local_sum += float(src[group_offset + i]);
+        mean = tg_reduce_sum(local_sum, scratch, lane, sg, tpg) / float(group_size);
+        float local_var = 0.0f;
+        for (uint i = tid; i < group_size; i += tpg) {
+            float d = float(src[group_offset + i]) - mean;
+            local_var += d * d;
+        }
+        float var = tg_reduce_sum(local_var, scratch, lane, sg, tpg) / float(group_size);
+        inv_std = rsqrt(var + eps);
+    }
+
+    const ulong dst_n_base = ulong(n_idx) * hw * total_c;
+    for (uint ci = 0u; ci < cg; ++ci) {
+        uint ch = g * cg + ci;
+        float sc = inv_std * float(gamma[ch]);
+        float sh = float(beta[ch]) - mean * sc;
+        ulong c_off = group_offset + ulong(ci) * hw;
+        for (uint j = tid; j < hw; j += tpg) {
+            float v = float(src[c_off + j]);
+            dst[dst_n_base + ulong(j) * total_c + ch] = bfloat(v * sc + sh);
+        }
+    }
+}
+
+// Fused NHWC->NCHW + residual add (3D grid (hw, c, n), zero integer divisions).
+// dst[n, c, j] = src[n, j, c] + residual[n, c, j]
+kernel void nhwc_to_nchw_add_f16(
+    const device bfloat* src      [[buffer(0)]],
+    const device bfloat* residual [[buffer(1)]],
+    device bfloat*       dst      [[buffer(2)]],
+    constant uint&       c        [[buffer(3)]],
+    constant uint&       hw       [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= hw || gid.y >= c) return;
+    ulong nchw_idx = (ulong(gid.z) * c + gid.y) * hw + gid.x;
+    ulong nhwc_idx = (ulong(gid.z) * hw + gid.x) * c + gid.y;
+    dst[nchw_idx] = bfloat(float(src[nhwc_idx]) + float(residual[nchw_idx]));
+}
+
+// Vectorized 2D GeGLU split (hidden % 4 == 0, zero integer divisions).
+kernel void geglu_split_vec4_f16(
+    const device ushort* in_buf [[buffer(0)]],
+    device bfloat*       out    [[buffer(1)]],
+    constant uint&       hidden [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x << 2u;
+    if (col >= hidden) return;
+    ulong row_in  = ulong(gid.y) * (ulong(hidden) * 2u);
+    ulong row_out = ulong(gid.y) * hidden;
+    float4 a = bf16x4_to_f32x4(*(const device ushort4*)(in_buf + row_in + col));
+    float4 b = bf16x4_to_f32x4(*(const device ushort4*)(in_buf + row_in + hidden + col));
+    float4 arg = clamp(0.7978845608028654f * (b + 0.044715f * b * b * b), float4(-10.0f), float4(10.0f));
+    float4 res = a * (0.5f * b * (1.0f + tanh(arg)));
+    out[row_out + col + 0u] = bfloat(res.x);
+    out[row_out + col + 1u] = bfloat(res.y);
+    out[row_out + col + 2u] = bfloat(res.z);
+    out[row_out + col + 3u] = bfloat(res.w);
+}
+
+// Vectorized 2D channel concat (8 bf16 = 16 bytes per thread via uint4, zero divisions).
+kernel void cat_channels_vec4_f16(
+    const device uint4* a   [[buffer(0)]],
+    const device uint4* b   [[buffer(1)]],
+    device uint4*       out [[buffer(2)]],
+    constant uint&      ca_v [[buffer(3)]], // (ca * hw) / 8
+    constant uint&      cb_v [[buffer(4)]], // (cb * hw) / 8
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint tot_v = ca_v + cb_v;
+    uint vi = gid.x;
+    if (vi >= tot_v) return;
+    ulong ni = ulong(gid.y);
+    out[ni * tot_v + vi] = (vi < ca_v) ? a[ni * ca_v + vi] : b[ni * cb_v + (vi - ca_v)];
+}
+
+// ============================================================================
+// Block-32 Weight-Only Quantized Apple7 MMA GEMM & GEMV (Q8_0 & Q4_0)
+//   - Q8_0: B_data [N, K] int8 + B_scales [N, K/32] half  (1.88x smaller than bf16)
+//   - Q4_0: B_data [N, K/2] packed nibbles (offset +8) + B_scales [N, K/32] half (3.56x smaller)
+//   - BM=64, BN=64, BK=32 (1 exact quant group per K-tile, 10 KB smem -> 2 TGs/core)
+//   - Fused optional bias and residual accumulate epilogues (<HAS_BIAS, ADD_C>).
+// ============================================================================
+
+template<bool HAS_BIAS, bool ADD_C>
+void sgemm_q8_0_h16_nt_impl(
+    const device ushort* A,
+    const device char*   B_data,
+    const device half*   B_scales,
+    device bfloat*       C,
+    const device ushort* bias,
+    uint M, uint N, uint K, uint align_ok,
+    threadgroup half* As,
+    threadgroup half* Bs,
+    uint2 tgid, uint2 ntg, uint tid, uint sgid
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 32u;
+    constexpr uint LDA = 40u, LDB = 40u; // 32 + 8 pad: 16B aligned rows, zero bank conflicts
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 32u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint lr = tid >> 1u;          // 0..63
+    const uint lc = (tid & 1u) << 4u;   // 0 or 16
+    const uint gr = m0 + lr;
+    const uint br = n0 + lr;
+    const uint n_groups = K >> 5u;
+
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        // Load A [64, 32] (16 bf16 -> half per thread)
+        if (gr < M) {
+            if (align_ok != 0u) {
+                const device ushort* ap = A + ulong(gr) * K + k0 + lc;
+                uint4 av0 = *(const device uint4*)(ap);
+                uint4 av1 = *(const device uint4*)(ap + 8u);
+                *(threadgroup half4*)(As + lr * LDA + lc +  0u) = bf16x4_to_f16x4(as_type<ushort4>(av0.xy));
+                *(threadgroup half4*)(As + lr * LDA + lc +  4u) = bf16x4_to_f16x4(as_type<ushort4>(av0.zw));
+                *(threadgroup half4*)(As + lr * LDA + lc +  8u) = bf16x4_to_f16x4(as_type<ushort4>(av1.xy));
+                *(threadgroup half4*)(As + lr * LDA + lc + 12u) = bf16x4_to_f16x4(as_type<ushort4>(av1.zw));
+            } else {
+                const ulong row_off = ulong(gr) * K + k0 + lc;
+                #pragma unroll
+                for (uint u = 0u; u < 16u; ++u) {
+                    As[lr * LDA + lc + u] = half(bf16_to_f32(A[row_off + u]));
+                }
+            }
+        } else {
+            *(threadgroup half4*)(As + lr * LDA + lc +  0u) = half4(0.0h);
+            *(threadgroup half4*)(As + lr * LDA + lc +  4u) = half4(0.0h);
+            *(threadgroup half4*)(As + lr * LDA + lc +  8u) = half4(0.0h);
+            *(threadgroup half4*)(As + lr * LDA + lc + 12u) = half4(0.0h);
+        }
+
+        // Load & dequantize B [64, 32] Q8_0 (16 int8 * 1 half scale per thread)
+        if (br < N) {
+            half sc = B_scales[ulong(br) * n_groups + (k0 >> 5u)];
+            const device char4* bp = (const device char4*)(B_data + ulong(br) * K + k0 + lc);
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  0u) = half4(bp[0]) * sc;
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  4u) = half4(bp[1]) * sc;
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  8u) = half4(bp[2]) * sc;
+            *(threadgroup half4*)(Bs + lr * LDB + lc + 12u) = half4(bp[3]) * sc;
+        } else {
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  0u) = half4(0.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  4u) = half4(0.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  8u) = half4(0.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc + 12u) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < BK; kk += 8u) {
+            simdgroup_half8x8 af[4], bf[4];
+            #pragma unroll
             for (uint i = 0; i < 4; ++i)
-                simdgroup_load(af[i], As + (sm + i * 8u) * GK + kk, GK);
+                simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+            #pragma unroll
             for (uint j = 0; j < 4; ++j)
-                simdgroup_load(bf[j], Bs + kk * GN + (sn + j * 8u), GN);
+                simdgroup_load(bf[j], Bs + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+            #pragma unroll
             for (uint i = 0; i < 4; ++i)
+                #pragma unroll
                 for (uint j = 0; j < 4; ++j)
                     simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // simdgroup_store has no bounds checking, so stage the tile and let the
-    // threads write it out with explicit range checks. M is routinely not a
-    // multiple of 64 (Wan runs 5070 tokens), so this edge is the common case,
-    // not a rare one.
-    // Write out half the tile at a time. The accumulators are float and
-    // `simdgroup_store` will not narrow, so C must stage as float — but a full
-    // 64x64 float tile is 16 KB, which would double this kernel's threadgroup
-    // allocation and halve how many threadgroups a core can keep resident. A
-    // 32x64 half-tile is 8 KB, the same as the A/B tiles it aliases.
-    //
-    // The split falls out for free: simdgroups 0,1 own rows 0-31 and 2,3 own
-    // rows 32-63, so each pass is exactly one row-half of the simdgroups.
-    threadgroup float* Cs = sh;
-    // `half` is a Metal type name, hence `hpart`.
-    for (uint hpart = 0; hpart < 2u; ++hpart) {
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    float b0[4], b1[4];
+    if (HAS_BIAS) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            uint gc = n0 + sn + j * 8u + fn;
+            b0[j] = (gc < N)      ? bf16_to_f32(bias[gc])      : 0.0f;
+            b1[j] = (gc + 1u < N) ? bf16_to_f32(bias[gc + 1u]) : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint row = m0 + sm + i * 8u + fm;
+        if (row < M) {
+            const ulong row_base = ulong(row) * N;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    float v0 = acc[i][j].thread_elements()[0];
+                    if (HAS_BIAS) v0 += b0[j];
+                    if (ADD_C)    v0 += float(C[row_base + gc]);
+                    C[row_base + gc] = bfloat(v0);
+                }
+                if (gc + 1u < N) {
+                    float v1 = acc[i][j].thread_elements()[1];
+                    if (HAS_BIAS) v1 += b1[j];
+                    if (ADD_C)    v1 += float(C[row_base + gc + 1u]);
+                    C[row_base + gc + 1u] = bfloat(v1);
+                }
+            }
+        }
+    }
+}
+
+template<bool HAS_BIAS, bool ADD_C>
+void sgemm_q4_0_h16_nt_impl(
+    const device ushort* A,
+    const device uchar*  B_data,
+    const device half*   B_scales,
+    device bfloat*       C,
+    const device ushort* bias,
+    uint M, uint N, uint K, uint align_ok,
+    threadgroup half* As,
+    threadgroup half* Bs,
+    uint2 tgid, uint2 ntg, uint tid, uint sgid
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 32u;
+    constexpr uint LDA = 40u, LDB = 40u;
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 32u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[4][4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint lr = tid >> 1u;          // 0..63
+    const uint lc = (tid & 1u) << 4u;   // 0 or 16
+    const uint gr = m0 + lr;
+    const uint br = n0 + lr;
+    const uint n_groups = K >> 5u;
+    const uint half_k = K >> 1u;
+
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        if (gr < M) {
+            if (align_ok != 0u) {
+                const device ushort* ap = A + ulong(gr) * K + k0 + lc;
+                uint4 av0 = *(const device uint4*)(ap);
+                uint4 av1 = *(const device uint4*)(ap + 8u);
+                *(threadgroup half4*)(As + lr * LDA + lc +  0u) = bf16x4_to_f16x4(as_type<ushort4>(av0.xy));
+                *(threadgroup half4*)(As + lr * LDA + lc +  4u) = bf16x4_to_f16x4(as_type<ushort4>(av0.zw));
+                *(threadgroup half4*)(As + lr * LDA + lc +  8u) = bf16x4_to_f16x4(as_type<ushort4>(av1.xy));
+                *(threadgroup half4*)(As + lr * LDA + lc + 12u) = bf16x4_to_f16x4(as_type<ushort4>(av1.zw));
+            } else {
+                const ulong row_off = ulong(gr) * K + k0 + lc;
+                #pragma unroll
+                for (uint u = 0u; u < 16u; ++u) {
+                    As[lr * LDA + lc + u] = half(bf16_to_f32(A[row_off + u]));
+                }
+            }
+        } else {
+            *(threadgroup half4*)(As + lr * LDA + lc +  0u) = half4(0.0h);
+            *(threadgroup half4*)(As + lr * LDA + lc +  4u) = half4(0.0h);
+            *(threadgroup half4*)(As + lr * LDA + lc +  8u) = half4(0.0h);
+            *(threadgroup half4*)(As + lr * LDA + lc + 12u) = half4(0.0h);
+        }
+
+        // Load & dequantize B [64, 32] Q4_0 (8 packed bytes -> 16 halfs per thread)
+        if (br < N) {
+            half sc = B_scales[ulong(br) * n_groups + (k0 >> 5u)];
+            const device uchar4* bp = (const device uchar4*)(B_data + ulong(br) * half_k + (k0 >> 1u) + (lc >> 1u));
+            uchar4 b0 = bp[0];
+            uchar4 b1 = bp[1];
+            half4 lo0 = half4(b0 & uchar4(uchar(15))) - half4(8.0h);
+            half4 hi0 = half4(b0 >> uchar4(uchar(4))) - half4(8.0h);
+            half4 lo1 = half4(b1 & uchar4(uchar(15))) - half4(8.0h);
+            half4 hi1 = half4(b1 >> uchar4(uchar(4))) - half4(8.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  0u) = half4(lo0.x, hi0.x, lo0.y, hi0.y) * sc;
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  4u) = half4(lo0.z, hi0.z, lo0.w, hi0.w) * sc;
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  8u) = half4(lo1.x, hi1.x, lo1.y, hi1.y) * sc;
+            *(threadgroup half4*)(Bs + lr * LDB + lc + 12u) = half4(lo1.z, hi1.z, lo1.w, hi1.w) * sc;
+        } else {
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  0u) = half4(0.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  4u) = half4(0.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc +  8u) = half4(0.0h);
+            *(threadgroup half4*)(Bs + lr * LDB + lc + 12u) = half4(0.0h);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sm / 32u == hpart) {
+
+        #pragma unroll
+        for (uint kk = 0u; kk < BK; kk += 8u) {
+            simdgroup_half8x8 af[4], bf[4];
+            #pragma unroll
             for (uint i = 0; i < 4; ++i)
+                simdgroup_load(af[i], As + (sm + i * 8u) * LDA + kk, LDA);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(bf[j], Bs + (sn + j * 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                #pragma unroll
                 for (uint j = 0; j < 4; ++j)
-                    simdgroup_store(acc[i][j], Cs + (i * 8u) * GN + (sn + j * 8u), GN);
+                    simdgroup_multiply_accumulate(acc[i][j], af[i], bf[j], acc[i][j]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint e = tid; e < 32u * GN; e += GT) {
-            uint r = e / GN, c = e % GN;
-            uint gr = m0 + hpart * 32u + r, gc = n0 + c;
-            if (gr < M && gc < N) C[gr * N + gc] = bfloat(Cs[e]);
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    float b0[4], b1[4];
+    if (HAS_BIAS) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            uint gc = n0 + sn + j * 8u + fn;
+            b0[j] = (gc < N)      ? bf16_to_f32(bias[gc])      : 0.0f;
+            b1[j] = (gc + 1u < N) ? bf16_to_f32(bias[gc + 1u]) : 0.0f;
         }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        uint row = m0 + sm + i * 8u + fm;
+        if (row < M) {
+            const ulong row_base = ulong(row) * N;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    float v0 = acc[i][j].thread_elements()[0];
+                    if (HAS_BIAS) v0 += b0[j];
+                    if (ADD_C)    v0 += float(C[row_base + gc]);
+                    C[row_base + gc] = bfloat(v0);
+                }
+                if (gc + 1u < N) {
+                    float v1 = acc[i][j].thread_elements()[1];
+                    if (HAS_BIAS) v1 += b1[j];
+                    if (ADD_C)    v1 += float(C[row_base + gc + 1u]);
+                    C[row_base + gc + 1u] = bfloat(v1);
+                }
+            }
+        }
+    }
+}
+
+#define SGEMM_QUANT_KERNEL(NAME, IMPL, DATA_T, HAS_BIAS, ADD_C) \
+kernel void NAME(                                                \
+    const device ushort* A        [[buffer(0)]],                 \
+    const device DATA_T* B_data   [[buffer(1)]],                 \
+    const device half*   B_scales [[buffer(2)]],                 \
+    device bfloat*       C        [[buffer(3)]],                 \
+    constant uint&       M        [[buffer(4)]],                 \
+    constant uint&       N        [[buffer(5)]],                 \
+    constant uint&       K        [[buffer(6)]],                 \
+    constant uint&       align_ok [[buffer(7)]],                 \
+    const device ushort* bias     [[buffer(8)]],                 \
+    uint2 tgid [[threadgroup_position_in_grid]],                 \
+    uint2 ntg  [[threadgroups_per_grid]],                        \
+    uint  tid  [[thread_index_in_threadgroup]],                  \
+    uint  sgid [[simdgroup_index_in_threadgroup]]                \
+) {                                                              \
+    threadgroup uint4 As_raw[320u];                              \
+    threadgroup uint4 Bs_raw[320u];                              \
+    IMPL<HAS_BIAS, ADD_C>(                                       \
+        A, B_data, B_scales, C, bias, M, N, K, align_ok,         \
+        (threadgroup half*)As_raw, (threadgroup half*)Bs_raw,    \
+        tgid, ntg, tid, sgid);                                   \
+}
+
+SGEMM_QUANT_KERNEL(sgemm_q8_0_h16_nt,          sgemm_q8_0_h16_nt_impl, char,  false, false)
+SGEMM_QUANT_KERNEL(sgemm_q8_0_h16_nt_bias,     sgemm_q8_0_h16_nt_impl, char,  true,  false)
+SGEMM_QUANT_KERNEL(sgemm_q8_0_h16_nt_add,      sgemm_q8_0_h16_nt_impl, char,  false, true)
+SGEMM_QUANT_KERNEL(sgemm_q8_0_h16_nt_bias_add, sgemm_q8_0_h16_nt_impl, char,  true,  true)
+
+SGEMM_QUANT_KERNEL(sgemm_q4_0_h16_nt,          sgemm_q4_0_h16_nt_impl, uchar, false, false)
+SGEMM_QUANT_KERNEL(sgemm_q4_0_h16_nt_bias,     sgemm_q4_0_h16_nt_impl, uchar, true,  false)
+SGEMM_QUANT_KERNEL(sgemm_q4_0_h16_nt_add,      sgemm_q4_0_h16_nt_impl, uchar, false, true)
+SGEMM_QUANT_KERNEL(sgemm_q4_0_h16_nt_bias_add, sgemm_q4_0_h16_nt_impl, uchar, true,  true)
+
+// Full-f32-range Apple7 MMA quantized NT GEMM (BM=64, BN=64, BK=16, 256 threads,
+// 10 KB smem -> 2 TGs/core). Used when `scoped_f32_sgemm(true)` is active (e.g.
+// Flux mlp2/linear2 and HiDream down_proj whose activations can exceed fp16 max).
+template<bool IS_Q4, bool HAS_BIAS, bool ADD_C>
+void sgemm_quant_f32_nt_impl(
+    const device ushort* A,
+    const device uchar*  B_data,
+    const device half*   B_scales,
+    device bfloat*       C,
+    const device ushort* bias,
+    uint M, uint N, uint K, uint align_ok,
+    threadgroup float* As,
+    threadgroup float* Bs,
+    uint2 tgid, uint2 ntg, uint tid, uint sgid
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = 20u, LDB = 20u; // 16 + 4 pad: 16B aligned float4 rows
+
+    uint flat = tgid.y * ntg.x + tgid.x;
+    uint grp = flat / (8u * ntg.y), rem = flat % (8u * ntg.y);
+    uint fx = grp * 8u, cw = min(8u, ntg.x - fx);
+    uint m0 = (rem / cw) * BM, n0 = (fx + rem % cw) * BN;
+    const uint sm = (sgid >> 1u) * 16u, sn = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint lr = tid >> 2u;         // 0..63
+    const uint lc = (tid & 3u) << 2u;  // 0, 4, 8, 12
+    const uint gr = m0 + lr;
+    const uint br = n0 + lr;
+    const uint n_groups = K >> 5u;
+
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        if (gr < M) {
+            if (align_ok != 0u) {
+                *(threadgroup float4*)(As + lr * LDA + lc) =
+                    bf16x4_to_f32x4(*(const device ushort4*)(A + ulong(gr) * K + k0 + lc));
+            } else {
+                const ulong row_off = ulong(gr) * K + k0 + lc;
+                #pragma unroll
+                for (uint u = 0u; u < 4u; ++u) {
+                    As[lr * LDA + lc + u] = bf16_to_f32(A[row_off + u]);
+                }
+            }
+        } else {
+            *(threadgroup float4*)(As + lr * LDA + lc) = float4(0.0f);
+        }
+
+        if (br < N) {
+            float sc = float(B_scales[ulong(br) * n_groups + (k0 >> 5u)]);
+            if (IS_Q4) {
+                ulong boff = ulong(br) * (K >> 1u) + ((k0 + lc) >> 1u);
+                uchar b0 = B_data[boff];
+                uchar b1 = B_data[boff + 1u];
+                float4 qv = float4(
+                    float(int(b0 & 15u) - 8),
+                    float(int(b0 >> 4u) - 8),
+                    float(int(b1 & 15u) - 8),
+                    float(int(b1 >> 4u) - 8)
+                );
+                *(threadgroup float4*)(Bs + lr * LDB + lc) = qv * sc;
+            } else {
+                const device char4* bp = (const device char4*)(B_data + ulong(br) * K + k0 + lc);
+                *(threadgroup float4*)(Bs + lr * LDB + lc) = float4(*bp) * sc;
+            }
+        } else {
+            *(threadgroup float4*)(Bs + lr * LDB + lc) = float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < BK; kk += 8u) {
+            simdgroup_float8x8 af[2], bf[2];
+            simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+            simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+            simdgroup_load(bf[0], Bs + (sn + 0u) * LDB + kk, LDB, ulong2(0, 0), true);
+            simdgroup_load(bf[1], Bs + (sn + 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+            simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+            simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+            simdgroup_load(bf[0], Bs + (sn + 16u) * LDB + kk, LDB, ulong2(0, 0), true);
+            simdgroup_load(bf[1], Bs + (sn + 24u) * LDB + kk, LDB, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+            simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+            simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+            simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    float b0[4], b1[4];
+    if (HAS_BIAS) {
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) {
+            uint gc = n0 + sn + j * 8u + fn;
+            b0[j] = (gc < N)      ? bf16_to_f32(bias[gc])      : 0.0f;
+            b1[j] = (gc + 1u < N) ? bf16_to_f32(bias[gc + 1u]) : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        uint row = m0 + sm + i * 8u + fm;
+        if (row < M) {
+            const ulong row_base = ulong(row) * N;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    float v0 = acc[i][j].thread_elements()[0];
+                    if (HAS_BIAS) v0 += b0[j];
+                    if (ADD_C)    v0 += float(C[row_base + gc]);
+                    C[row_base + gc] = bfloat(v0);
+                }
+                if (gc + 1u < N) {
+                    float v1 = acc[i][j].thread_elements()[1];
+                    if (HAS_BIAS) v1 += b1[j];
+                    if (ADD_C)    v1 += float(C[row_base + gc + 1u]);
+                    C[row_base + gc + 1u] = bfloat(v1);
+                }
+            }
+        }
+    }
+}
+
+#define SGEMM_QUANT_F32_KERNEL(NAME, IS_Q4, HAS_BIAS, ADD_C)      \
+kernel void NAME(                                                  \
+    const device ushort* A        [[buffer(0)]],                   \
+    const device uchar*  B_data   [[buffer(1)]],                   \
+    const device half*   B_scales [[buffer(2)]],                   \
+    device bfloat*       C        [[buffer(3)]],                   \
+    constant uint&       M        [[buffer(4)]],                   \
+    constant uint&       N        [[buffer(5)]],                   \
+    constant uint&       K        [[buffer(6)]],                   \
+    constant uint&       align_ok [[buffer(7)]],                   \
+    const device ushort* bias     [[buffer(8)]],                   \
+    uint2 tgid [[threadgroup_position_in_grid]],                   \
+    uint2 ntg  [[threadgroups_per_grid]],                          \
+    uint  tid  [[thread_index_in_threadgroup]],                    \
+    uint  sgid [[simdgroup_index_in_threadgroup]]                  \
+) {                                                                \
+    threadgroup float4 As_raw[320u];                               \
+    threadgroup float4 Bs_raw[320u];                               \
+    sgemm_quant_f32_nt_impl<IS_Q4, HAS_BIAS, ADD_C>(               \
+        A, B_data, B_scales, C, bias, M, N, K, align_ok,           \
+        (threadgroup float*)As_raw, (threadgroup float*)Bs_raw,    \
+        tgid, ntg, tid, sgid);                                     \
+}
+
+SGEMM_QUANT_F32_KERNEL(sgemm_q8_0_f32_nt,          false, false, false)
+SGEMM_QUANT_F32_KERNEL(sgemm_q8_0_f32_nt_bias,     false, true,  false)
+SGEMM_QUANT_F32_KERNEL(sgemm_q8_0_f32_nt_add,      false, false, true)
+SGEMM_QUANT_F32_KERNEL(sgemm_q8_0_f32_nt_bias_add, false, true,  true)
+
+SGEMM_QUANT_F32_KERNEL(sgemm_q4_0_f32_nt,          true,  false, false)
+SGEMM_QUANT_F32_KERNEL(sgemm_q4_0_f32_nt_bias,     true,  true,  false)
+SGEMM_QUANT_F32_KERNEL(sgemm_q4_0_f32_nt_add,      true,  false, true)
+SGEMM_QUANT_F32_KERNEL(sgemm_q4_0_f32_nt_bias_add, true,  true,  true)
+
+template<bool IS_Q4, bool HAS_BIAS, bool ADD_C>
+void gemv_quant_nt_impl(
+    const device ushort* A,
+    const device uchar*  B_data,
+    const device half*   B_scales,
+    device bfloat*       C,
+    const device ushort* bias,
+    uint M, uint N, uint K,
+    uint tgid, uint sgid, uint lane
+) {
+    uint col = tgid * 8u + sgid;
+    if (col >= N) return;
+    uint n_groups = K >> 5u;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const ulong scale_row = ulong(col) * n_groups;
+    const ulong data_row  = IS_Q4 ? (ulong(col) * (K >> 1u)) : (ulong(col) * K);
+
+    for (uint g = 0u; g < n_groups; ++g) {
+        float sc = float(B_scales[scale_row + g]);
+        float w;
+        if (IS_Q4) {
+            uchar packed = B_data[data_row + (g << 4u) + (lane >> 1u)];
+            uint nib = ((lane & 1u) == 0u) ? (packed & 15u) : (packed >> 4u);
+            w = float(int(nib) - 8) * sc;
+        } else {
+            char qv = as_type<char>(B_data[data_row + (g << 5u) + lane]);
+            w = float(qv) * sc;
+        }
+        uint k_idx = (g << 5u) + lane;
+        for (uint r = 0u; r < M; ++r) {
+            acc[r] = fma(bf16_to_f32(A[ulong(r) * K + k_idx]), w, acc[r]);
+        }
+    }
+    float bv = HAS_BIAS ? bf16_to_f32(bias[col]) : 0.0f;
+    for (uint r = 0u; r < M; ++r) {
+        float s = simd_sum(acc[r]);
+        if (lane == 0u) {
+            if (HAS_BIAS) s += bv;
+            if (ADD_C)    s += float(C[ulong(r) * N + col]);
+            C[ulong(r) * N + col] = bfloat(s);
+        }
+    }
+}
+
+#define GEMV_QUANT_KERNEL(NAME, IS_Q4, HAS_BIAS, ADD_C) \
+kernel void NAME(                                        \
+    const device ushort* A        [[buffer(0)]],         \
+    const device uchar*  B_data   [[buffer(1)]],         \
+    const device half*   B_scales [[buffer(2)]],         \
+    device bfloat*       C        [[buffer(3)]],         \
+    constant uint&       M        [[buffer(4)]],         \
+    constant uint&       N        [[buffer(5)]],         \
+    constant uint&       K        [[buffer(6)]],         \
+    const device ushort* bias     [[buffer(7)]],         \
+    uint tgid [[threadgroup_position_in_grid]],          \
+    uint sgid [[simdgroup_index_in_threadgroup]],        \
+    uint lane [[thread_index_in_simdgroup]]              \
+) {                                                      \
+    gemv_quant_nt_impl<IS_Q4, HAS_BIAS, ADD_C>(          \
+        A, B_data, B_scales, C, bias, M, N, K, tgid, sgid, lane); \
+}
+
+GEMV_QUANT_KERNEL(gemv_q8_0_nt,          false, false, false)
+GEMV_QUANT_KERNEL(gemv_q8_0_nt_bias,     false, true,  false)
+GEMV_QUANT_KERNEL(gemv_q8_0_nt_add,      false, false, true)
+GEMV_QUANT_KERNEL(gemv_q8_0_nt_bias_add, false, true,  true)
+
+GEMV_QUANT_KERNEL(gemv_q4_0_nt,          true,  false, false)
+GEMV_QUANT_KERNEL(gemv_q4_0_nt_bias,     true,  true,  false)
+GEMV_QUANT_KERNEL(gemv_q4_0_nt_add,      true,  false, true)
+GEMV_QUANT_KERNEL(gemv_q4_0_nt_bias_add, true,  true,  true)
+
+// ============================================================================
+// Orthonormal Block Fast Walsh-Hadamard Transform (bf16 [M, K], block <= 512)
+//   - Used by SVDQuant (W = U_r V_r^T + Q4_0((W - U_r V_r^T) H^T) H),
+//     Leech Lambda_24 VQ, and Kerdock MUB ETF MLPs (pilot d=256, baseline d=512).
+//   - Uses uniform uint2 grid & threadgroup attributes (valid MSL across all SDKs).
+// ============================================================================
+kernel void fwht_block_bf16(
+    const device bfloat* in_buf     [[buffer(0)]],
+    device bfloat*       out_buf    [[buffer(1)]],
+    constant uint&       K          [[buffer(2)]],
+    constant uint&       block_size [[buffer(3)]],
+    constant uint&       num_blocks [[buffer(4)]],
+    uint2                tgid       [[threadgroup_position_in_grid]],
+    uint2                tid2       [[thread_position_in_threadgroup]]
+) {
+    const uint blk = tgid.x;
+    const uint row = tgid.y;
+    const uint tid = tid2.x;
+    if (blk >= num_blocks) return;
+
+    threadgroup float smem[512];
+    const uint base = row * K + blk * block_size;
+    smem[tid] = float(in_buf[base + tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint h = 1u; h < block_size; h <<= 1u) {
+        const uint partner = tid ^ h;
+        const float a = smem[tid];
+        const float b = smem[partner];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        smem[tid] = ((tid & h) == 0u) ? (a + b) : (b - a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_sqrt = rsqrt(float(block_size));
+    out_buf[base + tid] = bfloat(smem[tid] * inv_sqrt);
+}
+
+// ============================================================================
+// Zero-Permute Strided 2-Segment GQA FlashAttention (D=128, bf16 I/O, f32 accum)
+//   - Serves Flux, HiDream-O1 (single & batched CFG w/ cached prefix KV), and
+//     Krea 2 (single & batched CFG w/ per-batch ragged seq_kv) with ZERO layout
+//     permutes and ZERO KV-concat / blit_copy dispatches.
+//   - BMR=32, BNR=16, LD=136 -> 13,056 B smem (<16 KB -> 2 TGs/core).
+// ============================================================================
+struct StridedGqaD128Params {
+    uint  L_q;
+    uint  n_q_heads;
+    uint  n_kv_heads;
+    float scale_log2;
+    uint  q_row_s;
+    uint  q_head_s;
+    uint  q_batch_s;
+    uint  k_row_s;
+    uint  k_head_s;
+    uint  k_batch_s;
+    uint  v_row_s;
+    uint  v_head_s;
+    uint  v_batch_s;
+    uint  o_row_s;
+    uint  o_head_s;
+    uint  o_batch_s;
+    uint  mask_mode;        // 0 = None, 1 = Causal, 2 = HybridPrefixCausal(causal_prefix)
+    uint  causal_prefix;
+    uint  q_head_start;
+    uint  q_head_count;
+    uint  suf_valid[4];     // per-batch valid key count in live K/V
+    uint  pre_len[4];       // per-batch prefix KV-cache key count in K_pre/V_pre (0 = unused)
+    uint  pre_head_s[4];    // head stride inside K_pre/V_pre (= pre_len[b] * 128)
+    uint  pre_batch_off[4]; // element offset into K_pre/V_pre for batch b
+};
+
+kernel void flash_attention_gqa_strided_bf16_d128(
+    const device bfloat*           Q     [[buffer(0)]],
+    const device bfloat*           K     [[buffer(1)]],
+    const device bfloat*           V     [[buffer(2)]],
+    const device bfloat*           K_pre [[buffer(3)]],
+    const device bfloat*           V_pre [[buffer(4)]],
+    device bfloat*                 O     [[buffer(5)]],
+    constant StridedGqaD128Params& p     [[buffer(6)]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint gid  [[threadgroup_position_in_grid]]
+) {
+    constexpr uint D   = 128u;
+    constexpr uint NDK = 16u;
+    constexpr uint BMR = 32u;
+    constexpr uint BNR = 16u;
+    constexpr uint NS  = 2u;
+    constexpr uint LD  = 136u; // 128 + 8 pad: 16B aligned rows, zero bank conflicts
+
+    threadgroup half4 smem_raw[1632u]; // (32 + 16) * 136 halves = 13,056 B (< 16 KB -> 2 TGs/core)
+    threadgroup half* qtile  = (threadgroup half*)smem_raw;
+    threadgroup half* kvtile = qtile + BMR * LD;
+
+    const uint L_q = p.L_q;
+    const uint n_qb = (L_q + BMR - 1u) / BMR;
+    const uint nh   = gid / n_qb;
+    const uint qb   = gid % n_qb;
+    const uint q0   = qb * BMR;
+
+    const uint batch_idx = nh / p.q_head_count;
+    const uint qh_idx    = p.q_head_start + (nh % p.q_head_count);
+    const uint n_rep     = p.n_q_heads / p.n_kv_heads;
+    const uint kvh_idx   = qh_idx / n_rep;
+
+    const uint pre_len   = p.pre_len[batch_idx];
+    const uint suf_valid = p.suf_valid[batch_idx];
+    const uint total_kv  = pre_len + suf_valid;
+    const uint q0_global = pre_len + q0;
+    uint kv_limit = total_kv;
+    if (p.mask_mode == 1u) {
+        kv_limit = min(total_kv, q0_global + BMR);
+    } else if (p.mask_mode == 2u && (q0_global + BMR) <= p.causal_prefix) {
+        kv_limit = min(total_kv, q0_global + BMR);
+    }
+
+    const ulong q_base     = ulong(batch_idx) * p.q_batch_s + ulong(qh_idx)  * p.q_head_s;
+    const ulong k_base     = ulong(batch_idx) * p.k_batch_s + ulong(kvh_idx) * p.k_head_s;
+    const ulong v_base     = ulong(batch_idx) * p.v_batch_s + ulong(kvh_idx) * p.v_head_s;
+    const ulong o_base     = ulong(batch_idx) * p.o_batch_s + ulong(qh_idx)  * p.o_head_s;
+    const ulong k_pre_base = ulong(p.pre_batch_off[batch_idx]) + ulong(kvh_idx) * p.pre_head_s[batch_idx];
+    const ulong v_pre_base = k_pre_base;
+
+    const uint r0   = sgid * 8u;
+    const uint lane = tid & 31u;
+    const uint qid  = lane >> 2u;
+    const uint frow = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fcol = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    const uint gq_lane   = q0 + r0 + frow;
+    const uint gq_global = pre_len + gq_lane;
+
+    #pragma unroll
+    for (uint i = tid * 4u; i < BMR * D; i += 512u) {
+        uint r = i >> 7u;
+        uint c = i & 127u;
+        uint gq = q0 + r;
+        *(threadgroup half4*)(qtile + r * LD + c) =
+            (gq < L_q) ? load_as_half4(Q + q_base + ulong(gq) * p.q_row_s + c) : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 o_frag[NDK];
+    #pragma unroll
+    for (uint dk = 0; dk < NDK; ++dk) {
+        o_frag[dk] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    const float scale_log2 = p.scale_log2;
+
+    for (uint kv0 = 0u; kv0 < kv_limit; kv0 += BNR) {
+        // Load K tile into kvtile
+        #pragma unroll
+        for (uint i = tid * 4u; i < BNR * D; i += 512u) {
+            uint r = i >> 7u;
+            uint c = i & 127u;
+            uint gk = kv0 + r;
+            half4 kv_val;
+            if (gk < pre_len) {
+                kv_val = load_as_half4(K_pre + k_pre_base + ulong(gk) * D + c);
+            } else if (gk < total_kv) {
+                kv_val = load_as_half4(K + k_base + ulong(gk - pre_len) * p.k_row_s + c);
+            } else {
+                kv_val = half4(0.0h);
+            }
+            *(threadgroup half4*)(kvtile + r * LD + c) = kv_val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s_frag[NS];
+        s_frag[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        s_frag[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            simdgroup_half8x8 qf, kf0, kf1;
+            simdgroup_load(qf,  qtile  + r0 * LD + dk * 8u, LD);
+            simdgroup_load(kf0, kvtile + 0u * LD + dk * 8u, LD, ulong2(0, 0), true);
+            simdgroup_load(kf1, kvtile + 8u * LD + dk * 8u, LD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s_frag[0], qf, kf0, s_frag[0]);
+            simdgroup_multiply_accumulate(s_frag[1], qf, kf1, s_frag[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Load V tile into kvtile while softmax executes in registers right after barrier
+        #pragma unroll
+        for (uint i = tid * 4u; i < BNR * D; i += 512u) {
+            uint r = i >> 7u;
+            uint c = i & 127u;
+            uint gk = kv0 + r;
+            half4 vv_val;
+            if (gk < pre_len) {
+                vv_val = load_as_half4(V_pre + v_pre_base + ulong(gk) * D + c);
+            } else if (gk < total_kv) {
+                vv_val = load_as_half4(V + v_base + ulong(gk - pre_len) * p.v_row_s + c);
+            } else {
+                vv_val = half4(0.0h);
+            }
+            *(threadgroup half4*)(kvtile + r * LD + c) = vv_val;
+        }
+
+        const bool full_kv = (kv0 + BNR <= total_kv) && (
+            p.mask_mode == 0u ||
+            (p.mask_mode == 1u && kv0 + BNR <= q0_global) ||
+            (p.mask_mode == 2u && (q0_global >= p.causal_prefix || kv0 + BNR <= q0_global))
+        );
+
+        float m_loc = m_run;
+        if (full_kv) {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                m_loc = max(m_loc, s_frag[j].thread_elements()[0] * scale_log2);
+                m_loc = max(m_loc, s_frag[j].thread_elements()[1] * scale_log2);
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                const uint gc0 = kv0 + j * 8u + fcol;
+                const uint gc1 = gc0 + 1u;
+                bool ok0 = gc0 < total_kv;
+                bool ok1 = gc1 < total_kv;
+                if (p.mask_mode == 1u) {
+                    ok0 = ok0 && (gc0 <= gq_global);
+                    ok1 = ok1 && (gc1 <= gq_global);
+                } else if (p.mask_mode == 2u && gq_global < p.causal_prefix) {
+                    ok0 = ok0 && (gc0 <= gq_global);
+                    ok1 = ok1 && (gc1 <= gq_global);
+                }
+                if (ok0) m_loc = max(m_loc, s_frag[j].thread_elements()[0] * scale_log2);
+                if (ok1) m_loc = max(m_loc, s_frag[j].thread_elements()[1] * scale_log2);
+            }
+        }
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+        m_loc = max(m_loc, simd_shuffle_xor(m_loc, 8u));
+        const float factor = (m_run == -INFINITY) ? 0.0f : exp2(m_run - m_loc);
+
+        simdgroup_half8x8 pf[NS];
+        float lsum = 0.0f;
+        if (full_kv) {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                const float p0 = exp2(s_frag[j].thread_elements()[0] * scale_log2 - m_loc);
+                const float p1 = exp2(s_frag[j].thread_elements()[1] * scale_log2 - m_loc);
+                pf[j].thread_elements()[0] = half(p0);
+                pf[j].thread_elements()[1] = half(p1);
+                lsum += p0 + p1;
+            }
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < NS; ++j) {
+                const uint gc0 = kv0 + j * 8u + fcol;
+                const uint gc1 = gc0 + 1u;
+                bool ok0 = gc0 < total_kv;
+                bool ok1 = gc1 < total_kv;
+                if (p.mask_mode == 1u) {
+                    ok0 = ok0 && (gc0 <= gq_global);
+                    ok1 = ok1 && (gc1 <= gq_global);
+                } else if (p.mask_mode == 2u && gq_global < p.causal_prefix) {
+                    ok0 = ok0 && (gc0 <= gq_global);
+                    ok1 = ok1 && (gc1 <= gq_global);
+                }
+                const float p0 = ok0 ? exp2(s_frag[j].thread_elements()[0] * scale_log2 - m_loc) : 0.0f;
+                const float p1 = ok1 ? exp2(s_frag[j].thread_elements()[1] * scale_log2 - m_loc) : 0.0f;
+                pf[j].thread_elements()[0] = half(p0);
+                pf[j].thread_elements()[1] = half(p1);
+                lsum += p0 + p1;
+            }
+        }
+        lsum += simd_shuffle_xor(lsum, 1u);
+        lsum += simd_shuffle_xor(lsum, 8u);
+        m_run = m_loc;
+        l_run = l_run * factor + lsum;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            o_frag[dk].thread_elements()[0] *= factor;
+            o_frag[dk].thread_elements()[1] *= factor;
+            simdgroup_half8x8 vf0, vf1;
+            simdgroup_load(vf0, kvtile + 0u * LD + dk * 8u, LD);
+            simdgroup_load(vf1, kvtile + 8u * LD + dk * 8u, LD);
+            simdgroup_multiply_accumulate(o_frag[dk], pf[0], vf0, o_frag[dk]);
+            simdgroup_multiply_accumulate(o_frag[dk], pf[1], vf1, o_frag[dk]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    if (gq_lane < L_q) {
+        const ulong o_row_off = o_base + ulong(gq_lane) * p.o_row_s;
+        #pragma unroll
+        for (uint dk = 0; dk < NDK; ++dk) {
+            const uint gc = dk * 8u + fcol;
+            O[o_row_off + gc]      = bfloat(o_frag[dk].thread_elements()[0] * inv_l);
+            O[o_row_off + gc + 1u] = bfloat(o_frag[dk].thread_elements()[1] * inv_l);
+        }
+    }
+}
+
+// ============================================================================
+// 1. Zero-LUT Leech Lambda_24 Dequant-GEMV & GEMM (Bit1_5 & Bit2_5, bf16 I/O)
+//    - Matches `klearu_accel::leech::ContiguousLeechWeightStore` byte layout
+//      with ZERO bit-repacking and ZERO lookup tables (48 B constant G matrix).
+// ============================================================================
+constant uint GOLAY_G_ROWS[12] = {
+    0x00DC5001u, 0x00B8B002u, 0x00F16004u, 0x00E2D008u,
+    0x00C5B010u, 0x008B7020u, 0x0096E040u, 0x00ADC080u,
+    0x00DB8100u, 0x00B71200u, 0x00EE2400u, 0x007FF800u
+};
+
+inline uint leech_golay_encode(uint msg12) {
+    uint cw = 0u;
+    #pragma unroll
+    for (uint i = 0u; i < 12u; ++i) {
+        uint mask = 0u - ((msg12 >> i) & 1u);
+        cw ^= (GOLAY_G_ROWS[i] & mask);
+    }
+    return cw;
+}
+
+inline ulong leech_read_u64_le(const device uchar* p) {
+    uint lo = uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+    uint hi = uint(p[4]) | (uint(p[5]) << 8u) | (uint(p[6]) << 16u) | (uint(p[7]) << 24u);
+    return ulong(lo) | (ulong(hi) << 32u);
+}
+
+inline ulong leech_unpack_block_word(const device uchar* grp_codes, uint blk, uint is_2_5) {
+    if (is_2_5 == 0u) {
+        const device uchar* pair_ptr = grp_codes + (blk >> 1u) * 9u;
+        ulong lo64 = leech_read_u64_le(pair_ptr);
+        return ((blk & 1u) == 0u)
+            ? (lo64 & 0xFFFFFFFFFUL)
+            : ((lo64 >> 36u) | (ulong(pair_ptr[8]) << 28u));
+    } else {
+        const device uchar* pair_ptr = grp_codes + (blk >> 1u) * 15u;
+        return ((blk & 1u) == 0u)
+            ? (leech_read_u64_le(pair_ptr) & 0x0FFFFFFFFFFFFFFFUL)
+            : (leech_read_u64_le(pair_ptr + 7u) >> 4u);
+    }
+}
+
+// GEMV (M <= 8): 8 simdgroups = 256 threads per threadgroup, 1 output col per simdgroup.
+// Inside each 96-weight group, 32 lanes map 1-to-1 to (4 Leech blocks x 8 triplets = 96 weights).
+kernel void gemv_leech_bf16(
+    const device bfloat* A        [[buffer(0)]],
+    const device uchar*  B_codes  [[buffer(1)]],
+    const device bfloat* B_scales [[buffer(2)]],
+    device bfloat*       C        [[buffer(3)]],
+    constant uint&       M        [[buffer(4)]],
+    constant uint&       N        [[buffer(5)]],
+    constant uint&       K        [[buffer(6)]],
+    constant uint&       flags    [[buffer(7)]], // bit0=is_2_5, bit1=has_bias, bit2=add_c
+    const device bfloat* bias     [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint col = tgid * 8u + sgid;
+    if (col >= N) return;
+
+    const uint is_2_5   = flags & 1u;
+    const uint has_bias = (flags >> 1u) & 1u;
+    const uint add_c    = (flags >> 2u) & 1u;
+    const uint m_lim    = min(M, 8u);
+    const uint gpr      = (K + 95u) / 96u;
+    const uint bpg      = (is_2_5 != 0u) ? 30u : 18u;
+
+    const uint blk = lane >> 3u;     // 0..3 (4 blocks per 96-weight group)
+    const uint j0  = (lane & 7u) * 3u; // 0, 3, 6, 9, 12, 15, 18, 21
+
+    const ulong scale_row = ulong(col) * gpr;
+    const ulong code_row  = ulong(col) * gpr * bpg;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint g = 0u; g < gpr; ++g) {
+        float sc = float(B_scales[scale_row + g]);
+        if (sc == 0.0f) continue;
+
+        ulong w = leech_unpack_block_word(B_codes + code_row + ulong(g) * bpg, blk, is_2_5);
+        uint msg12 = uint(w & 0xFFFu);
+        uint cw24  = leech_golay_encode(msg12);
+        uint h_lo  = uint((w >> 12u) & 0x7FFFFFu);
+        uint coset = uint((w >> 35u) & 1u);
+        uint h23   = (popcount(h_lo) ^ coset) & 1u;
+        uint h24   = h_lo | (h23 << 23u);
+        uint k24   = (is_2_5 != 0u) ? uint((w >> 36u) & 0xFFFFFFu) : 0u;
+        float off  = (is_2_5 != 0u) ? (-8.0f + float(coset)) : (-4.0f + float(coset));
+
+        uint k_base = g * 96u + blk * 24u + j0;
+        float w0 = (k_base + 0u < K) ? (off + float(((cw24 >> (j0 + 0u)) & 1u) << 1u) + float(((h24 >> (j0 + 0u)) & 1u) << 2u) + float(((k24 >> (j0 + 0u)) & 1u) << 3u)) * sc : 0.0f;
+        float w1 = (k_base + 1u < K) ? (off + float(((cw24 >> (j0 + 1u)) & 1u) << 1u) + float(((h24 >> (j0 + 1u)) & 1u) << 2u) + float(((k24 >> (j0 + 1u)) & 1u) << 3u)) * sc : 0.0f;
+        float w2 = (k_base + 2u < K) ? (off + float(((cw24 >> (j0 + 2u)) & 1u) << 1u) + float(((h24 >> (j0 + 2u)) & 1u) << 2u) + float(((k24 >> (j0 + 2u)) & 1u) << 3u)) * sc : 0.0f;
+
+        for (uint r = 0u; r < m_lim; ++r) {
+            ulong a_row = ulong(r) * K;
+            float sum3 = 0.0f;
+            if (k_base + 0u < K) sum3 = fma(float(A[a_row + k_base + 0u]), w0, sum3);
+            if (k_base + 1u < K) sum3 = fma(float(A[a_row + k_base + 1u]), w1, sum3);
+            if (k_base + 2u < K) sum3 = fma(float(A[a_row + k_base + 2u]), w2, sum3);
+            acc[r] += sum3;
+        }
+    }
+
+    float bv = (has_bias != 0u) ? float(bias[col]) : 0.0f;
+    for (uint r = 0u; r < m_lim; ++r) {
+        float s = simd_sum(acc[r]);
+        if (lane == 0u) {
+            if (has_bias != 0u) s += bv;
+            if (add_c != 0u)    s += float(C[ulong(r) * N + col]);
+            C[ulong(r) * N + col] = bfloat(s);
+        }
+    }
+}
+
+// Tiled GEMM (M > 8): BM=32, BN=32, BK=24 (1 Leech Lambda_24 block per K-step),
+// 16x16 = 256 threads per threadgroup, 2x2 FP32 register micro-tile per thread.
+kernel void sgemm_leech_bf16(
+    const device bfloat* A        [[buffer(0)]],
+    const device uchar*  B_codes  [[buffer(1)]],
+    const device bfloat* B_scales [[buffer(2)]],
+    device bfloat*       C        [[buffer(3)]],
+    constant uint&       M        [[buffer(4)]],
+    constant uint&       N        [[buffer(5)]],
+    constant uint&       K        [[buffer(6)]],
+    constant uint&       flags    [[buffer(7)]], // bit0=is_2_5, bit1=has_bias, bit2=add_c
+    const device bfloat* bias     [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 24u;
+
+    threadgroup float As[BM][BK];
+    threadgroup float Bs[BN][BK];
+
+    const uint is_2_5   = flags & 1u;
+    const uint has_bias = (flags >> 1u) & 1u;
+    const uint add_c    = (flags >> 2u) & 1u;
+    const uint gpr      = (K + 95u) / 96u;
+    const uint bpg      = (is_2_5 != 0u) ? 30u : 18u;
+    const uint total_blks = (K + BK - 1u) / BK;
+
+    const uint m0  = tgid.y * BM;
+    const uint n0  = tgid.x * BN;
+    const uint tid = lid.y * 16u + lid.x; // 0..255
+
+    const uint br_loc = tid >> 3u;       // 0..31 (row inside BN=32 tile)
+    const uint j0     = (tid & 7u) * 3u; // 0, 3, 6, 9, 12, 15, 18, 21
+    const uint br     = n0 + br_loc;
+    const ulong b_scale_row = ulong(br) * gpr;
+    const ulong b_code_row  = ulong(br) * gpr * bpg;
+
+    float acc00 = 0.0f;
+    float acc01 = 0.0f;
+    float acc10 = 0.0f;
+    float acc11 = 0.0f;
+
+    const uint r0 = lid.y * 2u;
+    const uint c0 = lid.x * 2u;
+
+    for (uint blk_global = 0u; blk_global < total_blks; ++blk_global) {
+        const uint k0  = blk_global * BK;
+        const uint g   = blk_global >> 2u;
+        const uint blk = blk_global & 3u;
+
+        // Load A tile [32, 24] = 768 elements (3 elements per thread across 256 threads)
+        #pragma unroll
+        for (uint step = 0u; step < 3u; ++step) {
+            uint idx = tid + step * 256u;
+            uint ar  = idx / BK;
+            uint ac  = idx % BK;
+            uint gr  = m0 + ar;
+            uint gk  = k0 + ac;
+            As[ar][ac] = (gr < M && gk < K) ? float(A[ulong(gr) * K + gk]) : 0.0f;
+        }
+
+        // Dequantize B tile [32, 24] directly from zero-LUT Leech codes in registers
+        if (br < N) {
+            float sc = float(B_scales[b_scale_row + g]);
+            if (sc != 0.0f) {
+                ulong w    = leech_unpack_block_word(B_codes + b_code_row + ulong(g) * bpg, blk, is_2_5);
+                uint msg12 = uint(w & 0xFFFu);
+                uint cw24  = leech_golay_encode(msg12);
+                uint h_lo  = uint((w >> 12u) & 0x7FFFFFu);
+                uint coset = uint((w >> 35u) & 1u);
+                uint h23   = (popcount(h_lo) ^ coset) & 1u;
+                uint h24   = h_lo | (h23 << 23u);
+                uint k24   = (is_2_5 != 0u) ? uint((w >> 36u) & 0xFFFFFFu) : 0u;
+                float off  = (is_2_5 != 0u) ? (-8.0f + float(coset)) : (-4.0f + float(coset));
+
+                #pragma unroll
+                for (uint u = 0u; u < 3u; ++u) {
+                    uint j = j0 + u;
+                    if (k0 + j < K) {
+                        float zj = off
+                            + float(((cw24 >> j) & 1u) << 1u)
+                            + float(((h24  >> j) & 1u) << 2u)
+                            + float(((k24  >> j) & 1u) << 3u);
+                        Bs[br_loc][j] = zj * sc;
+                    } else {
+                        Bs[br_loc][j] = 0.0f;
+                    }
+                }
+            } else {
+                Bs[br_loc][j0 + 0u] = 0.0f;
+                Bs[br_loc][j0 + 1u] = 0.0f;
+                Bs[br_loc][j0 + 2u] = 0.0f;
+            }
+        } else {
+            Bs[br_loc][j0 + 0u] = 0.0f;
+            Bs[br_loc][j0 + 1u] = 0.0f;
+            Bs[br_loc][j0 + 2u] = 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < BK; ++kk) {
+            float a0 = As[r0 + 0u][kk];
+            float a1 = As[r0 + 1u][kk];
+            float b0 = Bs[c0 + 0u][kk];
+            float b1 = Bs[c0 + 1u][kk];
+            acc00 = fma(a0, b0, acc00);
+            acc01 = fma(a0, b1, acc01);
+            acc10 = fma(a1, b0, acc10);
+            acc11 = fma(a1, b1, acc11);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint gr0 = m0 + r0;
+    const uint gr1 = gr0 + 1u;
+    const uint gc0 = n0 + c0;
+    const uint gc1 = gc0 + 1u;
+    const float bv0 = (has_bias != 0u && gc0 < N) ? float(bias[gc0]) : 0.0f;
+    const float bv1 = (has_bias != 0u && gc1 < N) ? float(bias[gc1]) : 0.0f;
+
+    if (gr0 < M) {
+        const ulong row_base = ulong(gr0) * N;
+        if (gc0 < N) {
+            float v = acc00 + bv0;
+            if (add_c != 0u) v += float(C[row_base + gc0]);
+            C[row_base + gc0] = bfloat(v);
+        }
+        if (gc1 < N) {
+            float v = acc01 + bv1;
+            if (add_c != 0u) v += float(C[row_base + gc1]);
+            C[row_base + gc1] = bfloat(v);
+        }
+    }
+    if (gr1 < M) {
+        const ulong row_base = ulong(gr1) * N;
+        if (gc0 < N) {
+            float v = acc10 + bv0;
+            if (add_c != 0u) v += float(C[row_base + gc0]);
+            C[row_base + gc0] = bfloat(v);
+        }
+        if (gc1 < N) {
+            float v = acc11 + bv1;
+            if (add_c != 0u) v += float(C[row_base + gc1]);
+            C[row_base + gc1] = bfloat(v);
+        }
+    }
+}
+
+// ============================================================================
+// 2. Kerdock MUB ETF GPU Kernels (`etf_apply_signs_bf16`, `etf_topk_silu_affine_bf16`)
+// ============================================================================
+
+// mode == 0 (analysis):  in[batch, dim] -> out[batch, num_bases, dim]
+// mode == 1 (synthesis): in[batch, num_bases, dim] -> out[batch, dim]
+kernel void etf_apply_signs_bf16(
+    const device bfloat* in_buf         [[buffer(0)]],
+    const device uint*   sign_masks_u32 [[buffer(1)]],
+    device bfloat*       out_buf        [[buffer(2)]],
+    constant uint&       batch          [[buffer(3)]],
+    constant uint&       dim            [[buffer(4)]],
+    constant uint&       num_bases      [[buffer(5)]],
+    constant uint&       words_per_base [[buffer(6)]],
+    constant uint&       mode           [[buffer(7)]],
+    constant float&      scale          [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (mode == 0u) {
+        uint total = batch * num_bases * dim;
+        if (gid >= total) return;
+        uint i   = gid % dim;
+        uint tmp = gid / dim;
+        uint m   = tmp % num_bases;
+        uint b   = tmp / num_bases;
+        uint word = sign_masks_u32[m * words_per_base + (i >> 5u)];
+        float s = (((word >> (i & 31u)) & 1u) != 0u) ? -scale : scale;
+        out_buf[gid] = bfloat(float(in_buf[ulong(b) * dim + i]) * s);
+    } else {
+        uint total = batch * dim;
+        if (gid >= total) return;
+        uint i = gid % dim;
+        uint b = gid / dim;
+        float acc = 0.0f;
+        ulong base_off = ulong(b) * num_bases * dim;
+        for (uint m = 0u; m < num_bases; ++m) {
+            uint word = sign_masks_u32[m * words_per_base + (i >> 5u)];
+            float s = (((word >> (i & 31u)) & 1u) != 0u) ? -scale : scale;
+            acc = fma(float(in_buf[base_off + ulong(m) * dim + i]), s, acc);
+        }
+        out_buf[gid] = bfloat(acc);
+    }
+}
+
+// Per-row affine gate_scale * h + gate_bias, SiLU, deterministic top-k sparse keep, * out_scale.
+// One threadgroup per row (tpg = 256, uniform scalar uint attributes).
+kernel void etf_topk_silu_affine_bf16(
+    const device bfloat* in_buf     [[buffer(0)]],
+    const device bfloat* gate_scale [[buffer(1)]],
+    const device bfloat* gate_bias  [[buffer(2)]],
+    const device bfloat* out_scale  [[buffer(3)]],
+    device bfloat*       out_buf    [[buffer(4)]],
+    constant uint&       atoms      [[buffer(5)]],
+    constant uint&       top_k      [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[8];
+    threadgroup uint  tie_cnt[256];
+
+    const ulong row_off = ulong(tgid) * atoms;
+
+    if (top_k == 0u || top_k >= atoms) {
+        for (uint i = tid; i < atoms; i += tpg) {
+            float u = fma(float(gate_scale[i]), float(in_buf[row_off + i]), float(gate_bias[i]));
+            float a = u / (1.0f + exp(-u));
+            out_buf[row_off + i] = bfloat(a * float(out_scale[i]));
+        }
+        return;
+    }
+
+    // Pass 1: compute SiLU activations into out_buf and track exact stored bf16 max |a|.
+    float local_max = 0.0f;
+    for (uint i = tid; i < atoms; i += tpg) {
+        float u = fma(float(gate_scale[i]), float(in_buf[row_off + i]), float(gate_bias[i]));
+        float a = u / (1.0f + exp(-u));
+        bfloat a_bf = bfloat(a);
+        out_buf[row_off + i] = a_bf;
+        local_max = fmax(local_max, fabs(float(a_bf)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float hi = tg_reduce_max(local_max, partial, lane, sg, tpg);
+    float lo = 0.0f;
+
+    // 24-step binary search for exact top-k magnitude threshold in [lo, hi].
+    for (uint iter = 0u; iter < 24u; ++iter) {
+        float mid = 0.5f * (lo + hi);
+        uint cnt = 0u;
+        for (uint i = tid; i < atoms; i += tpg) {
+            if (fabs(float(out_buf[row_off + i])) > mid) {
+                cnt += 1u;
+            }
+        }
+        uint total_gt = uint(tg_reduce_sum(float(cnt), partial, lane, sg, tpg) + 0.5f);
+        if (total_gt >= top_k) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    // Count strictly above hi and tie candidates in [lo, hi].
+    uint my_gt = 0u;
+    uint my_tie = 0u;
+    for (uint i = tid; i < atoms; i += tpg) {
+        float aa = fabs(float(out_buf[row_off + i]));
+        if (aa > hi) {
+            my_gt += 1u;
+        } else if (aa >= lo) {
+            my_tie += 1u;
+        }
+    }
+    uint strict_gt = uint(tg_reduce_sum(float(my_gt), partial, lane, sg, tpg) + 0.5f);
+    uint rem = (top_k > strict_gt) ? (top_k - strict_gt) : 0u;
+
+    tie_cnt[tid] = my_tie;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint run = 0u;
+        for (uint t = 0u; t < tpg; ++t) {
+            uint c = tie_cnt[t];
+            tie_cnt[t] = run;
+            run += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint tie_rank = tie_cnt[tid];
+    for (uint i = tid; i < atoms; i += tpg) {
+        float a  = float(out_buf[row_off + i]);
+        float aa = fabs(a);
+        bool keep = false;
+        if (aa > hi) {
+            keep = true;
+        } else if (aa >= lo) {
+            if (tie_rank < rem) {
+                keep = true;
+            }
+            tie_rank += 1u;
+        }
+        out_buf[row_off + i] = keep ? bfloat(a * float(out_scale[i])) : bfloat(0.0f);
+    }
+}
+
+// ============================================================================
+// 3. LDR Radix-2 FFT GPU Operator (`ldr_fft_apply_bf16`, power-of-2 n <= 1024)
+//    - Applies M x = sum_{j=0..alpha-1} Z_1(g_j) Z_{-1}(h_j) x per row using
+//      pre-transformed complex generators G_hat, H_hat and skew twist D_w.
+// ============================================================================
+inline float2 ldr_cmul(float2 a, float2 b) {
+    return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+}
+
+inline uint ldr_bit_reverse(uint x, uint log2_n) {
+    uint r = 0u;
+    for (uint b = 0u; b < log2_n; ++b) {
+        r = (r << 1u) | ((x >> b) & 1u);
+    }
+    return r;
+}
+
+inline void ldr_tg_fft(
+    threadgroup float2* work,
+    uint n,
+    uint log2_n,
+    uint tid,
+    uint tpg,
+    bool inverse
+) {
+    const uint half_n = n >> 1u;
+    const float sign = inverse ? 2.0f : -2.0f;
+    for (uint s = 0u; s < log2_n; ++s) {
+        uint half_len = 1u << s;
+        uint len      = half_len << 1u;
+        if (tid < half_n) {
+            uint grp  = tid >> s;
+            uint k    = tid & (half_len - 1u);
+            uint idx0 = (grp << (s + 1u)) + k;
+            uint idx1 = idx0 + half_len;
+            float angle = sign * 3.14159265358979323846f * float(k) / float(len);
+            float2 tw = float2(cos(angle), sin(angle));
+            float2 u  = work[idx0];
+            float2 v  = work[idx1];
+            float2 t  = ldr_cmul(v, tw);
+            work[idx0] = u + t;
+            work[idx1] = u - t;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (inverse) {
+        float inv_n = 1.0f / float(n);
+        for (uint idx = tid; idx < n; idx += tpg) {
+            work[idx] *= inv_n;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void ldr_fft_apply_bf16(
+    const device bfloat* x      [[buffer(0)]],
+    const device float2* g_hat  [[buffer(1)]],
+    const device float2* h_hat  [[buffer(2)]],
+    const device float2* twist  [[buffer(3)]],
+    device bfloat*       out    [[buffer(4)]],
+    constant uint&       n      [[buffer(5)]],
+    constant uint&       alpha  [[buffer(6)]],
+    constant uint&       log2_n [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    threadgroup float2 work[1024];
+
+    const ulong row_off = ulong(tgid) * n;
+    if (alpha == 0u) {
+        for (uint idx = tid; idx < n; idx += tpg) {
+            out[row_off + idx] = bfloat(0.0f);
+        }
+        return;
+    }
+
+    const uint elems = (n > tpg) ? 2u : 1u;
+    float2 tw_reg[2];
+    float2 fx_tw[2];
+    float2 acc[2];
+    uint   br_idx[2];
+
+    for (uint p = 0u; p < elems; ++p) {
+        uint idx = tid + p * tpg;
+        br_idx[p] = ldr_bit_reverse(idx, log2_n);
+        tw_reg[p] = twist[idx];
+        acc[p]    = float2(0.0f, 0.0f);
+        float xv  = float(x[row_off + idx]);
+        work[br_idx[p]] = tw_reg[p] * xv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ldr_tg_fft(work, n, log2_n, tid, tpg, false);
+
+    for (uint p = 0u; p < elems; ++p) {
+        uint idx = tid + p * tpg;
+        fx_tw[p] = work[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = 0u; j < alpha; ++j) {
+        const ulong gen_off = ulong(j) * n;
+        for (uint p = 0u; p < elems; ++p) {
+            uint idx = tid + p * tpg;
+            work[br_idx[p]] = ldr_cmul(h_hat[gen_off + idx], fx_tw[p]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ldr_tg_fft(work, n, log2_n, tid, tpg, true);
+
+        float u_re[2];
+        for (uint p = 0u; p < elems; ++p) {
+            uint idx = tid + p * tpg;
+            float2 z = work[idx];
+            u_re[p] = z.x * tw_reg[p].x + z.y * tw_reg[p].y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint p = 0u; p < elems; ++p) {
+            work[br_idx[p]] = float2(u_re[p], 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ldr_tg_fft(work, n, log2_n, tid, tpg, false);
+
+        for (uint p = 0u; p < elems; ++p) {
+            uint idx = tid + p * tpg;
+            acc[p] += ldr_cmul(g_hat[gen_off + idx], work[idx]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint p = 0u; p < elems; ++p) {
+        work[br_idx[p]] = acc[p];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ldr_tg_fft(work, n, log2_n, tid, tpg, true);
+
+    for (uint p = 0u; p < elems; ++p) {
+        uint idx = tid + p * tpg;
+        out[row_off + idx] = bfloat(work[idx].x);
+    }
+}
+
+// ============================================================================
+// 4. Symplectic Sp(2n) Conservative Bias + Activation (`symplectic_bias_act_bf16`)
+// ============================================================================
+kernel void symplectic_bias_act_bf16(
+    device bfloat*       x        [[buffer(0)]],
+    const device bfloat* bias     [[buffer(1)]],
+    constant uint&       hidden   [[buffer(2)]],
+    constant uint&       act_kind [[buffer(3)]], // 0=Tanh, 1=SiLU, 2=Sigmoid
+    constant uint&       total    [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= total) return;
+    float v = float(x[gid]) + float(bias[gid % hidden]);
+    float y;
+    if (act_kind == 0u) {
+        y = tanh(clamp(v, -15.0f, 15.0f));
+    } else if (act_kind == 1u) {
+        y = v / (1.0f + exp(-v));
+    } else {
+        y = 1.0f / (1.0f + exp(-v));
+    }
+    x[gid] = bfloat(y);
+}
+
+// ============================================================================
+// 5. Tropical (max, +) Semiring GPU Kernels (Zero Multiplications!)
+// ============================================================================
+kernel void tropical_matmul_nt_f32(
+    const device float* A [[buffer(0)]],
+    const device float* B [[buffer(1)]],
+    device float*       C [[buffer(2)]],
+    constant uint&      M [[buffer(3)]],
+    constant uint&      N [[buffer(4)]],
+    constant uint&      K [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup float As[16][16];
+    threadgroup float Bs[16][16];
+
+    const uint row = tgid.y * 16u + lid.y;
+    const uint col = tgid.x * 16u + lid.x;
+    float best = -INFINITY;
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        uint ka = k0 + lid.x;
+        uint kb = k0 + lid.y;
+        As[lid.y][lid.x] = (row < M && ka < K) ? A[ulong(row) * K + ka] : -INFINITY;
+        Bs[lid.x][lid.y] = (tgid.x * 16u + lid.x < N && kb < K)
+            ? B[ulong(tgid.x * 16u + lid.x) * K + kb]
+            : -INFINITY;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint k_lim = min(16u, K - k0);
+        for (uint p = 0u; p < k_lim; ++p) {
+            best = fmax(best, As[lid.y][p] + Bs[lid.x][p]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < M && col < N) {
+        C[ulong(row) * N + col] = best;
+    }
+}
+
+// 100% multiplier-free integer tropical matmul: C[i, j] = max_p (int(A[i, p]) + int(B[j, p])).
+kernel void tropical_matmul_nt_i8(
+    const device char* A [[buffer(0)]],
+    const device char* B [[buffer(1)]],
+    device short*      C [[buffer(2)]],
+    constant uint&     M [[buffer(3)]],
+    constant uint&     N [[buffer(4)]],
+    constant uint&     K [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 lid  [[thread_position_in_threadgroup]]
+) {
+    threadgroup char As[16][16];
+    threadgroup char Bs[16][16];
+
+    const uint row = tgid.y * 16u + lid.y;
+    const uint col = tgid.x * 16u + lid.x;
+    int best = -32768;
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        uint ka = k0 + lid.x;
+        uint kb = k0 + lid.y;
+        As[lid.y][lid.x] = (row < M && ka < K) ? A[ulong(row) * K + ka] : char(-128);
+        Bs[lid.x][lid.y] = (tgid.x * 16u + lid.x < N && kb < K)
+            ? B[ulong(tgid.x * 16u + lid.x) * K + kb]
+            : char(-128);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint k_lim = min(16u, K - k0);
+        for (uint p = 0u; p < k_lim; ++p) {
+            int s = int(As[lid.y][p]) + int(Bs[lid.x][p]);
+            best = max(best, s);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row < M && col < N) {
+        C[ulong(row) * N + col] = short(best);
+    }
+}
+
+// Sign-split log-magnitude lift of bf16 [rows, d] -> f32 [rows, 2*d] (+ optional opposite-sign layout).
+kernel void tropical_lift_bf16_to_f32(
+    const device bfloat* src       [[buffer(0)]],
+    device float*        dst_same  [[buffer(1)]],
+    device float*        dst_opp   [[buffer(2)]],
+    constant uint&       rows      [[buffer(3)]],
+    constant uint&       d         [[buffer(4)]],
+    constant uint&       write_opp [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint total = rows * d;
+    if (gid >= total) return;
+    const uint row = gid / d;
+    const uint p   = gid % d;
+    const float v  = float(src[gid]);
+
+    constexpr float EPS     = 1e-7f;
+    constexpr float FLOOR   = -1000.0f;
+    constexpr float LOG_MIN = -18.0f;
+    constexpr float LOG_MAX = 18.0f;
+
+    float pos_v = FLOOR;
+    float neg_v = FLOOR;
+    if (v > EPS) {
+        pos_v = clamp(log(v), LOG_MIN, LOG_MAX);
+    } else if (v < -EPS) {
+        neg_v = clamp(log(-v), LOG_MIN, LOG_MAX);
+    }
+
+    const ulong out_base = ulong(row) * (2u * d);
+    dst_same[out_base + p]     = pos_v;
+    dst_same[out_base + d + p] = neg_v;
+    if (write_opp != 0u) {
+        dst_opp[out_base + p]     = neg_v;
+        dst_opp[out_base + d + p] = pos_v;
+    }
+}
+
+// ============================================================================
+// 6. Algebraic Multigrid (AMG) 2D V-Cycle GPU Kernels
+// ============================================================================
+
+// Exact cell-centered Galerkin full-weighting 2D restriction R = (1/4) P^T: [C, H_f, W_f] -> [C, H_c, W_c].
+kernel void amg_restrict_2d_f32(
+    const device float* fine   [[buffer(0)]],
+    device float*       coarse [[buffer(1)]],
+    constant uint&      C      [[buffer(2)]],
+    constant uint&      H_f    [[buffer(3)]],
+    constant uint&      W_f    [[buffer(4)]],
+    constant uint&      H_c    [[buffer(5)]],
+    constant uint&      W_c    [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint xc = gid.x;
+    const uint yc = gid.y;
+    const uint ch = gid.z;
+    if (xc >= W_c || yc >= H_c || ch >= C) return;
+
+    const float wt[4] = {0.125f, 0.375f, 0.375f, 0.125f};
+    const int yb = int(yc * 2u) - 1;
+    const int xb = int(xc * 2u) - 1;
+    const int hf_max = int(H_f) - 1;
+    const int wf_max = int(W_f) - 1;
+    const ulong fine_plane = ulong(ch) * H_f * W_f;
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (int dy = 0; dy < 4; ++dy) {
+        uint yf = uint(clamp(yb + dy, 0, hf_max));
+        float wy = wt[dy];
+        ulong row_off = fine_plane + ulong(yf) * W_f;
+        float row_acc = 0.0f;
+        #pragma unroll
+        for (int dx = 0; dx < 4; ++dx) {
+            uint xf = uint(clamp(xb + dx, 0, wf_max));
+            row_acc = fma(wt[dx], fine[row_off + xf], row_acc);
+        }
+        acc = fma(wy, row_acc, acc);
+    }
+
+    coarse[ulong(ch) * H_c * W_c + ulong(yc) * W_c + xc] = acc;
+}
+
+// Exact cell-centered 2D bilinear prolongation + scaled accumulate: fine += alpha * P(coarse).
+kernel void amg_prolong_add_2d_f32(
+    const device float* coarse [[buffer(0)]],
+    device float*       fine   [[buffer(1)]],
+    constant uint&      C      [[buffer(2)]],
+    constant uint&      H_f    [[buffer(3)]],
+    constant uint&      W_f    [[buffer(4)]],
+    constant uint&      H_c    [[buffer(5)]],
+    constant uint&      W_c    [[buffer(6)]],
+    constant float&     alpha  [[buffer(7)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint xf = gid.x;
+    const uint yf = gid.y;
+    const uint ch = gid.z;
+    if (xf >= W_f || yf >= H_f || ch >= C) return;
+
+    float pos_y = clamp((float(yf) + 0.5f) * (float(H_c) / float(H_f)) - 0.5f, 0.0f, float(H_c - 1u));
+    float pos_x = clamp((float(xf) + 0.5f) * (float(W_c) / float(W_f)) - 0.5f, 0.0f, float(W_c - 1u));
+    uint y0 = uint(floor(pos_y));
+    uint x0 = uint(floor(pos_x));
+    uint y1 = min(y0 + 1u, H_c - 1u);
+    uint x1 = min(x0 + 1u, W_c - 1u);
+    float ty = pos_y - float(y0);
+    float tx = pos_x - float(x0);
+
+    const ulong c_plane = ulong(ch) * H_c * W_c;
+    float v00 = coarse[c_plane + ulong(y0) * W_c + x0];
+    float v01 = coarse[c_plane + ulong(y0) * W_c + x1];
+    float v10 = coarse[c_plane + ulong(y1) * W_c + x0];
+    float v11 = coarse[c_plane + ulong(y1) * W_c + x1];
+
+    float top = mix(v00, v01, tx);
+    float bot = mix(v10, v11, tx);
+    float val = mix(top, bot, ty);
+
+    ulong f_idx = ulong(ch) * H_f * W_f + ulong(yf) * W_f + xf;
+    fine[f_idx] = fma(alpha, val, fine[f_idx]);
+}
+
+// Damped 5-point Laplacian Jacobi smoother (mode=0), exact residual rhs - A*u (mode=1),
+// or convex blend (1 - omega) * rhs + omega * u (mode=2) on [C, H, W].
+kernel void amg_jacobi_smooth_2d_f32(
+    const device float* u_in   [[buffer(0)]],
+    const device float* rhs    [[buffer(1)]],
+    device float*       out    [[buffer(2)]],
+    constant uint&      C      [[buffer(3)]],
+    constant uint&      H      [[buffer(4)]],
+    constant uint&      W      [[buffer(5)]],
+    constant float&     lambda [[buffer(6)]],
+    constant float&     omega  [[buffer(7)]],
+    constant uint&      mode   [[buffer(8)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint x  = gid.x;
+    const uint y  = gid.y;
+    const uint ch = gid.z;
+    if (x >= W || y >= H || ch >= C) return;
+
+    const ulong plane = ulong(ch) * H * W;
+    const ulong idx   = plane + ulong(y) * W + x;
+    const float uc    = u_in[idx];
+    const float f     = rhs[idx];
+
+    if (mode == 2u) {
+        out[idx] = fma(omega, uc - f, f);
+        return;
+    }
+
+    const uint ym = (y > 0u) ? (y - 1u) : 0u;
+    const uint yp = min(y + 1u, H - 1u);
+    const uint xm = (x > 0u) ? (x - 1u) : 0u;
+    const uint xp = min(x + 1u, W - 1u);
+
+    float neigh_sum = u_in[plane + ulong(ym) * W + x]
+                    + u_in[plane + ulong(yp) * W + x]
+                    + u_in[plane + ulong(y)  * W + xm]
+                    + u_in[plane + ulong(y)  * W + xp];
+    float diag = 1.0f + 4.0f * lambda;
+
+    if (mode == 1u) {
+        // Exact residual r = rhs - (I - lambda * Delta) u
+        out[idx] = f - (diag * uc - lambda * neigh_sum);
+    } else {
+        // Damped Jacobi step for (I - lambda * Delta) u = rhs
+        float u_jac = (f + lambda * neigh_sum) / diag;
+        out[idx] = fma(omega, u_jac - uc, uc);
+    }
+}
+
+// ============================================================================
+// 7. MaxVol/ACA & Multi-Level FMM GPU Attention Support Kernels
+// ============================================================================
+
+// Gather `n_rows` rows of width `d` from `src` by `indices[0..n_rows]` into `dst`.
+kernel void gather_rows_bf16(
+    const device bfloat* src     [[buffer(0)]],
+    const device uint*   indices [[buffer(1)]],
+    device bfloat*       dst     [[buffer(2)]],
+    constant uint&       n_rows  [[buffer(3)]],
+    constant uint&       d       [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint total = n_rows * d;
+    if (gid >= total) return;
+    const uint r = gid / d;
+    const uint c = gid % d;
+    const uint src_r = indices[r];
+    dst[gid] = src[ulong(src_r) * d + c];
+}
+
+// Per-row scaled logit shift-exp + row max & row sum (with optional column bias & normalization).
+kernel void row_exp_shift_bf16(
+    const device bfloat* logits   [[buffer(0)]],
+    const device float*  col_bias [[buffer(1)]],
+    device bfloat*       out_exp  [[buffer(2)]],
+    device float*        row_max  [[buffer(3)]],
+    device float*        row_sum  [[buffer(4)]],
+    constant uint&       cols     [[buffer(5)]],
+    constant float&      scale    [[buffer(6)]],
+    constant uint&       flags    [[buffer(7)]], // bit0=has_bias, bit1=normalize
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[8];
+
+    const ulong row_off = ulong(tgid) * cols;
+    const uint has_bias  = flags & 1u;
+    const uint normalize = (flags >> 1u) & 1u;
+
+    float lmax = -INFINITY;
+    for (uint j = tid; j < cols; j += tpg) {
+        float v = float(logits[row_off + j]) * scale;
+        if (has_bias != 0u) v += col_bias[j];
+        lmax = fmax(lmax, v);
+    }
+    float m_r = tg_reduce_max(lmax, partial, lane, sg, tpg);
+    if (!isfinite(m_r)) m_r = 0.0f;
+
+    float lsum = 0.0f;
+    for (uint j = tid; j < cols; j += tpg) {
+        float v = float(logits[row_off + j]) * scale;
+        if (has_bias != 0u) v += col_bias[j];
+        float e = exp(v - m_r);
+        lsum += e;
+        if (normalize == 0u) {
+            out_exp[row_off + j] = bfloat(e);
+        }
+    }
+    float s_r = tg_reduce_sum(lsum, partial, lane, sg, tpg);
+
+    if (normalize != 0u) {
+        float inv_s = (s_r > 0.0f) ? (1.0f / s_r) : 0.0f;
+        for (uint j = tid; j < cols; j += tpg) {
+            float v = float(logits[row_off + j]) * scale;
+            if (has_bias != 0u) v += col_bias[j];
+            out_exp[row_off + j] = bfloat(exp(v - m_r) * inv_s);
+        }
+    }
+
+    if (tid == 0u) {
+        row_max[tgid] = m_r;
+        row_sum[tgid] = s_r;
+    }
+}
+
+// Online log-sum-exp merge of (O_add, m_add, l_add) into (O_acc, m_acc, l_acc),
+// optionally scattering leaf row `tgid` into `dst_rows[tgid]`.
+kernel void fmm_far_accumulate_bf16(
+    device bfloat*       o_acc       [[buffer(0)]],
+    device float*        m_acc       [[buffer(1)]],
+    device float*        l_acc       [[buffer(2)]],
+    const device bfloat* o_add       [[buffer(3)]],
+    const device float*  m_add       [[buffer(4)]],
+    const device float*  l_add       [[buffer(5)]],
+    const device uint*   dst_rows    [[buffer(6)]],
+    constant uint&       d           [[buffer(7)]],
+    constant uint&       use_indices [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    const uint dst_row = (use_indices != 0u) ? dst_rows[tgid] : tgid;
+    const float ma = m_acc[dst_row];
+    const float la = l_acc[dst_row];
+    const float mb = m_add[tgid];
+    const float lb = l_add[tgid];
+
+    float m_new;
+    if (la <= 0.0f && lb <= 0.0f) {
+        m_new = -INFINITY;
+    } else if (la <= 0.0f) {
+        m_new = mb;
+    } else if (lb <= 0.0f) {
+        m_new = ma;
+    } else {
+        m_new = fmax(ma, mb);
+    }
+
+    const float w_old = (la > 0.0f) ? (la * exp(ma - m_new)) : 0.0f;
+    const float w_new = (lb > 0.0f) ? (lb * exp(mb - m_new)) : 0.0f;
+    const float l_new = w_old + w_new;
+    const float inv_l = (l_new > 0.0f) ? (1.0f / l_new) : 0.0f;
+
+    const ulong dst_off = ulong(dst_row) * d;
+    const ulong src_off = ulong(tgid) * d;
+    for (uint c = tid; c < d; c += tpg) {
+        float cur = (w_old > 0.0f) ? float(o_acc[dst_off + c]) : 0.0f;
+        float add = (w_new > 0.0f) ? float(o_add[src_off + c]) : 0.0f;
+        o_acc[dst_off + c] = bfloat((w_old * cur + w_new * add) * inv_l);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        m_acc[dst_row] = m_new;
+        l_acc[dst_row] = l_new;
     }
 }
 "#;
@@ -3432,6 +8251,7 @@ struct MetalBackend {
     layernorm_f16_pipe: ComputePipelineState,
     layernorm_f16_pipe_h: ComputePipelineState,
     layernorm_f16_out_pipe: ComputePipelineState,
+    layernorm_h16_out_pipe: ComputePipelineState,
     groupnorm_f16_pipe: ComputePipelineState,
     groupnorm_silu_f16_out_pipe: ComputePipelineState,
     groupnorm_silu_f16_inplace_pipe: ComputePipelineState,
@@ -3481,12 +8301,54 @@ struct MetalBackend {
     /// Tiled flash attention, one pipeline per supported head dim (D is a
     /// template parameter in MSL so the fragment arrays stay in registers).
     sgemm_bf16_btrans_pipe: ComputePipelineState,
+    sgemm_bf16_f32_nt_pipe: ComputePipelineState,
+    sgemm_bf16_f32_nt_bias_pipe: ComputePipelineState,
+    sgemm_bf16_f32_nt_add_pipe: ComputePipelineState,
+    sgemm_bf16_f32_nt_bias_add_pipe: ComputePipelineState,
+    sgemm_bf16_f32_nt_batched_pipe: ComputePipelineState,
+    sgemm_bf16_f32_nn_pipe: ComputePipelineState,
+    sgemm_bf16_h16_nt_pipe: ComputePipelineState,
+    sgemm_bf16_h16_nt_bias_pipe: ComputePipelineState,
+    sgemm_bf16_h16_nt_add_pipe: ComputePipelineState,
+    sgemm_bf16_h16_nt_bias_add_pipe: ComputePipelineState,
+    sgemm_bf16_h16_nt_batched_pipe: ComputePipelineState,
+    sgemm_bf16_h16_nn_pipe: ComputePipelineState,
+    sgemm_h16_nt_pipe: ComputePipelineState,
+    sgemm_h16_nn_pipe: ComputePipelineState,
+    gemv_bf16_nt_pipe: ComputePipelineState,
+    gemv_bf16_nt_bias_pipe: ComputePipelineState,
+    gemv_bf16_nt_add_pipe: ComputePipelineState,
+    gemv_bf16_nt_bias_add_pipe: ComputePipelineState,
+    gemv_bf16_nn_pipe: ComputePipelineState,
+    gemv_h16_nt_pipe: ComputePipelineState,
+    gemv_h16_nn_pipe: ComputePipelineState,
+    flash_attn_strided_bf16_d64_pipe: ComputePipelineState,
+    flash_attn_strided_h16_d64_pipe: ComputePipelineState,
+    flash_attn_d512_bf16_pipe: ComputePipelineState,
     flash_attn_tiled_pipes: [(usize, ComputePipelineState); 5],
     /// Head-dim-split variant, used in preference to the above where it
     /// exists: at large D the plain kernel spills its simdgroup fragments.
     flash_attn_split_pipes: [(usize, ComputePipelineState); 2],
     /// Register-resident variant: S and P never reach threadgroup memory.
     flash_attn_reg_pipes: [(usize, ComputePipelineState); 2],
+    /// Next-gen Apple7 FlashAttention (half8x8 MMA, f32 accum, GQA, masks, ragged L_kv).
+    flash_attn_fast_bf16_pipes: [(usize, ComputePipelineState); 4],
+    flash_attn_fast_h16_pipes: [(usize, ComputePipelineState); 4],
+    // Fused elementwise, layout & video-VAE kernels.
+    swiglu_f16_pipe: ComputePipelineState,
+    swiglu_h16_pipe: ComputePipelineState,
+    gate_add_f16_pipe: ComputePipelineState,
+    gate_rows_add_f16_pipe: ComputePipelineState,
+    gate_rows_add_h16_pipe: ComputePipelineState,
+    bias_gelu_f16_pipe: ComputePipelineState,
+    bias_gelu_h16_pipe: ComputePipelineState,
+    concat_cols_u16_pipe: ComputePipelineState,
+    tail_frames_u16_pipe: ComputePipelineState,
+    concat_time_u16_pipe: ComputePipelineState,
+    rms_norm_channels_silu_f16_out_pipe: ComputePipelineState,
+    rms_norm_channels_silu_h16_out_pipe: ComputePipelineState,
+    rms_norm_channels_silu_f16_inplace_pipe: ComputePipelineState,
+    rms_norm_channels_silu_h16_inplace_pipe: ComputePipelineState,
     permute_lh_to_hl_pipe: ComputePipelineState,
     permute_lh_to_hl_pipe_h: ComputePipelineState,
     permute_lh_to_hl_strided_pipe: ComputePipelineState,
@@ -3505,6 +8367,72 @@ struct MetalBackend {
     modulate_f16_pipe: ComputePipelineState,
     gate_mul_f16_pipe: ComputePipelineState,
     slice_cols_f16_pipe: ComputePipelineState,
+    copy_matrix_u16_pipe: ComputePipelineState,
+    // Shared fused optimization kernels (HiDream, Wan 2.2, Krea 2, SDXL).
+    rms_norm_f16_out_pipe: ComputePipelineState,
+    rms_norm_h16_out_pipe: ComputePipelineState,
+    rms_norm_wf32_modulate_f16_out_pipe: ComputePipelineState,
+    rms_norm_wf32_modulate_h16_out_pipe: ComputePipelineState,
+    layer_norm_modulate_f16_out_pipe: ComputePipelineState,
+    layer_norm_modulate_h16_out_pipe: ComputePipelineState,
+    swiglu_split_f16_pipe: ComputePipelineState,
+    swiglu_split_h16_pipe: ComputePipelineState,
+    split_3_u16_pipe: ComputePipelineState,
+    split_4_u16_pipe: ComputePipelineState,
+    concat_seq_hl_u16_pipe: ComputePipelineState,
+    im2col_batched_nhwc_f16_pipe: ComputePipelineState,
+    nhwc_to_nchw_bias_f16_pipe: ComputePipelineState,
+    // Winograd F(2x2, 3x3), direct small-C 3x3 conv & vectorized SDXL/VAE kernels.
+    winograd_in_f16_pipe: ComputePipelineState,
+    winograd_out_f16_pipe: ComputePipelineState,
+    conv2d_3x3_direct_f16_pipe: ComputePipelineState,
+    groupnorm_nchw_to_nhwc_f16_out_pipe: ComputePipelineState,
+    nhwc_to_nchw_add_f16_pipe: ComputePipelineState,
+    geglu_split_vec4_f16_pipe: ComputePipelineState,
+    cat_channels_vec4_f16_pipe: ComputePipelineState,
+    // Block-32 weight-only quantized MMA GEMM / GEMV (Q8_0 & Q4_0) + strided GQA D=128 FA.
+    sgemm_q8_0_h16_nt_pipe: ComputePipelineState,
+    sgemm_q8_0_h16_nt_bias_pipe: ComputePipelineState,
+    sgemm_q8_0_h16_nt_add_pipe: ComputePipelineState,
+    sgemm_q8_0_h16_nt_bias_add_pipe: ComputePipelineState,
+    sgemm_q4_0_h16_nt_pipe: ComputePipelineState,
+    sgemm_q4_0_h16_nt_bias_pipe: ComputePipelineState,
+    sgemm_q4_0_h16_nt_add_pipe: ComputePipelineState,
+    sgemm_q4_0_h16_nt_bias_add_pipe: ComputePipelineState,
+    sgemm_q8_0_f32_nt_pipe: ComputePipelineState,
+    sgemm_q8_0_f32_nt_bias_pipe: ComputePipelineState,
+    sgemm_q8_0_f32_nt_add_pipe: ComputePipelineState,
+    sgemm_q8_0_f32_nt_bias_add_pipe: ComputePipelineState,
+    sgemm_q4_0_f32_nt_pipe: ComputePipelineState,
+    sgemm_q4_0_f32_nt_bias_pipe: ComputePipelineState,
+    sgemm_q4_0_f32_nt_add_pipe: ComputePipelineState,
+    sgemm_q4_0_f32_nt_bias_add_pipe: ComputePipelineState,
+    gemv_q8_0_nt_pipe: ComputePipelineState,
+    gemv_q8_0_nt_bias_pipe: ComputePipelineState,
+    gemv_q8_0_nt_add_pipe: ComputePipelineState,
+    gemv_q8_0_nt_bias_add_pipe: ComputePipelineState,
+    gemv_q4_0_nt_pipe: ComputePipelineState,
+    gemv_q4_0_nt_bias_pipe: ComputePipelineState,
+    gemv_q4_0_nt_add_pipe: ComputePipelineState,
+    gemv_q4_0_nt_bias_add_pipe: ComputePipelineState,
+    fwht_block_bf16_pipe: ComputePipelineState,
+    flash_attn_gqa_strided_bf16_d128_pipe: ComputePipelineState,
+    // Exotic kernels: Zero-LUT Leech Lambda_24, Kerdock ETF, LDR FFT, Symplectic, Tropical, AMG, MaxVol/FMM.
+    gemv_leech_bf16_pipe: ComputePipelineState,
+    sgemm_leech_bf16_pipe: ComputePipelineState,
+    etf_apply_signs_bf16_pipe: ComputePipelineState,
+    etf_topk_silu_affine_bf16_pipe: ComputePipelineState,
+    ldr_fft_apply_bf16_pipe: ComputePipelineState,
+    symplectic_bias_act_bf16_pipe: ComputePipelineState,
+    tropical_matmul_nt_f32_pipe: ComputePipelineState,
+    tropical_matmul_nt_i8_pipe: ComputePipelineState,
+    tropical_lift_bf16_to_f32_pipe: ComputePipelineState,
+    amg_restrict_2d_f32_pipe: ComputePipelineState,
+    amg_prolong_add_2d_f32_pipe: ComputePipelineState,
+    amg_jacobi_smooth_2d_f32_pipe: ComputePipelineState,
+    gather_rows_bf16_pipe: ComputePipelineState,
+    row_exp_shift_bf16_pipe: ComputePipelineState,
+    fmm_far_accumulate_bf16_pipe: ComputePipelineState,
 }
 
 unsafe impl Send for MetalBackend {}
@@ -3560,6 +8488,7 @@ fn get_metal() -> &'static MetalBackend {
             layernorm_f16_pipe: make_pipe("layer_norm_f16"),
             layernorm_f16_pipe_h: make_pipe("layer_norm_h16"),
             layernorm_f16_out_pipe: make_pipe("layer_norm_f16_out"),
+            layernorm_h16_out_pipe: make_pipe("layer_norm_h16_out"),
             groupnorm_f16_pipe: make_pipe("groupnorm_f16"),
             groupnorm_silu_f16_out_pipe: make_pipe("groupnorm_silu_f16_out"),
             groupnorm_silu_f16_inplace_pipe: make_pipe("groupnorm_silu_f16_inplace"),
@@ -3607,6 +8536,30 @@ fn get_metal() -> &'static MetalBackend {
             final_modulate_f16_pipe: make_pipe("final_modulate_f16"),
             final_modulate_f16_pipe_h: make_pipe("final_modulate_h16"),
             sgemm_bf16_btrans_pipe: make_pipe("sgemm_bf16_btrans"),
+            sgemm_bf16_f32_nt_pipe: make_pipe("sgemm_bf16_f32_nt"),
+            sgemm_bf16_f32_nt_bias_pipe: make_pipe("sgemm_bf16_f32_nt_bias"),
+            sgemm_bf16_f32_nt_add_pipe: make_pipe("sgemm_bf16_f32_nt_add"),
+            sgemm_bf16_f32_nt_bias_add_pipe: make_pipe("sgemm_bf16_f32_nt_bias_add"),
+            sgemm_bf16_f32_nt_batched_pipe: make_pipe("sgemm_bf16_f32_nt_batched"),
+            sgemm_bf16_f32_nn_pipe: make_pipe("sgemm_bf16_f32_nn"),
+            sgemm_bf16_h16_nt_pipe: make_pipe("sgemm_bf16_h16_nt"),
+            sgemm_bf16_h16_nt_bias_pipe: make_pipe("sgemm_bf16_h16_nt_bias"),
+            sgemm_bf16_h16_nt_add_pipe: make_pipe("sgemm_bf16_h16_nt_add"),
+            sgemm_bf16_h16_nt_bias_add_pipe: make_pipe("sgemm_bf16_h16_nt_bias_add"),
+            sgemm_bf16_h16_nt_batched_pipe: make_pipe("sgemm_bf16_h16_nt_batched"),
+            sgemm_bf16_h16_nn_pipe: make_pipe("sgemm_bf16_h16_nn"),
+            sgemm_h16_nt_pipe: make_pipe("sgemm_h16_nt"),
+            sgemm_h16_nn_pipe: make_pipe("sgemm_h16_nn"),
+            gemv_bf16_nt_pipe: make_pipe("gemv_bf16_nt"),
+            gemv_bf16_nt_bias_pipe: make_pipe("gemv_bf16_nt_bias"),
+            gemv_bf16_nt_add_pipe: make_pipe("gemv_bf16_nt_add"),
+            gemv_bf16_nt_bias_add_pipe: make_pipe("gemv_bf16_nt_bias_add"),
+            gemv_bf16_nn_pipe: make_pipe("gemv_bf16_nn"),
+            gemv_h16_nt_pipe: make_pipe("gemv_h16_nt"),
+            gemv_h16_nn_pipe: make_pipe("gemv_h16_nn"),
+            flash_attn_strided_bf16_d64_pipe: make_pipe("flash_attention_strided_bf16_d64"),
+            flash_attn_strided_h16_d64_pipe: make_pipe("flash_attention_strided_h16_d64"),
+            flash_attn_d512_bf16_pipe: make_pipe("flash_attention_d512_bf16"),
             flash_attn_tiled_pipes: [
                 (16,  make_pipe("flash_attention_tiled_d16")),
                 (32,  make_pipe("flash_attention_tiled_d32")),
@@ -3622,6 +8575,32 @@ fn get_metal() -> &'static MetalBackend {
                 (96,  make_pipe("flash_attention_reg_d96")),
                 (128, make_pipe("flash_attention_reg_d128")),
             ],
+            flash_attn_fast_bf16_pipes: [
+                (32,  make_pipe("flash_attention_fast_bf16_d32")),
+                (64,  make_pipe("flash_attention_fast_bf16_d64")),
+                (96,  make_pipe("flash_attention_fast_bf16_d96")),
+                (128, make_pipe("flash_attention_fast_bf16_d128")),
+            ],
+            flash_attn_fast_h16_pipes: [
+                (32,  make_pipe("flash_attention_fast_h16_d32")),
+                (64,  make_pipe("flash_attention_fast_h16_d64")),
+                (96,  make_pipe("flash_attention_fast_h16_d96")),
+                (128, make_pipe("flash_attention_fast_h16_d128")),
+            ],
+            swiglu_f16_pipe: make_pipe("swiglu_f16"),
+            swiglu_h16_pipe: make_pipe("swiglu_h16"),
+            gate_add_f16_pipe: make_pipe("gate_add_f16"),
+            gate_rows_add_f16_pipe: make_pipe("gate_rows_add_f16"),
+            gate_rows_add_h16_pipe: make_pipe("gate_rows_add_h16"),
+            bias_gelu_f16_pipe: make_pipe("bias_gelu_f16"),
+            bias_gelu_h16_pipe: make_pipe("bias_gelu_h16"),
+            concat_cols_u16_pipe: make_pipe("concat_cols_u16"),
+            tail_frames_u16_pipe: make_pipe("tail_frames_u16"),
+            concat_time_u16_pipe: make_pipe("concat_time_u16"),
+            rms_norm_channels_silu_f16_out_pipe: make_pipe("rms_norm_channels_silu_f16_out"),
+            rms_norm_channels_silu_h16_out_pipe: make_pipe("rms_norm_channels_silu_h16_out"),
+            rms_norm_channels_silu_f16_inplace_pipe: make_pipe("rms_norm_channels_silu_f16_inplace"),
+            rms_norm_channels_silu_h16_inplace_pipe: make_pipe("rms_norm_channels_silu_h16_inplace"),
             permute_lh_to_hl_pipe: make_pipe("permute_lh_to_hl_f16"),
             permute_lh_to_hl_pipe_h: make_pipe("permute_lh_to_hl_h16"),
             permute_lh_to_hl_strided_pipe: make_pipe("permute_lh_to_hl_f16_strided"),
@@ -3639,6 +8618,68 @@ fn get_metal() -> &'static MetalBackend {
             modulate_f16_pipe: make_pipe("modulate_f16"),
             gate_mul_f16_pipe: make_pipe("gate_mul_f16"),
             slice_cols_f16_pipe: make_pipe("slice_cols_f16"),
+            copy_matrix_u16_pipe: make_pipe("copy_matrix_u16"),
+            rms_norm_f16_out_pipe: make_pipe("rms_norm_f16_out"),
+            rms_norm_h16_out_pipe: make_pipe("rms_norm_h16_out"),
+            rms_norm_wf32_modulate_f16_out_pipe: make_pipe("rms_norm_wf32_modulate_f16_out"),
+            rms_norm_wf32_modulate_h16_out_pipe: make_pipe("rms_norm_wf32_modulate_h16_out"),
+            layer_norm_modulate_f16_out_pipe: make_pipe("layer_norm_modulate_f16_out"),
+            layer_norm_modulate_h16_out_pipe: make_pipe("layer_norm_modulate_h16_out"),
+            swiglu_split_f16_pipe: make_pipe("swiglu_split_f16"),
+            swiglu_split_h16_pipe: make_pipe("swiglu_split_h16"),
+            split_3_u16_pipe: make_pipe("split_3_u16"),
+            split_4_u16_pipe: make_pipe("split_4_u16"),
+            concat_seq_hl_u16_pipe: make_pipe("concat_seq_hl_u16"),
+            im2col_batched_nhwc_f16_pipe: make_pipe("im2col_batched_nhwc_f16"),
+            nhwc_to_nchw_bias_f16_pipe: make_pipe("nhwc_to_nchw_bias_f16"),
+            winograd_in_f16_pipe: make_pipe("winograd_in_f16"),
+            winograd_out_f16_pipe: make_pipe("winograd_out_f16"),
+            conv2d_3x3_direct_f16_pipe: make_pipe("conv2d_3x3_direct_f16"),
+            groupnorm_nchw_to_nhwc_f16_out_pipe: make_pipe("groupnorm_nchw_to_nhwc_f16_out"),
+            nhwc_to_nchw_add_f16_pipe: make_pipe("nhwc_to_nchw_add_f16"),
+            geglu_split_vec4_f16_pipe: make_pipe("geglu_split_vec4_f16"),
+            cat_channels_vec4_f16_pipe: make_pipe("cat_channels_vec4_f16"),
+            sgemm_q8_0_h16_nt_pipe: make_pipe("sgemm_q8_0_h16_nt"),
+            sgemm_q8_0_h16_nt_bias_pipe: make_pipe("sgemm_q8_0_h16_nt_bias"),
+            sgemm_q8_0_h16_nt_add_pipe: make_pipe("sgemm_q8_0_h16_nt_add"),
+            sgemm_q8_0_h16_nt_bias_add_pipe: make_pipe("sgemm_q8_0_h16_nt_bias_add"),
+            sgemm_q4_0_h16_nt_pipe: make_pipe("sgemm_q4_0_h16_nt"),
+            sgemm_q4_0_h16_nt_bias_pipe: make_pipe("sgemm_q4_0_h16_nt_bias"),
+            sgemm_q4_0_h16_nt_add_pipe: make_pipe("sgemm_q4_0_h16_nt_add"),
+            sgemm_q4_0_h16_nt_bias_add_pipe: make_pipe("sgemm_q4_0_h16_nt_bias_add"),
+            sgemm_q8_0_f32_nt_pipe: make_pipe("sgemm_q8_0_f32_nt"),
+            sgemm_q8_0_f32_nt_bias_pipe: make_pipe("sgemm_q8_0_f32_nt_bias"),
+            sgemm_q8_0_f32_nt_add_pipe: make_pipe("sgemm_q8_0_f32_nt_add"),
+            sgemm_q8_0_f32_nt_bias_add_pipe: make_pipe("sgemm_q8_0_f32_nt_bias_add"),
+            sgemm_q4_0_f32_nt_pipe: make_pipe("sgemm_q4_0_f32_nt"),
+            sgemm_q4_0_f32_nt_bias_pipe: make_pipe("sgemm_q4_0_f32_nt_bias"),
+            sgemm_q4_0_f32_nt_add_pipe: make_pipe("sgemm_q4_0_f32_nt_add"),
+            sgemm_q4_0_f32_nt_bias_add_pipe: make_pipe("sgemm_q4_0_f32_nt_bias_add"),
+            gemv_q8_0_nt_pipe: make_pipe("gemv_q8_0_nt"),
+            gemv_q8_0_nt_bias_pipe: make_pipe("gemv_q8_0_nt_bias"),
+            gemv_q8_0_nt_add_pipe: make_pipe("gemv_q8_0_nt_add"),
+            gemv_q8_0_nt_bias_add_pipe: make_pipe("gemv_q8_0_nt_bias_add"),
+            gemv_q4_0_nt_pipe: make_pipe("gemv_q4_0_nt"),
+            gemv_q4_0_nt_bias_pipe: make_pipe("gemv_q4_0_nt_bias"),
+            gemv_q4_0_nt_add_pipe: make_pipe("gemv_q4_0_nt_add"),
+            gemv_q4_0_nt_bias_add_pipe: make_pipe("gemv_q4_0_nt_bias_add"),
+            fwht_block_bf16_pipe: make_pipe("fwht_block_bf16"),
+            flash_attn_gqa_strided_bf16_d128_pipe: make_pipe("flash_attention_gqa_strided_bf16_d128"),
+            gemv_leech_bf16_pipe: make_pipe("gemv_leech_bf16"),
+            sgemm_leech_bf16_pipe: make_pipe("sgemm_leech_bf16"),
+            etf_apply_signs_bf16_pipe: make_pipe("etf_apply_signs_bf16"),
+            etf_topk_silu_affine_bf16_pipe: make_pipe("etf_topk_silu_affine_bf16"),
+            ldr_fft_apply_bf16_pipe: make_pipe("ldr_fft_apply_bf16"),
+            symplectic_bias_act_bf16_pipe: make_pipe("symplectic_bias_act_bf16"),
+            tropical_matmul_nt_f32_pipe: make_pipe("tropical_matmul_nt_f32"),
+            tropical_matmul_nt_i8_pipe: make_pipe("tropical_matmul_nt_i8"),
+            tropical_lift_bf16_to_f32_pipe: make_pipe("tropical_lift_bf16_to_f32"),
+            amg_restrict_2d_f32_pipe: make_pipe("amg_restrict_2d_f32"),
+            amg_prolong_add_2d_f32_pipe: make_pipe("amg_prolong_add_2d_f32"),
+            amg_jacobi_smooth_2d_f32_pipe: make_pipe("amg_jacobi_smooth_2d_f32"),
+            gather_rows_bf16_pipe: make_pipe("gather_rows_bf16"),
+            row_exp_shift_bf16_pipe: make_pipe("row_exp_shift_bf16"),
+            fmm_far_accumulate_bf16_pipe: make_pipe("fmm_far_accumulate_bf16"),
             device,
             queue,
         }
@@ -3653,6 +8694,7 @@ thread_local! {
     /// that was still reading it has finished.
     static BUF_POOL: RefCell<HashMap<usize, Vec<(Option<metal::CommandBuffer>, Buffer)>>> =
         RefCell::new(HashMap::new());
+    static BUF_POOL_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The most recently committed command buffer, so a released scratch
     /// buffer can be held until the work that touched it has finished.
     static LAST_CMD: RefCell<Option<metal::CommandBuffer>> = const { RefCell::new(None) };
@@ -3683,22 +8725,39 @@ fn cmd_done(c: &Option<metal::CommandBuffer>) -> bool {
 }
 
 /// Acquire a `[bytes]`-sized MTLBuffer (Shared storage). Pulled from a
-/// thread-local pool when one of the same size is available, else allocated.
+/// thread-local pool when one of the same size is available and its last
+/// GPU command buffer has completed, else allocated fresh.
 ///
-/// Recycled buffers are zeroed via a blit `fill_buffer` before being handed
-/// out. Pool buffers can hold leftover Inf/NaN from prior ops; if a
-/// downstream consumer doesn't fully overwrite the buffer (MPS matmul with
-/// beta=0 reading C, partial-coverage dispatches, etc.), the stale data
-/// poisons the next op via `0 * Inf = NaN`. The blit is queued on the
-/// current command buffer so Metal hazard tracking serializes it after any
-/// prior in-flight op that might still be using the buffer.
+/// Contents are UNINITIALISED (same contract as fresh allocations). Callers
+/// that accumulate into a buffer must call `zero_buffer_gpu` explicitly.
 fn acquire_buffer(bytes: usize) -> Buffer {
+    let alloc_bytes = bytes.max(16);
     let recycled = BUF_POOL.with_borrow_mut(|pool| {
-        if let Some(bufs) = pool.get_mut(&bytes) {
-            // Only take a buffer whose last user has finished. Anything still
-            // in flight stays put rather than being handed to a second reader;
-            // the fresh allocation below is the safe fallback.
+        if let Some(bufs) = pool.get_mut(&alloc_bytes) {
             if let Some(i) = bufs.iter().position(|(cmd, _)| cmd_done(cmd)) {
+                BUF_POOL_BYTES.with(|t| t.set(t.get().saturating_sub(alloc_bytes)));
+                return Some(bufs.swap_remove(i).1);
+            }
+        }
+        None
+    });
+    if let Some(buf) = recycled {
+        return buf;
+    }
+    let backend = get_metal();
+    let buf = backend.device.new_buffer(alloc_bytes as u64, metal::MTLResourceOptions::StorageModeShared);
+    PEAK_ALLOCATED.fetch_max(backend.device.current_allocated_size(), std::sync::atomic::Ordering::Relaxed);
+    buf
+}
+
+/// Same as `acquire_buffer`, but blit-zeroes recycled buffers for legacy MPS
+/// callers where stale NaNs can poison `beta = 0` matmul outputs.
+fn acquire_buffer_zeroed(bytes: usize) -> Buffer {
+    let alloc_bytes = bytes.max(16);
+    let recycled = BUF_POOL.with_borrow_mut(|pool| {
+        if let Some(bufs) = pool.get_mut(&alloc_bytes) {
+            if let Some(i) = bufs.iter().position(|(cmd, _)| cmd_done(cmd)) {
+                BUF_POOL_BYTES.with(|t| t.set(t.get().saturating_sub(alloc_bytes)));
                 return Some(bufs.swap_remove(i).1);
             }
         }
@@ -3707,17 +8766,13 @@ fn acquire_buffer(bytes: usize) -> Buffer {
     if let Some(buf) = recycled {
         with_cmd(|cmd| {
             let blit = cmd.new_blit_command_encoder();
-            blit.fill_buffer(&buf, metal::NSRange::new(0, bytes as u64), 0);
+            blit.fill_buffer(&buf, metal::NSRange::new(0, alloc_bytes as u64), 0);
             blit.end_encoding();
         });
         return buf;
     }
-    // NOTE: fresh allocations are deliberately NOT zeroed here. Zeroing them
-    // as well was tried against the intermittent non-finite Wan forward and
-    // made it strictly worse (9/9 runs non-finite, against 3/6 without), so
-    // whatever that failure is, reading uninitialised buffer memory is not it.
     let backend = get_metal();
-    let buf = backend.device.new_buffer(bytes as u64, metal::MTLResourceOptions::StorageModeShared);
+    let buf = backend.device.new_buffer(alloc_bytes as u64, metal::MTLResourceOptions::StorageModeShared);
     PEAK_ALLOCATED.fetch_max(backend.device.current_allocated_size(), std::sync::atomic::Ordering::Relaxed);
     buf
 }
@@ -3751,7 +8806,7 @@ fn acquire_mps_buffer(bytes: usize) -> Buffer {
     }
     let mut held = Vec::new();
     let buf = loop {
-        let b = acquire_buffer(bytes);
+        let b = acquire_buffer_zeroed(bytes);
         if !crosses_4gib(&b) {
             break b;
         }
@@ -3829,9 +8884,17 @@ thread_local! {
     static CURRENT_CMD: std::cell::RefCell<Option<metal::CommandBuffer>>
         = const { std::cell::RefCell::new(None) };
 
-    /// Encoders appended to the open batch since it was created. A batch that
+    /// Active shared compute command encoder on `CURRENT_CMD`. Kept open across
+    /// back-to-back compute dispatches inside `begin_batch()` and automatically
+    /// ended before any blit/MPS/flush/rollover. Eliminates ~2,000 encoder
+    /// create/destroy round-trips per SDXL step.
+    static CURRENT_ENC: std::cell::RefCell<Option<metal::ComputeCommandEncoder>>
+        = const { std::cell::RefCell::new(None) };
+
+    /// Dispatches encoded into the open batch since it was created. A batch that
     /// grows without bound eventually holds the GPU long enough to be killed
-    /// by the watchdog, so `with_cmd` rolls it over at `MAX_BATCH_ENCODERS`.
+    /// by the watchdog, so `with_cmd` / `with_compute_encoder` rolls it over at
+    /// `MAX_BATCH_ENCODERS`.
     static BATCH_ENCODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
     /// When true, the MPS sgemm wrapper uses f32 scratch + MPS f32 sgemm
@@ -3844,8 +8907,12 @@ thread_local! {
     static FORCE_FLASH_ATTN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// Route `sgemm_f16_a_btrans_buf` through the native bf16 MMA kernel
-    /// instead of MPS. Opt-in per code path while it earns trust.
+    /// instead of MPS. Native Apple7 MMA is now the default for all `sgemm_f16_*`;
+    /// set `KLEARU_USE_MPS_GEMM=1` or call `set_use_mps_gemm(true)` to fall back
+    /// to legacy MPS for A/B testing.
     static USE_BF16_GEMM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static USE_MPS_GEMM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static USE_MPS_GEMM_ENV: bool = std::env::var_os("KLEARU_USE_MPS_GEMM").is_some();
 
     /// Fence every thread's MPS matmuls (older spelling of
     /// `KLEARU_MPS_FENCE=on`).
@@ -3889,6 +8956,53 @@ pub fn set_use_f32_conv(v: bool) {
 /// Enable the native bf16 simdgroup GEMM for B-transposed matmuls.
 pub fn set_use_bf16_gemm(v: bool) {
     USE_BF16_GEMM.with(|c| c.set(v));
+}
+
+/// Opt into legacy MPS matrix multiplication instead of the native Apple7 MMA
+/// kernels. Returns the previous setting.
+pub fn set_use_mps_gemm(v: bool) -> bool {
+    USE_MPS_GEMM.with(|c| c.replace(v))
+}
+
+fn use_mps_gemm() -> bool {
+    !USE_BF16_GEMM.with(|c| c.get())
+        && (USE_MPS_GEMM.with(|c| c.get()) || USE_MPS_GEMM_ENV.with(|v| *v))
+}
+
+/// RAII scope guard that restores a thread-local Metal flag on drop (even on panic).
+pub struct MetalFlagGuard {
+    restore: fn(bool),
+    prev: bool,
+}
+impl Drop for MetalFlagGuard {
+    fn drop(&mut self) {
+        (self.restore)(self.prev);
+    }
+}
+
+pub fn scoped_f32_sgemm(v: bool) -> MetalFlagGuard {
+    let prev = USE_F32_SGEMM.with(|c| c.replace(v));
+    MetalFlagGuard { restore: set_use_f32_sgemm, prev }
+}
+
+pub fn scoped_sgemm_half_io(v: bool) -> MetalFlagGuard {
+    let prev = SGEMM_HALF_IO.with(|c| c.replace(v));
+    MetalFlagGuard { restore: set_sgemm_half_io, prev }
+}
+
+pub fn scoped_mps_barrier(v: bool) -> MetalFlagGuard {
+    let prev = MPS_BARRIER.with(|c| c.replace(v));
+    MetalFlagGuard { restore: |p| { set_mps_barrier(p); }, prev }
+}
+
+pub fn scoped_force_flash_attn(v: bool) -> MetalFlagGuard {
+    let prev = FORCE_FLASH_ATTN.with(|c| c.replace(v));
+    MetalFlagGuard { restore: set_force_flash_attn, prev }
+}
+
+pub fn scoped_use_f32_conv(v: bool) -> MetalFlagGuard {
+    let prev = USE_F32_CONV.with(|c| c.replace(v));
+    MetalFlagGuard { restore: set_use_f32_conv, prev }
 }
 
 /// Switch the MPS sgemm wrapper to the f32-precision path. Call before
@@ -3975,9 +9089,20 @@ pub fn force_flash_attn() -> bool {
 /// Counter for labeling command buffers (diagnostic).
 pub static CMD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Encoders per batched command buffer before it is committed and a fresh one
+/// Dispatches per batched command buffer before it is committed and a fresh one
 /// opened. Purely a duration guard — see `MMA_MAX_ROWS` for why.
-const MAX_BATCH_ENCODERS: usize = 96;
+const MAX_BATCH_ENCODERS: usize = 128;
+
+/// Close the active shared compute encoder (if any) before encoding a blit/MPS
+/// command or committing `CURRENT_CMD`.
+#[inline]
+fn end_compute_encoder() {
+    CURRENT_ENC.with(|e| {
+        if let Some(enc) = e.borrow_mut().take() {
+            enc.end_encoding();
+        }
+    });
+}
 
 pub fn begin_batch() {
     CURRENT_CMD.with(|c| {
@@ -3993,15 +9118,69 @@ pub fn begin_batch() {
     });
 }
 
+/// Run `f` with a `&ComputeCommandEncoderRef`. Inside an open `begin_batch()`
+/// window, reuses a single persistent `ComputeCommandEncoder` across adjacent
+/// compute dispatches (Metal's serial compute encoder tracks buffer hazards
+/// automatically). Outside a batch, creates + commits a dedicated command buffer.
+///
+/// NOTE: Callers that bind non-zero `set_threadgroup_memory_length(0, len)`
+/// MUST reset `enc.set_threadgroup_memory_length(0, 0)` immediately after
+/// dispatching so subsequent dispatches on the shared encoder do not inherit
+/// dynamic threadgroup memory reservations.
+#[inline]
+fn with_compute_encoder<F>(f: F)
+where
+    F: FnOnce(&metal::ComputeCommandEncoderRef),
+{
+    let in_batch = CURRENT_CMD.with(|c| c.borrow().is_some());
+    if in_batch {
+        CURRENT_ENC.with(|e| {
+            let mut enc_slot = e.borrow_mut();
+            if enc_slot.is_none() {
+                CURRENT_CMD.with(|c| {
+                    let bw = c.borrow();
+                    let cmd = bw.as_ref().expect("in_batch implies CURRENT_CMD is Some");
+                    *enc_slot = Some(cmd.new_compute_command_encoder().to_owned());
+                });
+            }
+            let enc = enc_slot.as_ref().unwrap();
+            f(enc);
+        });
+        let n = BATCH_ENCODERS.with(|b| { let n = b.get() + 1; b.set(n); n });
+        if n >= MAX_BATCH_ENCODERS {
+            end_compute_encoder();
+            CURRENT_CMD.with(|c| {
+                if let Some(cmd) = c.borrow_mut().take() {
+                    note_commit(&cmd);
+                    cmd.commit();
+                    PENDING_CMDS.with(|p| p.borrow_mut().push(cmd));
+                }
+            });
+            BATCH_ENCODERS.with(|b| b.set(0));
+            begin_batch();
+        }
+    } else {
+        let backend = get_metal();
+        let cmd = backend.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        f(enc);
+        enc.end_encoding();
+        note_commit(cmd);
+        cmd.commit();
+        PENDING_CMDS.with(|p| p.borrow_mut().push(cmd.to_owned()));
+    }
+}
+
 /// Run `f` with a `&CommandBufferRef`. If a batch is open, the shared
 /// buffer is used (caller does NOT commit). If not, a fresh buffer is
-/// created and committed automatically. This is the single entry point
-/// for every kernel dispatcher in this module.
+/// created and committed automatically. Ends any open shared compute encoder
+/// first so blit / MPS encoders can legally open on `cmd`.
 #[inline]
 fn with_cmd<F>(f: F)
 where
     F: FnOnce(&metal::CommandBufferRef),
 {
+    end_compute_encoder();
     CURRENT_CMD.with(|c| {
         let bw = c.borrow();
         if let Some(cmd) = bw.as_ref() {
@@ -4050,8 +9229,9 @@ fn commit_async(cmd: &metal::CommandBufferRef) {
 /// Wait for all in-flight GPU work to complete. Cheap if no async cmds are
 /// pending. Call before any CPU read or fresh CPU write to a buffer that
 /// may have been touched by an async-committed kernel. If a batch is open,
-/// commits and clears it first.
+/// ends any active compute encoder and commits/clears the batch first.
 pub fn flush() {
+    end_compute_encoder();
     CURRENT_CMD.with(|c| {
         if let Some(cmd) = c.borrow_mut().take() {
             note_commit(&cmd);
@@ -4152,6 +9332,7 @@ pub fn gpu_capture_stop() {
 /// prevent cross-frame buffer reuse within the pool.
 pub fn drain_pool() {
     BUF_POOL.with_borrow_mut(|pool| pool.clear());
+    BUF_POOL_BYTES.with(|t| t.set(0));
 }
 
 thread_local! {
@@ -4191,15 +9372,58 @@ fn zero_buffer(buf: &Buffer, bytes: usize) {
     });
 }
 
+const BUF_POOL_MAX_PER_BUCKET: usize = 8;
+const BUF_POOL_MAX_BYTES: usize = 1536 << 20; // 1.5 GiB cap across cached scratch buckets
+
 /// Return a buffer to the pool for reuse.
+///
+/// Tags the buffer with the currently open batch (`CURRENT_CMD`) if one is
+/// active, otherwise `LAST_CMD`. Tagging with `CURRENT_CMD` prevents a buffer
+/// released mid-batch from being recycled before that batch is committed and
+/// completed on the GPU. Uses `try_with` so dropping a `GpuTensor` during
+/// thread teardown never panics.
 fn release_buffer(buf: Buffer) {
-    if NO_POOL.with(|v| *v) {
+    let no_pool = NO_POOL.try_with(|v| *v).unwrap_or(true);
+    if no_pool {
         return;
     }
     let bytes = buf.length() as usize;
-    let cmd = LAST_CMD.with(|c| c.borrow().clone());
-    BUF_POOL.with_borrow_mut(|pool| {
-        pool.entry(bytes).or_default().push((cmd, buf));
+    if bytes == 0 || bytes > (512 << 20) {
+        return;
+    }
+    let cmd = CURRENT_CMD
+        .try_with(|c| c.borrow().clone())
+        .ok()
+        .flatten()
+        .or_else(|| LAST_CMD.try_with(|c| c.borrow().clone()).ok().flatten());
+    let _ = BUF_POOL.try_with(|pool_cell| {
+        let mut pool = pool_cell.borrow_mut();
+        // Evict completed buffers if the pool would exceed its byte cap.
+        let cur_bytes = BUF_POOL_BYTES.try_with(|t| t.get()).unwrap_or(0);
+        if cur_bytes.saturating_add(bytes) > BUF_POOL_MAX_BYTES {
+            let mut freed = 0usize;
+            for (sz, list) in pool.iter_mut() {
+                let before = list.len();
+                list.retain(|(c, _)| !cmd_done(c));
+                freed += (before - list.len()) * (*sz);
+            }
+            let _ = BUF_POOL_BYTES.try_with(|t| t.set(t.get().saturating_sub(freed)));
+        }
+        let cur_bytes = BUF_POOL_BYTES.try_with(|t| t.get()).unwrap_or(0);
+        if cur_bytes.saturating_add(bytes) > BUF_POOL_MAX_BYTES {
+            return;
+        }
+        let bucket = pool.entry(bytes).or_default();
+        if bucket.len() >= BUF_POOL_MAX_PER_BUCKET {
+            // Drop an already-completed entry if present, otherwise drop incoming.
+            if let Some(pos) = bucket.iter().position(|(c, _)| cmd_done(c)) {
+                bucket.swap_remove(pos);
+                bucket.push((cmd, buf));
+            }
+            return;
+        }
+        bucket.push((cmd, buf));
+        let _ = BUF_POOL_BYTES.try_with(|t| t.set(t.get().saturating_add(bytes)));
     });
 }
 
@@ -4219,19 +9443,33 @@ fn release_buffer(buf: Buffer) {
 
 struct CachedF16 { fingerprint: u64, buffer: Buffer }
 
-thread_local! {
-    static F16_CACHE: RefCell<HashMap<(usize, usize), CachedF16>> = RefCell::new(HashMap::new());
+// SAFETY: `metal::Buffer` is an Objective-C `id<MTLBuffer>` handle with atomic
+// retain/release, and cached weight buffers are written once before insertion
+// and treated as strictly read-only afterwards.
+unsafe impl Send for CachedF16 {}
+unsafe impl Sync for CachedF16 {}
+
+/// Process-global bf16 weight cache. Shared across `tokio::spawn_blocking`
+/// worker threads so desktop generations reuse uploaded UNet/VAE weights
+/// without re-uploading ~5 GB or leaking GPU RAM on idle blocking threads.
+static F16_CACHE: OnceLock<std::sync::RwLock<HashMap<(usize, usize), CachedF16>>> = OnceLock::new();
+/// Process-global Winograd F(2x2, 3x3) transformed weight cache `[16, out_c, in_c]`.
+static WINO_WEIGHT_CACHE: OnceLock<std::sync::RwLock<HashMap<(usize, usize), CachedF16>>> = OnceLock::new();
+
+// SDXL UNet + VAE + ControlNet hold ~2,500+ weight tensors; 8192 gives plenty
+// of headroom so steady-state weights never thrash.
+const F16_CACHE_MAX: usize = 8192;
+const WINO_WEIGHT_CACHE_MAX: usize = 2048;
+
+#[inline]
+fn f16_cache() -> &'static std::sync::RwLock<HashMap<(usize, usize), CachedF16>> {
+    F16_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::with_capacity(2048)))
 }
 
-// SDXL UNet has ~1700 weight tensors (50 resnets × ~8 + 70 transformer blocks ×
-// ~18). The cache must hold ALL of them to avoid steady-state thrashing —
-// each miss does an `acquire_buffer + flush + CPU-write` which forces a sync
-// point. Even the largest UNet variant fits well under this cap.
-//
-// The cache only holds Metal buffer *handles*, not weight memory itself
-// (those are referenced via the underlying MTLBuffer's retain count), so
-// raising the cap costs O(entries) HashMap memory — negligible.
-const F16_CACHE_MAX: usize = 4096;
+#[inline]
+fn wino_weight_cache() -> &'static std::sync::RwLock<HashMap<(usize, usize), CachedF16>> {
+    WINO_WEIGHT_CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::with_capacity(256)))
+}
 
 #[inline]
 fn fingerprint_f32(slice: &[f32]) -> u64 {
@@ -4249,27 +9487,28 @@ fn fingerprint_f32(slice: &[f32]) -> u64 {
     h
 }
 
-/// Return a Metal buffer holding the f16-converted contents of `slice`.
-/// On cache hit (same `(ptr, len)` and matching fingerprint), returns a
-/// retain-bumped clone of the cached buffer — zero conversion work. On
-/// miss, converts and inserts. The returned buffer must be released by
-/// the caller (via `release_buffer`) when done — same lifecycle as
-/// `acquire_buffer` returns.
+/// Return a Metal buffer holding the bf16-converted contents of `slice`.
+///
+/// Fast path takes a shared read lock (zero contention across threads).
+/// On miss, allocates a FRESH `MTLBuffer` directly from `device.new_buffer`
+/// — NEVER from `BUF_POOL`, and NEVER calling `flush()` — so cold step 0
+/// never breaks `begin_batch()` with ~1,700 synchronous GPU stalls.
 fn convert_or_get_cached_f16(slice: &[f32]) -> Buffer {
     use half::bf16;
     use half::slice::HalfFloatSliceExt;
+    use rayon::prelude::*;
+
     let key = (slice.as_ptr() as usize, slice.len());
     let fp = fingerprint_f32(slice);
+    let cache_lock = f16_cache();
 
-    F16_CACHE.with_borrow_mut(|cache| {
+    // Fast path: read lock hit.
+    {
+        let cache = cache_lock.read().unwrap();
         if let Some(cached) = cache.get(&key) {
             if cached.fingerprint == fp {
-                // Diagnostic: when KLEARU_DEBUG_WEIGHT_CACHE is set, scan the
-                // cached buffer's contents for NaN/Inf before returning. If
-                // a previously-cached weight is now corrupted, something
-                // outside the cache wrote into its memory — that's the bug.
-                if std::env::var_os("KLEARU_DEBUG_WEIGHT_CACHE").is_some() {
-                    use half::bf16;
+                static DEBUG_WEIGHT_CACHE: OnceLock<bool> = OnceLock::new();
+                if *DEBUG_WEIGHT_CACHE.get_or_init(|| std::env::var_os("KLEARU_DEBUG_WEIGHT_CACHE").is_some()) {
                     let n = slice.len();
                     let mut nan = 0_usize;
                     let mut inf = 0_usize;
@@ -4283,53 +9522,105 @@ fn convert_or_get_cached_f16(slice: &[f32]) -> Buffer {
                     }
                     if nan > 0 || inf > 0 {
                         eprintln!("[weight-cache-corrupt] key=({:#x}, {n}), NaN={nan}, Inf={inf} \
-                            — cached f16 weight has been overwritten between iterations. \
-                            First/last 8 elements still match fingerprint, but mid-buffer is bad.",
+                            — cached f16 weight has been overwritten between iterations.",
                             key.0);
                     }
                 }
-                // Hit. Clone bumps Objective-C retain; caller drops their copy
-                // after use, leaving the cache entry alive at refcount 1.
                 return cached.buffer.clone();
             }
-            // Stale entry. We MUST NOT release this Buffer to BUF_POOL:
-            // callers' previous `clone()` of this Buffer may still be queued
-            // for GPU consumption (sgemm reading it from a yet-to-commit
-            // batch). If the buffer is recycled to the pool and a future
-            // `acquire_buffer` pops it for an `upload_f32_as_f16` write,
-            // the new write races against the in-flight sgemm read — Metal
-            // hazard tracking only covers committed cmd buffers, so a partial
-            // overwrite slips through and silently corrupts the weight,
-            // producing NaN in some output channels (sporadic across batch
-            // iterations; observed in VAE encode after a few REPL turns).
-            // Just drop the cached Buffer; Objective-C retain count handles
-            // teardown when the last caller clone goes away. Worst case is
-            // a small steady-state allocation of fresh GPU memory; far
-            // cheaper than a corrupted run.
-            cache.remove(&key);
         }
+    }
 
-        // Bound cache size to prevent unbounded growth from activation pointers.
-        // Same reasoning as above — drop, don't recycle.
-        if cache.len() >= F16_CACHE_MAX {
-            if let Some(evict_key) = cache.keys().next().copied() {
-                cache.remove(&evict_key);
-            }
-        }
-
-        // Convert into a fresh buffer. Flush any in-flight GPU work that may
-        // still be reading the buffer we're about to acquire from the pool.
-        let bytes = slice.len() * 2;
-        let buf = acquire_buffer(bytes);
-        flush();
-        unsafe {
-            let dst: *mut bf16 = buf.contents() as *mut bf16;
-            let dst_slice: &mut [bf16] = std::slice::from_raw_parts_mut(dst, slice.len());
+    // Miss path: allocate fresh MTLBuffer with ZERO flush() and convert outside the lock.
+    let backend = get_metal();
+    let alloc_bytes = (slice.len() * 2).max(16);
+    let buf = backend.device.new_buffer(alloc_bytes as u64, metal::MTLResourceOptions::StorageModeShared);
+    PEAK_ALLOCATED.fetch_max(backend.device.current_allocated_size(), std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        let dst: *mut bf16 = buf.contents() as *mut bf16;
+        let dst_slice: &mut [bf16] = std::slice::from_raw_parts_mut(dst, slice.len());
+        if slice.len() >= 262_144 {
+            dst_slice
+                .par_chunks_mut(65_536)
+                .zip(slice.par_chunks(65_536))
+                .for_each(|(d, s)| d.convert_from_f32_slice(s));
+        } else {
             dst_slice.convert_from_f32_slice(slice);
         }
-        cache.insert(key, CachedF16 { fingerprint: fp, buffer: buf.clone() });
-        buf
-    })
+    }
+
+    let mut cache = cache_lock.write().unwrap();
+    if let Some(cached) = cache.get(&key) {
+        if cached.fingerprint == fp {
+            return cached.buffer.clone();
+        }
+        cache.remove(&key);
+    }
+    if cache.len() >= F16_CACHE_MAX {
+        if let Some(evict_key) = cache.keys().next().copied() {
+            cache.remove(&evict_key);
+        }
+    }
+    cache.insert(key, CachedF16 { fingerprint: fp, buffer: buf.clone() });
+    buf
+}
+
+/// Return a cached Winograd F(2x2, 3x3) transformed weight buffer `[16, out_c, in_c]`
+/// in bf16 for a 3×3 convolution weight `[out_c, in_c, 3, 3]`.
+/// Allocates fresh with zero `flush()`, safe inside `begin_batch()`.
+pub fn winograd_weight_bf16_buffer(weight_f32: &[f32], out_c: usize, in_c: usize) -> Buffer {
+    debug_assert_eq!(weight_f32.len(), out_c * in_c * 9);
+    let key = (weight_f32.as_ptr() as usize, weight_f32.len());
+    let fp = fingerprint_f32(weight_f32);
+    let cache_lock = wino_weight_cache();
+
+    {
+        let cache = cache_lock.read().unwrap();
+        if let Some(cached) = cache.get(&key) {
+            if cached.fingerprint == fp {
+                return cached.buffer.clone();
+            }
+        }
+    }
+
+    let transformed = crate::layers::conv2d::winograd_f2x2_transform_weights_bf16(
+        weight_f32, out_c, in_c,
+    );
+    let buf = upload_bf16_slice_fresh(&transformed);
+
+    let mut cache = cache_lock.write().unwrap();
+    if let Some(cached) = cache.get(&key) {
+        if cached.fingerprint == fp {
+            return cached.buffer.clone();
+        }
+        cache.remove(&key);
+    }
+    if cache.len() >= WINO_WEIGHT_CACHE_MAX {
+        if let Some(evict_key) = cache.keys().next().copied() {
+            cache.remove(&evict_key);
+        }
+    }
+    cache.insert(key, CachedF16 { fingerprint: fp, buffer: buf.clone() });
+    buf
+}
+
+/// Upload a pre-converted `bf16` slice into a fresh `MTLBuffer` without calling
+/// `flush()`. Safe inside `begin_batch()` and ideal for parallel CPU KV precompute.
+pub fn upload_bf16_slice_fresh(data: &[half::bf16]) -> Buffer {
+    let backend = get_metal();
+    let bytes = (data.len() * 2).max(16);
+    let buf = backend.device.new_buffer(bytes as u64, metal::MTLResourceOptions::StorageModeShared);
+    PEAK_ALLOCATED.fetch_max(backend.device.current_allocated_size(), std::sync::atomic::Ordering::Relaxed);
+    if !data.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                buf.contents() as *mut half::bf16,
+                data.len(),
+            );
+        }
+    }
+    buf
 }
 
 // ---------- MPS sgemm ------------------------------------------------------
@@ -4597,6 +9888,18 @@ unsafe fn dispatch_mps_matmul_bf16_via_f32(
     let b_elems = b_rows * b_cols;
     let c_elems = m * n;
 
+    // Convolution has few output channels (M), but potentially millions of
+    // spatial positions (N). Row chunking cannot bound its im2col operand.
+    if !transpose_left && !transpose_right
+        && n > mps_column_tile_width(m, n, k, if use_f32 { 4 } else { 2 }, MPS_SCRATCH_LIMIT)
+    {
+        dispatch_mps_matmul_bf16_via_f32_with_offsets(
+            backend, a_bf16, 0, b_bf16, 0, c_bf16, 0,
+            m, n, k, false, false, b_rows, b_cols,
+        );
+        return;
+    }
+
     // acquire_buffer zero-initializes recycled buffers, so c_f32/c_f16 are
     // safe inputs to MPS matmul's beta=0 path by construction.
     //
@@ -4679,6 +9982,95 @@ unsafe fn dispatch_mps_matmul_bf16_via_f32_with_offsets(
     transpose_left: bool, transpose_right: bool,
     b_rows: usize, b_cols: usize,
 ) {
+    dispatch_mps_matmul_bf16_tiled_with_offsets(
+        backend, a_bf16, a_off_bytes_bf16, b_bf16, b_off_bytes_bf16,
+        c_bf16, c_off_bytes_bf16, m, n, k, transpose_left, transpose_right,
+        b_rows, b_cols, MPS_SCRATCH_LIMIT,
+    );
+}
+
+// Keep wide convolution scratch well below 4 GiB, also limiting the cost of
+// acquire_mps_buffer's address-boundary retries. Includes K padding in B.
+const MPS_SCRATCH_LIMIT: usize = 256 << 20;
+
+fn mps_column_tile_width(m: usize, n: usize, k: usize, bytes: usize, limit: usize) -> usize {
+    let k_padded = k.div_ceil(32) * 32;
+    n.min((limit / bytes / k_padded.max(m).max(1)).max(1))
+}
+
+fn copy_matrix_u16(
+    src: &Buffer, src_off_bytes: usize, src_stride: usize,
+    dst: &Buffer, dst_off_bytes: usize, dst_stride: usize,
+    rows: usize, cols: usize,
+) {
+    let backend = get_metal();
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&backend.copy_matrix_u16_pipe);
+        enc.set_buffer(0, Some(src), src_off_bytes as u64);
+        enc.set_buffer(1, Some(dst), dst_off_bytes as u64);
+        for (i, value) in [src_stride, dst_stride, cols].iter().enumerate() {
+            let value = *value as u32;
+            enc.set_bytes(2 + i as u64, 4, &value as *const _ as *const _);
+        }
+        enc.dispatch_threads(metal::MTLSize::new((rows * cols) as u64, 1, 1),
+                             metal::MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
+unsafe fn dispatch_mps_matmul_bf16_tiled_with_offsets(
+    backend: &MetalBackend,
+    a_bf16: &Buffer, a_off_bytes_bf16: usize,
+    b_bf16: &Buffer, b_off_bytes_bf16: usize,
+    c_bf16: &Buffer, c_off_bytes_bf16: usize,
+    m: usize, n: usize, k: usize,
+    transpose_left: bool, transpose_right: bool,
+    b_rows: usize, b_cols: usize,
+    scratch_limit: usize,
+) {
+    let bytes = if USE_F32_SGEMM.with(|c| c.get()) { 4 } else { 2 };
+    let cols = mps_column_tile_width(m, n, k, bytes, scratch_limit);
+    if !transpose_left && !transpose_right && cols < n {
+        // B[k,n] and C[m,n] are strided along N. Pack one column tile,
+        // compute it with the existing precision/padding path, then scatter it
+        // into C. Byte offsets preserve per-batch views of the original buffers.
+        for start in (0..n).step_by(cols) {
+            let width = cols.min(n - start);
+            let b_tile = acquire_buffer(k * width * 2);
+            let c_tile = acquire_buffer(m * width * 2);
+            copy_matrix_u16(b_bf16, b_off_bytes_bf16 + start * 2, n,
+                            &b_tile, 0, width, k, width);
+            dispatch_mps_matmul_bf16_untiled_with_offsets(
+                backend, a_bf16, a_off_bytes_bf16, &b_tile, 0, &c_tile, 0,
+                m, width, k, false, false, k, width,
+            );
+            copy_matrix_u16(&c_tile, 0, width,
+                            c_bf16, c_off_bytes_bf16 + start * 2, n, m, width);
+            release_buffer(b_tile);
+            release_buffer(c_tile);
+            // Bound live scratch and allow the next tile to reuse it instead
+            // of queuing an entire multi-GiB convolution's worth of staging.
+            flush();
+        }
+        return;
+    }
+    dispatch_mps_matmul_bf16_untiled_with_offsets(
+        backend, a_bf16, a_off_bytes_bf16, b_bf16, b_off_bytes_bf16,
+        c_bf16, c_off_bytes_bf16, m, n, k, transpose_left, transpose_right,
+        b_rows, b_cols,
+    );
+}
+
+unsafe fn dispatch_mps_matmul_bf16_untiled_with_offsets(
+    backend: &MetalBackend,
+    a_bf16: &Buffer, a_off_bytes_bf16: usize,
+    b_bf16: &Buffer, b_off_bytes_bf16: usize,
+    c_bf16: &Buffer, c_off_bytes_bf16: usize,
+    m: usize, n: usize, k: usize,
+    transpose_left: bool, transpose_right: bool,
+    b_rows: usize, b_cols: usize,
+) {
     use metal::MTLSize;
     let use_f32 = USE_F32_SGEMM.with(|c| c.get());
     // Storage may be bfloat16 or IEEE f16. This variant previously assumed
@@ -4701,9 +10093,8 @@ unsafe fn dispatch_mps_matmul_bf16_via_f32_with_offsets(
     // Workaround: pad K to a multiple of K_ALIGN with zeros. Zero
     // contributes nothing to the dot product (`0 * a_ki = 0`), so the
     // mathematical result is unchanged. We allocate larger A and B
-    // buffers, copy the original data into the leading K positions,
-    // and rely on `acquire_buffer`'s pool zero-init to leave the
-    // trailing K positions as zero.
+    // buffers, zero them, then copy the original data into the leading K
+    // positions. Fresh allocations, unlike recycled buffers, are not zeroed.
     //
     // Only activates when transpose flags are false (the conv2d /
     // im2col path); the linear/attention paths use larger K (≥128)
@@ -4716,12 +10107,15 @@ unsafe fn dispatch_mps_matmul_bf16_via_f32_with_offsets(
     let a_alloc_elems = m * k_padded;
     let b_alloc_elems = if needs_pad { k_padded * b_cols } else { b_elems };
 
-    // acquire_buffer zero-initializes recycled buffers, so c_buf (matmul
-    // destination, beta=0 path) and the trailing K columns/rows of a_buf
-    // and b_buf are safe by construction.
+    // Recycled buffers are zeroed by acquire_buffer. Explicitly zero padded
+    // inputs as well so their unused K lanes are defined on fresh allocations.
     let a_buf = acquire_mps_buffer(a_alloc_elems * bytes);
     let b_buf = acquire_mps_buffer(b_alloc_elems * bytes);
     let c_buf = acquire_mps_buffer(c_elems * bytes);
+    if needs_pad {
+        zero_buffer(&a_buf, a_alloc_elems * bytes);
+        zero_buffer(&b_buf, b_alloc_elems * bytes);
+    }
     mps_addr_report(&[("A", &a_buf), ("B", &b_buf), ("C", &c_buf), ("a_src", a_bf16), ("b_src", b_bf16), ("c_dst", c_bf16)]);
 
     let dispatch_cast = |pipe: &ComputePipelineState, src: &Buffer, src_off: usize,
@@ -4786,7 +10180,8 @@ unsafe fn dispatch_mps_matmul_bf16_via_f32_with_offsets(
                 // Diagnostic: snapshot f32 inputs / output of MPS matmul. If c_buf
                 // already has NaN here, MPS itself is producing it (independent of
                 // the f32→f16 cast or bias-add downstream).
-                if std::env::var_os("KLEARU_DEBUG_MPS_MATMUL").is_some() {
+                static DEBUG_MPS_MATMUL: OnceLock<bool> = OnceLock::new();
+                if *DEBUG_MPS_MATMUL.get_or_init(|| std::env::var_os("KLEARU_DEBUG_MPS_MATMUL").is_some()) {
                     flush();
                     // Window-scan a buffer at start / mid / end so we can localise
                     // NaN to a specific row range (each row = `n` elements, so each
@@ -4908,6 +10303,7 @@ unsafe fn dispatch_mps_matmul_with_offsets(
     b_rows: usize,
     b_cols: usize,
 ) {
+    objc2::rc::autoreleasepool(|_| {
     let row_bytes = bytes_per_elem;
     let descriptor_cls = AnyClass::get("MPSMatrixDescriptor")
         .expect("MPSMatrixDescriptor not registered — link MetalPerformanceShaders.framework");
@@ -4974,6 +10370,7 @@ unsafe fn dispatch_mps_matmul_with_offsets(
     let _: () = msg_send![c_mat, release];
     let _: () = msg_send![b_mat, release];
     let _: () = msg_send![a_mat, release];
+    });
 }
 
 /// Generalised MPS matmul with transpose flags. `b_rows`/`b_cols` describe
@@ -4991,6 +10388,7 @@ unsafe fn dispatch_mps_matmul_with_transpose(
     b_rows: usize,
     b_cols: usize,
 ) {
+    objc2::rc::autoreleasepool(|_| {
     let row_bytes = bytes_per_elem;
 
     // Class lookups. `MPSMatrixDescriptor`, `MPSMatrix`, `MPSMatrixMultiplication`
@@ -5065,6 +10463,7 @@ unsafe fn dispatch_mps_matmul_with_transpose(
     let _: () = msg_send![c_mat, release];
     let _: () = msg_send![b_mat, release];
     let _: () = msg_send![a_mat, release];
+    });
 }
 
 // ---------- Element-wise activations ---------------------------------------
@@ -5374,7 +10773,7 @@ pub fn flash_attention_causal_metal(
     debug_assert_eq!(o.len(), n * h * l_q * d);
 
     let backend = get_metal();
-    let tpg = (d as u64).next_power_of_two().max(1);
+    let tpg = (d as u64).next_power_of_two().clamp(32, 1024);
 
     let buf_q = acquire_buffer(q.len() * 4);
     let buf_k = acquire_buffer(k.len() * 4);
@@ -5402,7 +10801,7 @@ pub fn flash_attention_causal_metal(
         enc.set_bytes(6, 4, &d_u as *const _ as *const _);
         enc.set_bytes(7, 4, &scale as *const _ as *const _);
 
-        let smem_bytes = (3 * tpg * 4) as u64;
+        let smem_bytes = (32 * 4) as u64;
         enc.set_threadgroup_memory_length(0, smem_bytes);
 
         let groups = (n * h * l_q) as u64;
@@ -5487,27 +10886,63 @@ impl GpuDtype {
 }
 
 /// A tensor whose data lives in an MTLBuffer.
+///
+/// Owned scratch tensors (`pooled = true`) automatically return their backing
+/// `MTLBuffer` to the thread-local pool on drop, tagged with the active/last
+/// command buffer so Metal finishes reading/writing before reuse. Shared or
+/// cached buffers wrapped via `from_buffer` or `upload_f32_as_f16_cached` set
+/// `pooled = false` and are never recycled.
 pub struct GpuTensor {
     pub buffer: Buffer,
     pub shape: Vec<usize>,
     pub dtype: GpuDtype,
+    pooled: bool,
+}
+
+impl Drop for GpuTensor {
+    fn drop(&mut self) {
+        if self.pooled {
+            // Bump retain count for BUF_POOL; dropping `self.buffer` right after
+            // drops the count back to 1, transferring ownership safely with zero unsafe.
+            release_buffer(self.buffer.clone());
+        }
+    }
 }
 
 impl GpuTensor {
     pub fn elements(&self) -> usize { self.shape.iter().product() }
 
+    /// Wrap an existing (non-pooled / shared / cached) `Buffer` as a `GpuTensor`.
+    /// Dropping this tensor will NOT return `buffer` to `BUF_POOL`.
+    pub fn from_buffer(buffer: Buffer, shape: Vec<usize>, dtype: GpuDtype) -> Self {
+        Self { buffer, shape, dtype, pooled: false }
+    }
+
+    /// Wrap an owned buffer acquired from the pool (e.g. returned by `mpsgraph_conv2d`)
+    /// so it returns to `BUF_POOL` when dropped.
+    pub fn from_pooled_buffer(buffer: Buffer, shape: Vec<usize>, dtype: GpuDtype) -> Self {
+        Self { buffer, shape, dtype, pooled: true }
+    }
+
+    /// Consume the tensor and return its underlying `Buffer` without returning
+    /// it to `BUF_POOL`.
+    pub fn into_buffer(mut self) -> Buffer {
+        self.pooled = false;
+        self.buffer.clone()
+    }
+
     /// Allocate a fresh fp16 buffer of the given shape (uninitialised contents).
     pub fn new_f16(shape: Vec<usize>) -> Self {
         let elements: usize = shape.iter().product();
         let bytes = elements * 2;
-        Self { buffer: acquire_buffer(bytes), shape, dtype: GpuDtype::F16 }
+        Self { buffer: acquire_buffer(bytes), shape, dtype: GpuDtype::F16, pooled: true }
     }
 
     /// Allocate a fresh fp32 buffer.
     pub fn new_f32(shape: Vec<usize>) -> Self {
         let elements: usize = shape.iter().product();
         let bytes = elements * 4;
-        Self { buffer: acquire_buffer(bytes), shape, dtype: GpuDtype::F32 }
+        Self { buffer: acquire_buffer(bytes), shape, dtype: GpuDtype::F32, pooled: true }
     }
 
     /// Upload an f32 slice to GPU as fp16 — the boundary entry point for
@@ -5527,15 +10962,12 @@ impl GpuTensor {
             let dst_slice: &mut [bf16] = std::slice::from_raw_parts_mut(dst, elements);
             dst_slice.convert_from_f32_slice(data);
         }
-        Self { buffer, shape, dtype: GpuDtype::F16 }
+        Self { buffer, shape, dtype: GpuDtype::F16, pooled: true }
     }
 
     /// Upload f32 data as f16 using a FRESH Metal buffer allocation
     /// (bypasses pool). Does NOT call `flush()` — safe to use within an
-    /// open `begin_batch()` window without breaking the batch. The
-    /// tradeoff: ~1µs allocation per call instead of pool reuse. Use
-    /// this when batching multiple frames' uploads + dispatches within
-    /// a single command buffer (the video forward path).
+    /// open `begin_batch()` window without breaking the batch.
     pub fn upload_f32_as_f16_fresh(shape: Vec<usize>, data: &[f32]) -> Self {
         use half::bf16;
         use half::slice::HalfFloatSliceExt;
@@ -5543,7 +10975,7 @@ impl GpuTensor {
         debug_assert_eq!(elements, data.len());
         let backend = get_metal();
         let buffer = backend.device.new_buffer(
-            (elements * 2) as u64,
+            (elements * 2).max(16) as u64,
             metal::MTLResourceOptions::StorageModeShared,
         );
         unsafe {
@@ -5551,7 +10983,26 @@ impl GpuTensor {
             let dst_slice: &mut [bf16] = std::slice::from_raw_parts_mut(dst, elements);
             dst_slice.convert_from_f32_slice(data);
         }
-        Self { buffer, shape, dtype: GpuDtype::F16 }
+        Self { buffer, shape, dtype: GpuDtype::F16, pooled: true }
+    }
+
+    /// Upload f32 data as IEEE half using a FRESH Metal buffer allocation
+    /// (does NOT call `flush()`, safe inside `begin_batch()`).
+    pub fn upload_f32_as_half_fresh(shape: Vec<usize>, data: &[f32]) -> Self {
+        use half::slice::HalfFloatSliceExt;
+        let elements: usize = shape.iter().product();
+        debug_assert_eq!(elements, data.len());
+        let backend = get_metal();
+        let buffer = backend.device.new_buffer(
+            (elements * 2).max(16) as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        unsafe {
+            let dst: *mut half::f16 = buffer.contents() as *mut half::f16;
+            let dst_slice: &mut [half::f16] = std::slice::from_raw_parts_mut(dst, elements);
+            dst_slice.convert_from_f32_slice(data);
+        }
+        Self { buffer, shape, dtype: GpuDtype::Half, pooled: true }
     }
 
     /// Upload via the f16 weight cache. Use for inputs that are **stable
@@ -5563,7 +11014,7 @@ impl GpuTensor {
         let elements: usize = shape.iter().product();
         debug_assert_eq!(elements, data.len());
         let buffer = convert_or_get_cached_f16(data);
-        Self { buffer, shape, dtype: GpuDtype::F16 }
+        Self { buffer, shape, dtype: GpuDtype::F16, pooled: false }
     }
 
     /// Download an fp16 GPU tensor to CPU as f32. Flushes async cmd queue
@@ -5610,7 +11061,7 @@ impl GpuTensor {
     /// Allocate IEEE-f16 storage.
     pub fn new_half(shape: Vec<usize>) -> Self {
         let elements: usize = shape.iter().product();
-        Self { buffer: acquire_buffer(elements * 2), shape, dtype: GpuDtype::Half }
+        Self { buffer: acquire_buffer(elements * 2), shape, dtype: GpuDtype::Half, pooled: true }
     }
 
     /// Upload f32 data as IEEE f16.
@@ -5625,14 +11076,16 @@ impl GpuTensor {
             let dst_slice: &mut [half::f16] = std::slice::from_raw_parts_mut(dst, elements);
             dst_slice.convert_from_f32_slice(data);
         }
-        Self { buffer, shape, dtype: GpuDtype::Half }
+        Self { buffer, shape, dtype: GpuDtype::Half, pooled: true }
     }
 
     /// Reshape (no data movement) — only the shape metadata changes.
-    pub fn reshape(self, new_shape: Vec<usize>) -> Self {
+    pub fn reshape(mut self, new_shape: Vec<usize>) -> Self {
         let new_elems: usize = new_shape.iter().product();
         debug_assert_eq!(new_elems, self.elements(), "reshape must preserve element count");
-        Self { buffer: self.buffer, shape: new_shape, dtype: self.dtype }
+        let pooled = self.pooled;
+        self.pooled = false;
+        Self { buffer: self.buffer.clone(), shape: new_shape, dtype: self.dtype, pooled }
     }
 }
 
@@ -5646,15 +11099,12 @@ impl GpuTensor {
 #[inline]
 fn dispatch_elementwise_buf_inplace(pipe: &ComputePipelineState, buf: &Buffer, len: usize) {
     use metal::MTLSize;
-    let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(buf), 0);
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(len as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
 }
 
@@ -5682,22 +11132,18 @@ pub fn quick_gelu_f16_gpu(x: &mut GpuTensor) {
 
 /// In-place a += b for fp16 GPU tensors of equal length.
 pub fn eadd_f16_gpu(a: &mut GpuTensor, b: &GpuTensor) {
-    // bfloat or IEEE f16 storage; the kernels are otherwise identical.
     let pipe = if a.dtype.is_half() { &get_metal().eadd_f16_h_pipe } else { &get_metal().eadd_f16_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(a.dtype, GpuDtype::F16 | GpuDtype::Half));
     debug_assert!(matches!(b.dtype, GpuDtype::F16 | GpuDtype::Half));
     debug_assert_eq!(a.elements(), b.elements());
-    let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&a.buffer), 0);
         enc.set_buffer(1, Some(&b.buffer), 0);
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(a.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
 }
 
@@ -5743,12 +11189,11 @@ pub fn sigmoid_gate_f16_gpu(a: &mut GpuTensor, g: &GpuTensor) {
 }
 
 /// In-place RMSNorm over the last `dim` of each of `n_rows` rows, scaled by
-/// the fp16 `weight` buffer `[dim]`. fp32 internal accumulation.
+/// the fp16 `weight` buffer `[dim]`. One threadgroup per row with `simd_sum`.
 pub fn rms_norm_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, dim: usize, eps: f32) {
-    // bfloat or IEEE f16 storage; same kernel body either way.
     let pipe = if x.dtype.is_half() { &get_metal().rms_norm_f16_pipe_h } else { &get_metal().rms_norm_f16_pipe };
     use metal::MTLSize;
-    let backend = get_metal();
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
     with_cmd(|cmd| {
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(pipe);
@@ -5757,9 +11202,7 @@ pub fn rms_norm_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, dim: 
         let d = dim as u32;
         enc.set_bytes(2, 4, &d as *const _ as *const _);
         enc.set_bytes(3, 4, &eps as *const _ as *const _);
-        let group = MTLSize::new(64, 1, 1);
-        let grid = MTLSize::new(n_rows as u64, 1, 1);
-        enc.dispatch_threads(grid, group);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
         enc.end_encoding();
     });
 }
@@ -5770,7 +11213,7 @@ pub fn rms_norm_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, dim: 
 pub fn rms_norm_wf32_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, dim: usize, eps: f32) {
     use metal::MTLSize;
     debug_assert!(matches!(x.dtype, GpuDtype::F16 | GpuDtype::Half));
-    debug_assert_eq!(x.elements(), n_rows * dim);
+    debug_assert!(x.elements() >= n_rows * dim);
     let pipe = if x.dtype.is_half() {
         &get_metal().rms_norm_wf32_h16_pipe
     } else {
@@ -5791,12 +11234,14 @@ pub fn rms_norm_wf32_f16_gpu(x: &mut GpuTensor, weight: &Buffer, n_rows: usize, 
 }
 
 /// In-place RoPE on `x[n, num_heads, head_dim]` using fp16 cos/sin buffers
-/// `[n, head_dim]` (rotate_half convention).
+/// `[n, head_dim]` (rotate_half convention). One thread per (token, head, pair).
 pub fn rope_apply_f16_gpu(
     x: &mut GpuTensor, cos: &Buffer, sin: &Buffer, n: usize, num_heads: usize, head_dim: usize,
 ) {
     use metal::MTLSize;
     let backend = get_metal();
+    let total_pairs = n * num_heads * (head_dim / 2);
+    if total_pairs == 0 { return; }
     with_cmd(|cmd| {
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(&backend.rope_apply_f16_pipe);
@@ -5807,9 +11252,7 @@ pub fn rope_apply_f16_gpu(
         let hd = head_dim as u32;
         enc.set_bytes(3, 4, &nh as *const _ as *const _);
         enc.set_bytes(4, 4, &hd as *const _ as *const _);
-        let group = MTLSize::new(64, 1, 1);
-        let grid = MTLSize::new((n * num_heads) as u64, 1, 1);
-        enc.dispatch_threads(grid, group);
+        enc.dispatch_threads(MTLSize::new(total_pairs as u64, 1, 1), MTLSize::new(256, 1, 1));
         enc.end_encoding();
     });
 }
@@ -5821,15 +11264,15 @@ pub fn gelu_erf_f16_gpu(x: &mut GpuTensor) {
     dispatch_elementwise_buf_inplace(&get_metal().gelu_erf_f16_pipe, &x.buffer, x.elements());
 }
 
-/// Interleaved-pair RoPE (Flux): rotate pairs `(2k, 2k+1)` of `x [n, nh, dh]`
-/// using `cos`/`sin` `[n, dh]`. (`rope_apply_f16_gpu` is the cat-half variant.)
+/// Interleaved-pair RoPE (Flux/Wan/Krea2): rotate pairs `(2k, 2k+1)` of `x [n, nh, dh]`
+/// using `cos`/`sin` `[n, dh]`. One thread per (token, head, pair).
 pub fn rope_pairs_f16_gpu(
     x: &mut GpuTensor, cos: &Buffer, sin: &Buffer, n: usize, num_heads: usize, head_dim: usize,
 ) {
-    // bfloat or IEEE f16 storage; same kernel body either way.
     let pipe = if x.dtype.is_half() { &get_metal().rope_pairs_f16_pipe_h } else { &get_metal().rope_pairs_f16_pipe };
     use metal::MTLSize;
-    let backend = get_metal();
+    let total_pairs = n * num_heads * (head_dim / 2);
+    if total_pairs == 0 { return; }
     with_cmd(|cmd| {
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(pipe);
@@ -5840,9 +11283,7 @@ pub fn rope_pairs_f16_gpu(
         let hd = head_dim as u32;
         enc.set_bytes(3, 4, &nh as *const _ as *const _);
         enc.set_bytes(4, 4, &hd as *const _ as *const _);
-        let group = MTLSize::new(64, 1, 1);
-        let grid = MTLSize::new((n * num_heads) as u64, 1, 1);
-        enc.dispatch_threads(grid, group);
+        enc.dispatch_threads(MTLSize::new(total_pairs as u64, 1, 1), MTLSize::new(256, 1, 1));
         enc.end_encoding();
     });
 }
@@ -5978,15 +11419,12 @@ pub fn eadd_scaled_f16_gpu(a: &mut GpuTensor, b: &GpuTensor, scale: f32) {
 /// In-place LayerNorm on an fp16 GPU buffer. `gamma`, `beta` are f16
 /// GPU buffers (typically pre-uploaded weights from the cache).
 pub fn layer_norm_f16_gpu(x: &mut GpuTensor, gamma: &Buffer, beta: &Buffer, dim: usize, eps: f32) {
-    // bfloat or IEEE f16 storage; same kernel body either way.
     let pipe = if x.dtype.is_half() { &get_metal().layernorm_f16_pipe_h } else { &get_metal().layernorm_f16_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(x.dtype, GpuDtype::F16 | GpuDtype::Half));
     debug_assert_eq!(x.elements() % dim, 0);
-    let backend = get_metal();
     let n_rows = x.elements() / dim;
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&x.buffer), 0);
         enc.set_buffer(1, Some(gamma), 0);
@@ -5995,27 +11433,26 @@ pub fn layer_norm_f16_gpu(x: &mut GpuTensor, gamma: &Buffer, beta: &Buffer, dim:
         enc.set_bytes(3, 4, &dim_u as *const _ as *const _);
         enc.set_bytes(4, 4, &eps as *const _ as *const _);
         let tpg = 256u64;
-        enc.set_threadgroup_memory_length(0, (tpg as usize * 2 * 4) as u64);
+        enc.set_threadgroup_memory_length(0, (32 * 4) as u64);
         enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
-        enc.end_encoding();
+        enc.set_threadgroup_memory_length(0, 0);
     });
 }
 
-/// Out-of-place LayerNorm: reads from `src`, writes to a freshly-allocated
-/// `dst` GpuTensor. Use in transformer blocks to avoid the
-/// `clone_data + in-place LN` pattern (saves one blit per LN dispatch).
+/// Out-of-place LayerNorm (both bf16 and IEEE half). Reads from `src`, writes
+/// to a freshly-allocated `dst` GpuTensor of matching dtype.
 pub fn layer_norm_f16_gpu_out(
     src: &GpuTensor, gamma: &Buffer, beta: &Buffer, dim: usize, eps: f32,
 ) -> GpuTensor {
     use metal::MTLSize;
-    debug_assert_eq!(src.dtype, GpuDtype::F16);
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
     debug_assert_eq!(src.elements() % dim, 0);
     let backend = get_metal();
+    let pipe = if src.dtype.is_half() { &backend.layernorm_h16_out_pipe } else { &backend.layernorm_f16_out_pipe };
     let n_rows = src.elements() / dim;
-    let dst = GpuTensor::new_f16(src.shape.clone());
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&backend.layernorm_f16_out_pipe);
+    let dst = GpuTensor::new_like(src, src.shape.clone());
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
         enc.set_buffer(2, Some(gamma), 0);
@@ -6024,9 +11461,9 @@ pub fn layer_norm_f16_gpu_out(
         enc.set_bytes(4, 4, &dim_u as *const _ as *const _);
         enc.set_bytes(5, 4, &eps as *const _ as *const _);
         let tpg = 256u64;
-        enc.set_threadgroup_memory_length(0, (tpg as usize * 2 * 4) as u64);
+        enc.set_threadgroup_memory_length(0, (32 * 4) as u64);
         enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
-        enc.end_encoding();
+        enc.set_threadgroup_memory_length(0, 0);
     });
     dst
 }
@@ -6043,8 +11480,8 @@ pub fn groupnorm_f16_gpu(
     let cg = c / num_groups;
     let hw = h * w;
     let group_size = cg * hw;
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    let tpg = if group_size >= 32768 { 512u64 } else { 256u64 };
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.groupnorm_f16_pipe);
         enc.set_buffer(0, Some(&x.buffer), 0);
         enc.set_buffer(1, Some(gamma), 0);
@@ -6058,19 +11495,79 @@ pub fn groupnorm_f16_gpu(
         enc.set_bytes(5, 4, &hw_u as *const _ as *const _);
         enc.set_bytes(6, 4, &ng_u as *const _ as *const _);
         enc.set_bytes(7, 4, &eps as *const _ as *const _);
-        let tpg = 256u64;
-        enc.set_threadgroup_memory_length(0, (tpg as usize * 2 * 4) as u64);
+        enc.set_threadgroup_memory_length(0, (32 * 4) as u64);
         let groups = (n * num_groups) as u64;
         enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(tpg, 1, 1));
-        enc.end_encoding();
+        enc.set_threadgroup_memory_length(0, 0);
     });
+}
+
+/// Fused out-of-place GroupNorm + NCHW->NHWC transpose (`[N, C, H, W]` -> `[N, HW, C]`).
+pub fn groupnorm_nchw_to_nhwc_f16_gpu_out(
+    src: &GpuTensor, gamma: &Buffer, beta: &Buffer,
+    n: usize, c: usize, h: usize, w: usize,
+    num_groups: usize, eps: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(src.dtype, GpuDtype::F16);
+    let backend = get_metal();
+    let cg = c / num_groups;
+    let hw = h * w;
+    let group_size = cg * hw;
+    let tpg = if group_size >= 32768 { 512u64 } else { 256u64 };
+    let dst = GpuTensor::new_f16(vec![n, hw, c]);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.groupnorm_nchw_to_nhwc_f16_out_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(gamma), 0);
+        enc.set_buffer(3, Some(beta), 0);
+        let group_size_u = group_size as u32;
+        let cg_u = cg as u32;
+        let hw_u = hw as u32;
+        let ng_u = num_groups as u32;
+        enc.set_bytes(4, 4, &group_size_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &cg_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &hw_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &ng_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &eps as *const _ as *const _);
+        enc.set_threadgroup_memory_length(0, (32 * 4) as u64);
+        let groups = (n * num_groups) as u64;
+        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.set_threadgroup_memory_length(0, 0);
+    });
+    dst
+}
+
+/// Fused NHWC->NCHW + residual add (`src [N, HW, C]` + `residual [N, C, H, W]` -> `[N, C, H, W]`).
+pub fn nhwc_to_nchw_add_f16_gpu(
+    src: &GpuTensor, residual: &GpuTensor, n: usize, c: usize, h: usize, w: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(src.dtype, GpuDtype::F16);
+    debug_assert_eq!(residual.dtype, GpuDtype::F16);
+    let backend = get_metal();
+    let hw = h * w;
+    let dst = GpuTensor::new_f16(vec![n, c, h, w]);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.nhwc_to_nchw_add_f16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&residual.buffer), 0);
+        enc.set_buffer(2, Some(&dst.buffer), 0);
+        let c_u = c as u32;
+        let hw_u = hw as u32;
+        enc.set_bytes(3, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &hw_u as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new(hw as u64, c as u64, n as u64),
+            MTLSize::new(16, 16, 1),
+        );
+    });
+    dst
 }
 
 /// In-place fused GroupNorm + SiLU. Replaces `groupnorm_inplace + silu_inplace`
 /// (2 dispatches → 1) on a buffer that doesn't need to be preserved.
-/// Uses the dedicated `groupnorm_silu_f16_inplace` kernel (single buffer
-/// argument) — never bind the same buffer to two `device` slots, that's
-/// MSL undefined behavior.
 pub fn groupnorm_silu_f16_gpu_inplace(
     x: &mut GpuTensor, gamma: &Buffer, beta: &Buffer,
     n: usize, c: usize, h: usize, w: usize,
@@ -6082,8 +11579,8 @@ pub fn groupnorm_silu_f16_gpu_inplace(
     let cg = c / num_groups;
     let hw = h * w;
     let group_size = cg * hw;
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    let tpg = if group_size >= 32768 { 512u64 } else { 256u64 };
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.groupnorm_silu_f16_inplace_pipe);
         enc.set_buffer(0, Some(&x.buffer), 0);
         enc.set_buffer(1, Some(gamma), 0);
@@ -6097,11 +11594,10 @@ pub fn groupnorm_silu_f16_gpu_inplace(
         enc.set_bytes(5, 4, &hw_u as *const _ as *const _);
         enc.set_bytes(6, 4, &ng_u as *const _ as *const _);
         enc.set_bytes(7, 4, &eps as *const _ as *const _);
-        let tpg = 256u64;
-        enc.set_threadgroup_memory_length(0, (tpg as usize * 2 * 4) as u64);
+        enc.set_threadgroup_memory_length(0, (32 * 4) as u64);
         let groups = (n * num_groups) as u64;
         enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(tpg, 1, 1));
-        enc.end_encoding();
+        enc.set_threadgroup_memory_length(0, 0);
     });
 }
 
@@ -6119,9 +11615,9 @@ pub fn groupnorm_silu_f16_gpu_out(
     let cg = c / num_groups;
     let hw = h * w;
     let group_size = cg * hw;
+    let tpg = if group_size >= 32768 { 512u64 } else { 256u64 };
     let dst = GpuTensor::new_f16(src.shape.clone());
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.groupnorm_silu_f16_out_pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -6136,22 +11632,28 @@ pub fn groupnorm_silu_f16_gpu_out(
         enc.set_bytes(6, 4, &hw_u as *const _ as *const _);
         enc.set_bytes(7, 4, &ng_u as *const _ as *const _);
         enc.set_bytes(8, 4, &eps as *const _ as *const _);
-        let tpg = 256u64;
-        enc.set_threadgroup_memory_length(0, (tpg as usize * 2 * 4) as u64);
+        enc.set_threadgroup_memory_length(0, (32 * 4) as u64);
         let groups = (n * num_groups) as u64;
         enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(tpg, 1, 1));
-        enc.end_encoding();
+        enc.set_threadgroup_memory_length(0, 0);
     });
     dst
 }
 
 /// f16 sgemm where all three buffers are already on the GPU.
-/// Storage f16, compute fp32 (MPS doesn't support f16 sgemm directly).
 pub fn sgemm_f16_gpu(c: &mut GpuTensor, a: &GpuTensor, b: &GpuTensor,
                      m: usize, n: usize, k: usize) {
-    debug_assert_eq!(a.dtype, GpuDtype::F16);
-    debug_assert_eq!(b.dtype, GpuDtype::F16);
-    debug_assert_eq!(c.dtype, GpuDtype::F16);
+    debug_assert_eq!(a.dtype, b.dtype);
+    debug_assert_eq!(a.dtype, c.dtype);
+    if !use_mps_gemm() {
+        let half_io = a.dtype.is_half() || SGEMM_HALF_IO.with(|x| x.get());
+        let use_f32 = USE_F32_SGEMM.with(|x| x.get());
+        dispatch_native_gemm(
+            &c.buffer, 0, &a.buffer, 0, &b.buffer, 0,
+            m, n, k, false, half_io, use_f32,
+        );
+        return;
+    }
     let backend = get_metal();
     unsafe {
         dispatch_mps_matmul_bf16_via_f32(
@@ -6164,9 +11666,17 @@ pub fn sgemm_f16_gpu(c: &mut GpuTensor, a: &GpuTensor, b: &GpuTensor,
 /// f16 sgemm with B transposed (`C = A · Bᵀ`), all GPU-resident.
 pub fn sgemm_f16_a_btrans_gpu(c: &mut GpuTensor, a: &GpuTensor, b: &GpuTensor,
                               m: usize, n: usize, k: usize) {
-    debug_assert_eq!(a.dtype, GpuDtype::F16);
-    debug_assert_eq!(b.dtype, GpuDtype::F16);
-    debug_assert_eq!(c.dtype, GpuDtype::F16);
+    debug_assert_eq!(a.dtype, b.dtype);
+    debug_assert_eq!(a.dtype, c.dtype);
+    if !use_mps_gemm() {
+        let half_io = a.dtype.is_half() || SGEMM_HALF_IO.with(|x| x.get());
+        let use_f32 = USE_F32_SGEMM.with(|x| x.get());
+        dispatch_native_gemm(
+            &c.buffer, 0, &a.buffer, 0, &b.buffer, 0,
+            m, n, k, true, half_io, use_f32,
+        );
+        return;
+    }
     let backend = get_metal();
     unsafe {
         dispatch_mps_matmul_bf16_via_f32(
@@ -6187,13 +11697,10 @@ pub fn weight_f16_buffer(slice: &[f32]) -> Buffer {
 /// For Linear output `[n_rows, out]`: `period=1, bias_len=out`.
 /// For Conv2d output `[N, C, HW]`: `period=HW, bias_len=C`.
 pub fn bias_add_f16_gpu(x: &mut GpuTensor, bias: &Buffer, period: usize, bias_len: usize) {
-    // bfloat or IEEE f16 storage; the kernels are otherwise identical.
     let pipe = if x.dtype.is_half() { &get_metal().bias_add_strided_h_pipe } else { &get_metal().bias_add_f16_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(x.dtype, GpuDtype::F16 | GpuDtype::Half));
-    let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&x.buffer), 0);
         enc.set_buffer(1, Some(bias), 0);
@@ -6204,129 +11711,1132 @@ pub fn bias_add_f16_gpu(x: &mut GpuTensor, bias: &Buffer, period: usize, bias_le
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(x.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
 }
 
-/// f16 sgemm with `Buffer` arguments directly (skipping `GpuTensor` wrap).
-/// Storage is f16, computed via fp32 (MPS doesn't support f16 sgemm).
-/// Used by `Linear::forward_gpu` so the cached weight `Buffer` from
-/// `weight_f16_buffer` can be passed as B without re-wrapping.
-/// `C[m,n] = A[m,k] * B[n,k]^T` with a native bf16 simdgroup-MMA kernel.
-///
-/// bfloat in, float accumulate, bfloat out — no cast to fp32 (which caps at
-/// ~2.2 TFLOP/s on M1 Max) and no cast to IEEE fp16 (which loses accumulation
-/// precision and clips at 65504). Nothing is staged through the buffer pool,
-/// so this also does one dispatch where the MPS route did four.
-///
-/// **Correct, and currently 10x too slow to use.** Against MPS f32 on a full
-/// Wan forward at 5070 tokens, on an idle machine, 3 runs: cos_sim
-/// 1.00000000 and max_abs_diff exactly 0.0 (both sides accumulate in fp32 and
-/// round to bf16, so they agree bit-for-bit) — but 267 s against 27 s, about
-/// 0.17 TFLOP/s, under 2% of what simdgroup MMA should reach.
-///
-/// Two rounds of tuning did not move it (274 s -> 267 s): staging B
-/// pre-transposed so the inner loop drops its transposing `simdgroup_load`,
-/// and halving threadgroup memory to 8 KB by writing C out in half-tiles. The
-/// remaining suspect is the K loop's barrier density — GK=32 gives only 4 MMA
-/// steps per staging round, so K=3072 pays ~192 threadgroup barriers per
-/// output tile. Deepening GK to 64 (16 KB threadgroup) and double-buffering
-/// the staging is the next thing to try.
-///
-/// Left behind `set_use_bf16_gemm` / `KLEARU_WAN_BF16_GEMM=1` rather than
-/// removed: the numerics are exactly right, which is the hard part, and it is
-/// the only path that escapes the MPS f32 ceiling.
-pub fn sgemm_bf16_btrans_gpu(out: &Buffer, a: &Buffer, b: &Buffer,
-                             m: usize, n: usize, k: usize) {
+#[repr(C)]
+struct BatchedGemmParamsRust {
+    m: u32,
+    n: u32,
+    k: u32,
+    align_ok: u32,
+    stride_a: u64,
+    stride_b: u64,
+    stride_c: u64,
+}
+
+#[repr(C)]
+struct WinogradInParamsRust {
+    n: u32,
+    c_in: u32,
+    h: u32,
+    w: u32,
+    n_tw: u32,
+    th_start: u32,
+    n_th_strip: u32,
+}
+
+#[repr(C)]
+struct WinogradOutParamsRust {
+    n: u32,
+    c_out: u32,
+    h: u32,
+    w: u32,
+    n_tw: u32,
+    th_start: u32,
+    n_th_strip: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct DirectConv3x3ParamsRust {
+    n: u32,
+    in_c: u32,
+    out_c: u32,
+    h: u32,
+    w: u32,
+    has_bias: u32,
+}
+
+#[repr(C)]
+struct StridedFaParamsRust {
+    l_q: u32,
+    l_kv: u32,
+    scale_log2: f32,
+    n_heads: u32,
+    q_row_s: u32,
+    q_head_s: u32,
+    q_batch_s: u32,
+    k_row_s: u32,
+    k_head_s: u32,
+    k_batch_s: u32,
+    v_row_s: u32,
+    v_head_s: u32,
+    v_batch_s: u32,
+    o_row_s: u32,
+    o_head_s: u32,
+    o_batch_s: u32,
+}
+
+#[repr(C)]
+struct StridedGqaD128ParamsRust {
+    l_q: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    scale_log2: f32,
+    q_row_s: u32,
+    q_head_s: u32,
+    q_batch_s: u32,
+    k_row_s: u32,
+    k_head_s: u32,
+    k_batch_s: u32,
+    v_row_s: u32,
+    v_head_s: u32,
+    v_batch_s: u32,
+    o_row_s: u32,
+    o_head_s: u32,
+    o_batch_s: u32,
+    mask_mode: u32,
+    causal_prefix: u32,
+    q_head_start: u32,
+    q_head_count: u32,
+    suf_valid: [u32; 4],
+    pre_len: [u32; 4],
+    pre_head_s: [u32; 4],
+    pre_batch_off: [u32; 4],
+}
+
+/// Maximum rows per single native GEMM dispatch (watchdog duration guard;
+/// at 6-7.5 TF/s even 8192×14336×3072 takes ~100 ms, well under macOS's 2s limit).
+const NATIVE_GEMM_MAX_ROWS: usize = 8192;
+
+/// Native Apple7 hardware-MMA GEMM/GEMV dispatcher (shared compute encoder).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_native_gemm(
+    out: &Buffer, out_off_bytes: usize,
+    a: &Buffer, a_off_bytes: usize,
+    b: &Buffer, b_off_bytes: usize,
+    m: usize, n: usize, k: usize,
+    b_trans: bool,
+    half_io: bool,
+    use_f32: bool,
+) {
     use metal::MTLSize;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
     let backend = get_metal();
-    let pipe = &backend.sgemm_bf16_btrans_pipe;
-    let (gm, gn) = (64usize, 64usize);
-    let (nu, ku) = (n as u32, k as u32);
-    // Chunk by rows so no single dispatch runs long enough for the GPU
-    // watchdog to kill it (see `MMA_MAX_ROWS`).
-    let mut start = 0usize;
-    while start < m {
-        let rows = MMA_MAX_ROWS.min(m - start);
-        let mu = rows as u32;
-        with_cmd(|cmd| {
-            let enc = cmd.new_compute_command_encoder();
+
+    if m <= 8 {
+        let pipe = match (half_io, b_trans) {
+            (true, true)   => &backend.gemv_h16_nt_pipe,
+            (true, false)  => &backend.gemv_h16_nn_pipe,
+            (false, true)  => &backend.gemv_bf16_nt_pipe,
+            (false, false) => &backend.gemv_bf16_nn_pipe,
+        };
+        let (mu, nu, ku) = (m as u32, n as u32, k as u32);
+        let grid_x = if b_trans { n.div_ceil(8) } else { n.div_ceil(256) } as u64;
+        with_compute_encoder(|enc| {
             enc.set_compute_pipeline_state(pipe);
-            enc.set_buffer(0, Some(a), (start * k * 2) as u64);
-            enc.set_buffer(1, Some(b), 0);
-            enc.set_buffer(2, Some(out), (start * n * 2) as u64);
+            enc.set_buffer(0, Some(a), a_off_bytes as u64);
+            enc.set_buffer(1, Some(b), b_off_bytes as u64);
+            enc.set_buffer(2, Some(out), out_off_bytes as u64);
             enc.set_bytes(3, 4, &mu as *const _ as *const _);
             enc.set_bytes(4, 4, &nu as *const _ as *const _);
             enc.set_bytes(5, 4, &ku as *const _ as *const _);
-            // A tile (64x32) + B tile (32x64) as bfloat = 8 KB; the C write-out
-            // half-tile (32x64 float) aliases them at 8 KB too.
-            enc.set_threadgroup_memory_length(0, (gm * gn * 2) as u64);
+            enc.dispatch_thread_groups(MTLSize::new(grid_x, 1, 1), MTLSize::new(256, 1, 1));
+        });
+        return;
+    }
+
+    let (pipe, tpg) = match (half_io, use_f32, b_trans) {
+        (true,  _,     true)  => (&backend.sgemm_h16_nt_pipe,      128u64),
+        (true,  _,     false) => (&backend.sgemm_h16_nn_pipe,      128u64),
+        (false, true,  true)  => (&backend.sgemm_bf16_f32_nt_pipe, 256u64),
+        (false, true,  false) => (&backend.sgemm_bf16_f32_nn_pipe, 256u64),
+        (false, false, true)  => (&backend.sgemm_bf16_h16_nt_pipe, 128u64),
+        (false, false, false) => (&backend.sgemm_bf16_h16_nn_pipe, 128u64),
+    };
+    let (nu, ku) = (n as u32, k as u32);
+    let mut start = 0usize;
+    while start < m {
+        let rows = NATIVE_GEMM_MAX_ROWS.min(m - start);
+        let a_off = a_off_bytes + start * k * 2;
+        let c_off = out_off_bytes + start * n * 2;
+        let align_ok: u32 = if (a_off & 15) == 0 && (b_off_bytes & 15) == 0 { 1 } else { 0 };
+        let mu = rows as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(a), a_off as u64);
+            enc.set_buffer(1, Some(b), b_off_bytes as u64);
+            enc.set_buffer(2, Some(out), c_off as u64);
+            enc.set_bytes(3, 4, &mu as *const _ as *const _);
+            enc.set_bytes(4, 4, &nu as *const _ as *const _);
+            enc.set_bytes(5, 4, &ku as *const _ as *const _);
+            enc.set_bytes(6, 4, &align_ok as *const _ as *const _);
             enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(gn) as u64, rows.div_ceil(gm) as u64, 1),
-                MTLSize::new(128, 1, 1),
+                MTLSize::new(n.div_ceil(64) as u64, rows.div_ceil(64) as u64, 1),
+                MTLSize::new(tpg, 1, 1),
             );
-            enc.end_encoding();
         });
         start += rows;
     }
 }
 
-/// Largest M the native MMA kernel does in one dispatch.
-///
-/// Not a correctness limit — a duration one. macOS kills any command buffer
-/// that holds the GPU long enough to stall the display, with
-/// `kIOGPUCommandBufferCallbackErrorImpactingInteractivity`, and a killed
-/// buffer leaves its output *partially written* rather than failing loudly.
-/// This kernel runs at ~0.17 TF/s, so m=11440 x k=3072 x n=3072 is ~0.6 s on
-/// an idle GPU and several seconds when anything else is drawing — right in
-/// the kill window. 2048 rows keeps each dispatch around 0.1 s.
-const MMA_MAX_ROWS: usize = 2048;
+/// Native bf16 NT GEMM/GEMV with fused optional bias and/or residual accumulate:
+/// `out = [out +] A * B^T [+ bias]`. Eliminates separate bias_add & eadd dispatches.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_native_gemm_nt_epilogue(
+    out: &Buffer, a: &Buffer, b: &Buffer,
+    bias: Option<&Buffer>, add_to_out: bool,
+    m: usize, n: usize, k: usize,
+    use_f32: bool,
+) {
+    use metal::MTLSize;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let backend = get_metal();
+    if m <= 8 {
+        let pipe = match (bias.is_some(), add_to_out) {
+            (false, false) => &backend.gemv_bf16_nt_pipe,
+            (true,  false) => &backend.gemv_bf16_nt_bias_pipe,
+            (false, true)  => &backend.gemv_bf16_nt_add_pipe,
+            (true,  true)  => &backend.gemv_bf16_nt_bias_add_pipe,
+        };
+        let (mu, nu, ku) = (m as u32, n as u32, k as u32);
+        let grid_x = n.div_ceil(8) as u64;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(a), 0);
+            enc.set_buffer(1, Some(b), 0);
+            enc.set_buffer(2, Some(out), 0);
+            enc.set_bytes(3, 4, &mu as *const _ as *const _);
+            enc.set_bytes(4, 4, &nu as *const _ as *const _);
+            enc.set_bytes(5, 4, &ku as *const _ as *const _);
+            if let Some(bb) = bias {
+                enc.set_buffer(6, Some(bb), 0);
+            }
+            enc.dispatch_thread_groups(MTLSize::new(grid_x, 1, 1), MTLSize::new(256, 1, 1));
+        });
+        return;
+    }
 
-/// Largest M handed to MPS in one call.
+    let (pipe, tpg) = match (use_f32, bias.is_some(), add_to_out) {
+        (true,  false, false) => (&backend.sgemm_bf16_f32_nt_pipe,          256u64),
+        (true,  true,  false) => (&backend.sgemm_bf16_f32_nt_bias_pipe,     256u64),
+        (true,  false, true)  => (&backend.sgemm_bf16_f32_nt_add_pipe,      256u64),
+        (true,  true,  true)  => (&backend.sgemm_bf16_f32_nt_bias_add_pipe, 256u64),
+        (false, false, false) => (&backend.sgemm_bf16_h16_nt_pipe,          128u64),
+        (false, true,  false) => (&backend.sgemm_bf16_h16_nt_bias_pipe,     128u64),
+        (false, false, true)  => (&backend.sgemm_bf16_h16_nt_add_pipe,      128u64),
+        (false, true,  true)  => (&backend.sgemm_bf16_h16_nt_bias_add_pipe, 128u64),
+    };
+    let (nu, ku) = (n as u32, k as u32);
+    let mut start = 0usize;
+    while start < m {
+        let rows = NATIVE_GEMM_MAX_ROWS.min(m - start);
+        let a_off = start * k * 2;
+        let c_off = start * n * 2;
+        let align_ok: u32 = if (a_off & 15) == 0 { 1 } else { 0 };
+        let mu = rows as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(a), a_off as u64);
+            enc.set_buffer(1, Some(b), 0);
+            enc.set_buffer(2, Some(out), c_off as u64);
+            enc.set_bytes(3, 4, &mu as *const _ as *const _);
+            enc.set_bytes(4, 4, &nu as *const _ as *const _);
+            enc.set_bytes(5, 4, &ku as *const _ as *const _);
+            enc.set_bytes(6, 4, &align_ok as *const _ as *const _);
+            if let Some(bb) = bias {
+                enc.set_buffer(7, Some(bb), 0);
+            }
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(64) as u64, rows.div_ceil(64) as u64, 1),
+                MTLSize::new(tpg, 1, 1),
+            );
+        });
+        start += rows;
+    }
+}
+
+/// `out[m, n] = [out +] a[m, k] * b[n, k]^T [+ bias[n]]`.
+/// Uses fused native epilogue kernels for bf16 (single dispatch for Linear and
+/// Linear + residual add), with seamless fallback for legacy MPS / half modes.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_f16_a_btrans_epilogue_gpu(
+    out: &mut GpuTensor,
+    a: &GpuTensor,
+    b: &Buffer,
+    bias: Option<&Buffer>,
+    add_to_out: bool,
+    m: usize, n: usize, k: usize,
+) {
+    let half_io = a.dtype.is_half() || SGEMM_HALF_IO.with(|c| c.get());
+    if !use_mps_gemm() && !half_io {
+        let use_f32 = USE_F32_SGEMM.with(|c| c.get()) || USE_BF16_GEMM.with(|c| c.get());
+        dispatch_native_gemm_nt_epilogue(
+            &out.buffer, &a.buffer, b, bias, add_to_out, m, n, k, use_f32,
+        );
+        return;
+    }
+    if add_to_out {
+        let mut tmp = GpuTensor::new_like(out, out.shape.clone());
+        sgemm_f16_a_btrans_buf(&tmp.buffer, &a.buffer, b, m, n, k);
+        if let Some(bb) = bias {
+            bias_add_f16_gpu(&mut tmp, bb, 1, n);
+        }
+        eadd_f16_gpu(out, &tmp);
+    } else {
+        sgemm_f16_a_btrans_buf(&out.buffer, &a.buffer, b, m, n, k);
+        if let Some(bb) = bias {
+            bias_add_f16_gpu(out, bb, 1, n);
+        }
+    }
+}
+
+/// Upload an arbitrary raw byte slice into a shared Metal buffer.
+pub fn upload_raw_bytes(bytes: &[u8]) -> Buffer {
+    let backend = get_metal();
+    let buf = backend.device.new_buffer(
+        bytes.len().max(4) as u64,
+        metal::MTLResourceOptions::StorageModeShared,
+    );
+    if !bytes.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.contents() as *mut u8, bytes.len());
+        }
+    }
+    buf
+}
+
+/// Orthonormal block Walsh–Hadamard transform along the last dimension (`K`) of a
+/// `bf16` `[m, k]` GPU tensor (`block_size` power of 2 in `2..=512`, `k % block_size == 0`).
+pub fn fwht_block_f16_gpu(
+    input: &GpuTensor,
+    m: usize,
+    k: usize,
+    block_size: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    assert!(
+        block_size >= 2 && block_size <= 512 && block_size.is_power_of_two(),
+        "fwht_block_f16_gpu: block_size must be power of 2 in 2..=512, got {block_size}"
+    );
+    assert!(
+        k.is_multiple_of(block_size),
+        "fwht_block_f16_gpu: k={k} must be divisible by block_size={block_size}"
+    );
+    let out = GpuTensor::new_like(input, input.shape.clone());
+    if m == 0 || k == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let ku = k as u32;
+    let bsu = block_size as u32;
+    let num_blocks = (k / block_size) as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.fwht_block_bf16_pipe);
+        enc.set_buffer(0, Some(&input.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &ku as *const _ as *const _);
+        enc.set_bytes(3, 4, &bsu as *const _ as *const _);
+        enc.set_bytes(4, 4, &num_blocks as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_blocks as u64, m as u64, 1),
+            MTLSize::new(block_size as u64, 1, 1),
+        );
+    });
+    out
+}
+
+/// Persistent GPU Compact WY Householder rotation `Q = I - Y T Y^T` (`Y: [d, k]`, `T: [k, k]`).
+pub struct GpuCompactWy {
+    pub y_bf16: Buffer,
+    pub t_bf16: Buffer,
+    pub k: usize,
+}
+
+impl GpuCompactWy {
+    /// Upload a CPU [`klearu_accel::wy::CompactWy`] into BF16 Metal buffers (returns `None` if `k == 0`).
+    pub fn from_cpu(wy: &klearu_accel::wy::CompactWy) -> Option<Self> {
+        if wy.k == 0 {
+            return None;
+        }
+        Some(Self {
+            y_bf16: upload_f32_as_f16_buffer(&wy.y),
+            t_bf16: upload_f32_as_f16_buffer(&wy.t),
+            k: wy.k,
+        })
+    }
+}
+
+/// Persistent GPU linear weight in lossless `bf16`, quantized `Q8_0` / `Q4_0`,
+/// `SVDQuant` (`SvdQ4_0`: rank-`r` BF16 outlier branch + Hadamard + `Q4_0`),
+/// zero-LUT Leech $\Lambda_{24}$ (`Leech`: 1.667 or 2.667 bpw + optional SVD + optional WY),
+/// or pure low-rank `LowRank` (`U_r V_r^T`, e.g. for Flux AdaLN projections).
+pub enum GpuQuantWeight {
+    Bf16(Buffer),
+    Q8_0 {
+        data: Buffer,
+        scales: Buffer,
+        wy: Option<GpuCompactWy>,
+    },
+    Q4_0 {
+        data: Buffer,
+        scales: Buffer,
+        wy: Option<GpuCompactWy>,
+    },
+    SvdQ4_0 {
+        data: Buffer,
+        scales: Buffer,
+        u_bf16: Buffer,
+        v_bf16: Buffer,
+        rank: usize,
+        hadamard_block: usize,
+        wy: Option<GpuCompactWy>,
+    },
+    Leech {
+        codes: Buffer,
+        scales: Buffer,
+        bits: klearu_accel::leech::LeechBits,
+        hadamard_block: usize,
+        u_bf16: Option<Buffer>,
+        v_bf16: Option<Buffer>,
+        rank: usize,
+        wy: Option<GpuCompactWy>,
+    },
+    LowRank {
+        u_bf16: Buffer,
+        v_bf16: Buffer,
+        rank: usize,
+    },
+}
+
+impl GpuQuantWeight {
+    fn from_quantized_leech(q: crate::weight::quant::QuantizedLeech) -> Self {
+        let hadamard_block = q.hadamard_block();
+        let (u_bf16, v_bf16) = if q.rank > 0 {
+            (
+                Some(upload_f32_as_f16_buffer(&q.u)),
+                Some(upload_f32_as_f16_buffer(&q.v)),
+            )
+        } else {
+            (None, None)
+        };
+        let wy = q.wy.as_ref().and_then(GpuCompactWy::from_cpu);
+        Self::Leech {
+            codes: upload_raw_bytes(&q.codes),
+            scales: upload_raw_bytes(&q.scales_bf16_bytes),
+            bits: q.bits,
+            hadamard_block,
+            u_bf16,
+            v_bf16,
+            rank: q.rank,
+            wy,
+        }
+    }
+
+    /// Upload an `f32` `[out_f, in_f]` matrix using `quant` (falls back to `Bf16`
+    /// automatically if `in_f` is not divisible by 32 or matrix is tiny).
+    /// Respects `KLEARU_WEIGHT_QUANT_WY` for optional Compact WY outlier alignment.
+    pub fn from_f32(
+        weights: &[f32],
+        out_f: usize,
+        in_f: usize,
+        quant: crate::weight::quant::WeightQuant,
+    ) -> Self {
+        use crate::weight::quant::{
+            fit_and_apply_wy_right, quantize_f32_to_leech, quantize_f32_to_q4_0,
+            quantize_f32_to_q8_0, quantize_f32_to_svd_q4_0_with_wy, WeightQuant,
+        };
+        if !quant.applies_to(out_f, in_f) {
+            return Self::Bf16(upload_f32_as_f16_buffer(weights));
+        }
+        let wy_rank = WeightQuant::wy_rank_from_env();
+        match quant {
+            WeightQuant::Bf16 => Self::Bf16(upload_f32_as_f16_buffer(weights)),
+            WeightQuant::Q8_0 => {
+                if wy_rank > 0 {
+                    let (rot, wy) = fit_and_apply_wy_right(weights, out_f, in_f, wy_rank);
+                    let q = quantize_f32_to_q8_0(&rot, out_f, in_f);
+                    Self::Q8_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: wy.as_ref().and_then(GpuCompactWy::from_cpu),
+                    }
+                } else {
+                    let q = quantize_f32_to_q8_0(weights, out_f, in_f);
+                    Self::Q8_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: None,
+                    }
+                }
+            }
+            WeightQuant::Q4_0 | WeightQuant::E8Bit3 => {
+                if wy_rank > 0 {
+                    let (rot, wy) = fit_and_apply_wy_right(weights, out_f, in_f, wy_rank);
+                    let q = quantize_f32_to_q4_0(&rot, out_f, in_f);
+                    Self::Q4_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: wy.as_ref().and_then(GpuCompactWy::from_cpu),
+                    }
+                } else {
+                    let q = quantize_f32_to_q4_0(weights, out_f, in_f);
+                    Self::Q4_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: None,
+                    }
+                }
+            }
+            WeightQuant::SvdQ4_0 { rank } | WeightQuant::SvdE8 { rank } => {
+                let q = quantize_f32_to_svd_q4_0_with_wy(weights, out_f, in_f, rank, None, wy_rank);
+                Self::SvdQ4_0 {
+                    data: upload_raw_bytes(&q.q4.data),
+                    scales: upload_raw_bytes(&q.q4.scales_f16_bytes),
+                    u_bf16: upload_f32_as_f16_buffer(&q.u),
+                    v_bf16: upload_f32_as_f16_buffer(&q.v),
+                    rank: q.rank,
+                    hadamard_block: q.hadamard_block,
+                    wy: q.wy.as_ref().and_then(GpuCompactWy::from_cpu),
+                }
+            }
+            WeightQuant::Leech1_5 => Self::from_quantized_leech(quantize_f32_to_leech(
+                weights,
+                out_f,
+                in_f,
+                klearu_accel::leech::LeechBits::Bit1_5,
+                0,
+                wy_rank,
+            )),
+            WeightQuant::Leech2_5 => Self::from_quantized_leech(quantize_f32_to_leech(
+                weights,
+                out_f,
+                in_f,
+                klearu_accel::leech::LeechBits::Bit2_5,
+                0,
+                wy_rank,
+            )),
+            WeightQuant::SvdLeech { rank, bits } => Self::from_quantized_leech(
+                quantize_f32_to_leech(weights, out_f, in_f, bits, rank, wy_rank),
+            ),
+        }
+    }
+
+    /// Upload raw little-endian `bf16` bytes `[out_f, in_f]` directly into `Bf16`,
+    /// `Q8_0`, `Q4_0`, `SvdQ4_0`, or `Leech` GPU buffers.
+    /// Respects `KLEARU_WEIGHT_QUANT_WY` for optional Compact WY outlier alignment.
+    pub fn from_bf16_bytes(
+        bytes: &[u8],
+        out_f: usize,
+        in_f: usize,
+        quant: crate::weight::quant::WeightQuant,
+    ) -> Self {
+        use crate::weight::quant::{
+            bf16_bytes_to_f32_par, fit_and_apply_wy_right, quantize_bf16_bytes_to_leech,
+            quantize_bf16_bytes_to_q4_0, quantize_bf16_bytes_to_q8_0,
+            quantize_bf16_bytes_to_svd_q4_0_with_wy, quantize_f32_to_q4_0, quantize_f32_to_q8_0,
+            WeightQuant,
+        };
+        if !quant.applies_to(out_f, in_f) {
+            return Self::Bf16(upload_bf16_bytes(bytes));
+        }
+        let wy_rank = WeightQuant::wy_rank_from_env();
+        match quant {
+            WeightQuant::Bf16 => Self::Bf16(upload_bf16_bytes(bytes)),
+            WeightQuant::Q8_0 => {
+                if wy_rank > 0 {
+                    let f32_w = bf16_bytes_to_f32_par(bytes, out_f, in_f);
+                    let (rot, wy) = fit_and_apply_wy_right(&f32_w, out_f, in_f, wy_rank);
+                    let q = quantize_f32_to_q8_0(&rot, out_f, in_f);
+                    Self::Q8_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: wy.as_ref().and_then(GpuCompactWy::from_cpu),
+                    }
+                } else {
+                    let q = quantize_bf16_bytes_to_q8_0(bytes, out_f, in_f);
+                    Self::Q8_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: None,
+                    }
+                }
+            }
+            WeightQuant::Q4_0 | WeightQuant::E8Bit3 => {
+                if wy_rank > 0 {
+                    let f32_w = bf16_bytes_to_f32_par(bytes, out_f, in_f);
+                    let (rot, wy) = fit_and_apply_wy_right(&f32_w, out_f, in_f, wy_rank);
+                    let q = quantize_f32_to_q4_0(&rot, out_f, in_f);
+                    Self::Q4_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: wy.as_ref().and_then(GpuCompactWy::from_cpu),
+                    }
+                } else {
+                    let q = quantize_bf16_bytes_to_q4_0(bytes, out_f, in_f);
+                    Self::Q4_0 {
+                        data: upload_raw_bytes(&q.data),
+                        scales: upload_raw_bytes(&q.scales_f16_bytes),
+                        wy: None,
+                    }
+                }
+            }
+            WeightQuant::SvdQ4_0 { rank } | WeightQuant::SvdE8 { rank } => {
+                let q = quantize_bf16_bytes_to_svd_q4_0_with_wy(bytes, out_f, in_f, rank, wy_rank);
+                Self::SvdQ4_0 {
+                    data: upload_raw_bytes(&q.q4.data),
+                    scales: upload_raw_bytes(&q.q4.scales_f16_bytes),
+                    u_bf16: upload_f32_as_f16_buffer(&q.u),
+                    v_bf16: upload_f32_as_f16_buffer(&q.v),
+                    rank: q.rank,
+                    hadamard_block: q.hadamard_block,
+                    wy: q.wy.as_ref().and_then(GpuCompactWy::from_cpu),
+                }
+            }
+            WeightQuant::Leech1_5 => Self::from_quantized_leech(quantize_bf16_bytes_to_leech(
+                bytes,
+                out_f,
+                in_f,
+                klearu_accel::leech::LeechBits::Bit1_5,
+                0,
+                wy_rank,
+            )),
+            WeightQuant::Leech2_5 => Self::from_quantized_leech(quantize_bf16_bytes_to_leech(
+                bytes,
+                out_f,
+                in_f,
+                klearu_accel::leech::LeechBits::Bit2_5,
+                0,
+                wy_rank,
+            )),
+            WeightQuant::SvdLeech { rank, bits } => Self::from_quantized_leech(
+                quantize_bf16_bytes_to_leech(bytes, out_f, in_f, bits, rank, wy_rank),
+            ),
+        }
+    }
+
+    /// Factorize an `f32` `[out_f, in_f]` matrix into pure low-rank BF16 `U[out_f, r] @ V[r, in_f]`
+    /// (ideal for Flux's 6.5 GB AdaLN modulation linears!). Falls back to `Bf16` if rank doesn't save params.
+    pub fn from_low_rank_f32(weights: &[f32], out_f: usize, in_f: usize, rank: usize) -> Self {
+        let r = rank.min(out_f).min(in_f);
+        if r == 0 || (out_f + in_f) * r >= out_f * in_f {
+            return Self::Bf16(upload_f32_as_f16_buffer(weights));
+        }
+        let (u, v, actual_r) =
+            crate::weight::quant::randomized_low_rank_uv(weights, out_f, in_f, r, 2);
+        Self::LowRank {
+            u_bf16: upload_f32_as_f16_buffer(&u),
+            v_bf16: upload_f32_as_f16_buffer(&v),
+            rank: actual_r,
+        }
+    }
+
+    /// Factorize raw `bf16` bytes `[out_f, in_f]` into pure low-rank BF16 `U @ V`.
+    pub fn from_low_rank_bf16_bytes(
+        bytes: &[u8],
+        out_f: usize,
+        in_f: usize,
+        rank: usize,
+    ) -> Self {
+        let r = rank.min(out_f).min(in_f);
+        if r == 0 || (out_f + in_f) * r >= out_f * in_f {
+            return Self::Bf16(upload_bf16_bytes(bytes));
+        }
+        let mut f32_w = vec![0.0f32; out_f * in_f];
+        for i in 0..out_f * in_f {
+            f32_w[i] = half::bf16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]).to_f32();
+        }
+        Self::from_low_rank_f32(&f32_w, out_f, in_f, r)
+    }
+
+    #[inline]
+    pub fn is_quantized(&self) -> bool {
+        !matches!(self, Self::Bf16(_))
+    }
+}
+
+/// Apply optional Hadamard (`X -> X H`) followed by optional Compact WY (`X -> X Q`) to activations,
+/// matching the weight-quantization order `W' = (W H) Q` so `(X H Q) (W H Q)^T = X W^T`.
+fn apply_quant_input_rotations(
+    a: &GpuTensor,
+    m: usize,
+    k: usize,
+    wy: Option<&GpuCompactWy>,
+    hadamard_block: usize,
+) -> Option<GpuTensor> {
+    let mut cur: Option<GpuTensor> = None;
+    if hadamard_block > 1 {
+        cur = Some(fwht_block_f16_gpu(a, m, k, hadamard_block));
+    }
+    if let Some(wy_op) = wy {
+        if wy_op.k > 0 {
+            let src = cur.as_ref().unwrap_or(a);
+            let y_t = GpuTensor::from_buffer(wy_op.y_bf16.clone(), vec![k, wy_op.k], src.dtype);
+            let t_t =
+                GpuTensor::from_buffer(wy_op.t_bf16.clone(), vec![wy_op.k, wy_op.k], src.dtype);
+            cur = Some(compact_wy_apply_inverse_f16_gpu(src, &y_t, &t_t, m, k, wy_op.k));
+        }
+    }
+    cur
+}
+
+/// `out[m, n] = [out +] a[m, k] * weight[n, k]^T [+ bias[n]]` for any
+/// [`GpuQuantWeight`] (`Bf16`, `Q8_0`, `Q4_0`, `SvdQ4_0`, `Leech`, or `LowRank`) with fused bias & residual add.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_quant_epilogue_gpu(
+    out: &mut GpuTensor,
+    a: &GpuTensor,
+    weight: &GpuQuantWeight,
+    bias: Option<&Buffer>,
+    add_to_out: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+) {
+    use metal::MTLSize;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let a_rot_holder: Option<GpuTensor>;
+    let mut svd_branch: Option<(&Buffer, &Buffer, usize)> = None;
+    let (is_q4, b_data, b_scales) = match weight {
+        GpuQuantWeight::Bf16(buf) => {
+            sgemm_f16_a_btrans_epilogue_gpu(out, a, buf, bias, add_to_out, m, n, k);
+            return;
+        }
+        GpuQuantWeight::LowRank { u_bf16, v_bf16, rank } => {
+            let r = *rank;
+            let mut tmp = GpuTensor::new_like(a, vec![m, r]);
+            sgemm_f16_a_btrans_epilogue_gpu(&mut tmp, a, v_bf16, None, false, m, r, k);
+            sgemm_f16_a_btrans_epilogue_gpu(out, &tmp, u_bf16, bias, add_to_out, m, n, r);
+            return;
+        }
+        GpuQuantWeight::Leech {
+            codes,
+            scales,
+            bits,
+            hadamard_block,
+            u_bf16,
+            v_bf16,
+            rank,
+            wy,
+        } => {
+            let rot_holder = apply_quant_input_rotations(a, m, k, wy.as_ref(), *hadamard_block);
+            let a_q = rot_holder.as_ref().unwrap_or(a);
+            let backend = get_metal();
+            let bias_bind = bias.unwrap_or(&a_q.buffer);
+            let is_2_5 = matches!(bits, klearu_accel::leech::LeechBits::Bit2_5) as u32;
+            let flags: u32 = is_2_5
+                | ((bias.is_some() as u32) << 1)
+                | ((add_to_out as u32) << 2);
+            let (nu, ku) = (n as u32, k as u32);
+            if m <= 8 {
+                let mu = m as u32;
+                let grid_x = n.div_ceil(8) as u64;
+                with_compute_encoder(|enc| {
+                    enc.set_compute_pipeline_state(&backend.gemv_leech_bf16_pipe);
+                    enc.set_buffer(0, Some(&a_q.buffer), 0);
+                    enc.set_buffer(1, Some(codes), 0);
+                    enc.set_buffer(2, Some(scales), 0);
+                    enc.set_buffer(3, Some(&out.buffer), 0);
+                    enc.set_bytes(4, 4, &mu as *const _ as *const _);
+                    enc.set_bytes(5, 4, &nu as *const _ as *const _);
+                    enc.set_bytes(6, 4, &ku as *const _ as *const _);
+                    enc.set_bytes(7, 4, &flags as *const _ as *const _);
+                    enc.set_buffer(8, Some(bias_bind), 0);
+                    enc.dispatch_thread_groups(MTLSize::new(grid_x, 1, 1), MTLSize::new(256, 1, 1));
+                });
+            } else {
+                let mut start = 0usize;
+                while start < m {
+                    let rows = NATIVE_GEMM_MAX_ROWS.min(m - start);
+                    let a_off = start * k * 2;
+                    let c_off = start * n * 2;
+                    let mu = rows as u32;
+                    with_compute_encoder(|enc| {
+                        enc.set_compute_pipeline_state(&backend.sgemm_leech_bf16_pipe);
+                        enc.set_buffer(0, Some(&a_q.buffer), a_off as u64);
+                        enc.set_buffer(1, Some(codes), 0);
+                        enc.set_buffer(2, Some(scales), 0);
+                        enc.set_buffer(3, Some(&out.buffer), c_off as u64);
+                        enc.set_bytes(4, 4, &mu as *const _ as *const _);
+                        enc.set_bytes(5, 4, &nu as *const _ as *const _);
+                        enc.set_bytes(6, 4, &ku as *const _ as *const _);
+                        enc.set_bytes(7, 4, &flags as *const _ as *const _);
+                        enc.set_buffer(8, Some(bias_bind), 0);
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(n.div_ceil(32) as u64, rows.div_ceil(32) as u64, 1),
+                            MTLSize::new(16, 16, 1),
+                        );
+                    });
+                    start += rows;
+                }
+            }
+            if *rank > 0 {
+                if let (Some(u_b), Some(v_b)) = (u_bf16.as_ref(), v_bf16.as_ref()) {
+                    let mut tmp = GpuTensor::new_like(a, vec![m, *rank]);
+                    sgemm_f16_a_btrans_epilogue_gpu(&mut tmp, a, v_b, None, false, m, *rank, k);
+                    sgemm_f16_a_btrans_epilogue_gpu(out, &tmp, u_b, None, true, m, n, *rank);
+                }
+            }
+            return;
+        }
+        GpuQuantWeight::Q8_0 { data, scales, wy } => {
+            a_rot_holder = apply_quant_input_rotations(a, m, k, wy.as_ref(), 1);
+            (false, data, scales)
+        }
+        GpuQuantWeight::Q4_0 { data, scales, wy } => {
+            a_rot_holder = apply_quant_input_rotations(a, m, k, wy.as_ref(), 1);
+            (true, data, scales)
+        }
+        GpuQuantWeight::SvdQ4_0 {
+            data,
+            scales,
+            u_bf16,
+            v_bf16,
+            rank,
+            hadamard_block,
+            wy,
+        } => {
+            a_rot_holder = apply_quant_input_rotations(a, m, k, wy.as_ref(), *hadamard_block);
+            if *rank > 0 {
+                svd_branch = Some((u_bf16, v_bf16, *rank));
+            }
+            (true, data, scales)
+        }
+    };
+    let a_q = a_rot_holder.as_ref().unwrap_or(a);
+    debug_assert!(k.is_multiple_of(32), "quantized GEMM requires K % 32 == 0, got {k}");
+    let backend = get_metal();
+    let bias_bind = bias.unwrap_or(&a_q.buffer);
+
+    if m <= 8 {
+        let pipe = match (is_q4, bias.is_some(), add_to_out) {
+            (false, false, false) => &backend.gemv_q8_0_nt_pipe,
+            (false, true,  false) => &backend.gemv_q8_0_nt_bias_pipe,
+            (false, false, true)  => &backend.gemv_q8_0_nt_add_pipe,
+            (false, true,  true)  => &backend.gemv_q8_0_nt_bias_add_pipe,
+            (true,  false, false) => &backend.gemv_q4_0_nt_pipe,
+            (true,  true,  false) => &backend.gemv_q4_0_nt_bias_pipe,
+            (true,  false, true)  => &backend.gemv_q4_0_nt_add_pipe,
+            (true,  true,  true)  => &backend.gemv_q4_0_nt_bias_add_pipe,
+        };
+        let (mu, nu, ku) = (m as u32, n as u32, k as u32);
+        let grid_x = n.div_ceil(8) as u64;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(&a_q.buffer), 0);
+            enc.set_buffer(1, Some(b_data), 0);
+            enc.set_buffer(2, Some(b_scales), 0);
+            enc.set_buffer(3, Some(&out.buffer), 0);
+            enc.set_bytes(4, 4, &mu as *const _ as *const _);
+            enc.set_bytes(5, 4, &nu as *const _ as *const _);
+            enc.set_bytes(6, 4, &ku as *const _ as *const _);
+            enc.set_buffer(7, Some(bias_bind), 0);
+            enc.dispatch_thread_groups(MTLSize::new(grid_x, 1, 1), MTLSize::new(256, 1, 1));
+        });
+        if let Some((u_bf16, v_bf16, r)) = svd_branch {
+            let mut tmp = GpuTensor::new_like(a, vec![m, r]);
+            sgemm_f16_a_btrans_epilogue_gpu(&mut tmp, a, v_bf16, None, false, m, r, k);
+            sgemm_f16_a_btrans_epilogue_gpu(out, &tmp, u_bf16, None, true, m, n, r);
+        }
+        return;
+    }
+
+    let use_f32 = USE_F32_SGEMM.with(|c| c.get()) || USE_BF16_GEMM.with(|c| c.get());
+    let (pipe, tpg) = match (use_f32, is_q4, bias.is_some(), add_to_out) {
+        (false, false, false, false) => (&backend.sgemm_q8_0_h16_nt_pipe,          128u64),
+        (false, false, true,  false) => (&backend.sgemm_q8_0_h16_nt_bias_pipe,     128u64),
+        (false, false, false, true)  => (&backend.sgemm_q8_0_h16_nt_add_pipe,      128u64),
+        (false, false, true,  true)  => (&backend.sgemm_q8_0_h16_nt_bias_add_pipe, 128u64),
+        (false, true,  false, false) => (&backend.sgemm_q4_0_h16_nt_pipe,          128u64),
+        (false, true,  true,  false) => (&backend.sgemm_q4_0_h16_nt_bias_pipe,     128u64),
+        (false, true,  false, true)  => (&backend.sgemm_q4_0_h16_nt_add_pipe,      128u64),
+        (false, true,  true,  true)  => (&backend.sgemm_q4_0_h16_nt_bias_add_pipe, 128u64),
+        (true,  false, false, false) => (&backend.sgemm_q8_0_f32_nt_pipe,          256u64),
+        (true,  false, true,  false) => (&backend.sgemm_q8_0_f32_nt_bias_pipe,     256u64),
+        (true,  false, false, true)  => (&backend.sgemm_q8_0_f32_nt_add_pipe,      256u64),
+        (true,  false, true,  true)  => (&backend.sgemm_q8_0_f32_nt_bias_add_pipe, 256u64),
+        (true,  true,  false, false) => (&backend.sgemm_q4_0_f32_nt_pipe,          256u64),
+        (true,  true,  true,  false) => (&backend.sgemm_q4_0_f32_nt_bias_pipe,     256u64),
+        (true,  true,  false, true)  => (&backend.sgemm_q4_0_f32_nt_add_pipe,      256u64),
+        (true,  true,  true,  true)  => (&backend.sgemm_q4_0_f32_nt_bias_add_pipe, 256u64),
+    };
+    let (nu, ku) = (n as u32, k as u32);
+    let mut start = 0usize;
+    while start < m {
+        let rows = NATIVE_GEMM_MAX_ROWS.min(m - start);
+        let a_off = start * k * 2;
+        let c_off = start * n * 2;
+        let align_ok: u32 = if (a_off & 15) == 0 { 1 } else { 0 };
+        let mu = rows as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(&a_q.buffer), a_off as u64);
+            enc.set_buffer(1, Some(b_data), 0);
+            enc.set_buffer(2, Some(b_scales), 0);
+            enc.set_buffer(3, Some(&out.buffer), c_off as u64);
+            enc.set_bytes(4, 4, &mu as *const _ as *const _);
+            enc.set_bytes(5, 4, &nu as *const _ as *const _);
+            enc.set_bytes(6, 4, &ku as *const _ as *const _);
+            enc.set_bytes(7, 4, &align_ok as *const _ as *const _);
+            enc.set_buffer(8, Some(bias_bind), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(64) as u64, rows.div_ceil(64) as u64, 1),
+                MTLSize::new(tpg, 1, 1),
+            );
+        });
+        start += rows;
+    }
+    if let Some((u_bf16, v_bf16, r)) = svd_branch {
+        let mut tmp = GpuTensor::new_like(a, vec![m, r]);
+        sgemm_f16_a_btrans_epilogue_gpu(&mut tmp, a, v_bf16, None, false, m, r, k);
+        sgemm_f16_a_btrans_epilogue_gpu(out, &tmp, u_bf16, None, true, m, n, r);
+    }
+}
+
+/// 3D-grid batched bf16 NT GEMM: `C[b] = A[b] * B[b]^T` for `b in 0..batch`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_batched_gemm_nt(
+    out: &Buffer, a: &Buffer, b: &Buffer,
+    batch: usize, m: usize, n: usize, k: usize,
+    stride_a: usize, stride_b: usize, stride_c: usize,
+    use_f32: bool,
+) {
+    use metal::MTLSize;
+    let backend = get_metal();
+    let (pipe, tpg) = if use_f32 {
+        (&backend.sgemm_bf16_f32_nt_batched_pipe, 256u64)
+    } else {
+        (&backend.sgemm_bf16_h16_nt_batched_pipe, 128u64)
+    };
+    let params = BatchedGemmParamsRust {
+        m: m as u32,
+        n: n as u32,
+        k: k as u32,
+        align_ok: 1,
+        stride_a: stride_a as u64,
+        stride_b: stride_b as u64,
+        stride_c: stride_c as u64,
+    };
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(a), 0);
+        enc.set_buffer(1, Some(b), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<BatchedGemmParamsRust>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, batch as u64),
+            MTLSize::new(tpg, 1, 1),
+        );
+    });
+}
+
+/// Winograd F(2×2, 3×3) GPU convolution for 3×3 stride-1 pad-1 (bf16).
 ///
-/// This began as a correctness workaround and is now a duration guard. The
-/// symptom that motivated it — `chunked_sgemm_f16_buf_matches_reference`
-/// reading cos_sim 0.24 at m=8192 and 1.00000000 on the very next identical
-/// call — was never an MPS numerical bug. It was macOS killing the command
-/// buffer with `kIOGPUCommandBufferCallbackErrorImpactingInteractivity` and
-/// leaving the output partially written; `flush` now checks for that instead of
-/// letting the zeros through. Keeping M bounded still shortens each buffer,
-/// which is worth the one extra MPS call per matmul.
+/// Cuts FLOPs by 2.25× vs im2col+GEMM, fuses bias + optional per-batch `temb[N, C_out]`
+/// + optional NCHW `residual` into the output transform, and automatically strip-tiles
+/// along H so even 1024×1024 VAE convs stay under ~256 MB scratch (vs 2.4–52.5 GB im2col).
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_winograd_f16_gpu(
+    input: &GpuTensor,
+    weight_f32: &[f32],
+    bias: Option<&Buffer>,
+    temb_nc: Option<&Buffer>,
+    residual: Option<&GpuTensor>,
+    n: usize, in_c: usize, h: usize, w: usize, out_c: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(input.dtype, GpuDtype::F16);
+    let out = GpuTensor::new_f16(vec![n, out_c, h, w]);
+    if n == 0 || h == 0 || w == 0 || in_c == 0 || out_c == 0 {
+        return out;
+    }
+
+    let backend = get_metal();
+    let u_buf = winograd_weight_bf16_buffer(weight_f32, out_c, in_c);
+    let use_f32 = USE_F32_SGEMM.with(|c| c.get()) || USE_BF16_GEMM.with(|c| c.get());
+
+    let n_th = h.div_ceil(2);
+    let n_tw = w.div_ceil(2);
+    let tiles_per_row = n * n_tw;
+
+    // Strip-tile along H so V_buf and M_buf each stay <= 192 MB and P_strip <= 32768.
+    // All SDXL UNet convs (32², 64², 128² N=2) fit in 1 strip; VAE 1024² runs in 8 strips.
+    const MAX_WINO_BUF_BYTES: usize = 192 * 1024 * 1024;
+    const MAX_WINO_P_STRIP: usize = 32_768;
+    let max_c = in_c.max(out_c);
+    let bytes_per_row = 16usize.saturating_mul(tiles_per_row).saturating_mul(max_c).saturating_mul(2);
+    let strip_by_mem = (MAX_WINO_BUF_BYTES / bytes_per_row.max(1)).max(1);
+    let strip_by_p = (MAX_WINO_P_STRIP / tiles_per_row.max(1)).max(1);
+    let max_strip = strip_by_mem.min(strip_by_p).min(n_th).max(1);
+    let n_strips = n_th.div_ceil(max_strip);
+    let strip_cap = n_th.div_ceil(n_strips);
+
+    let max_p = n * strip_cap * n_tw;
+    let v_buf = acquire_buffer(16 * max_p * in_c * 2);
+    let m_buf = acquire_buffer(16 * max_p * out_c * 2);
+
+    let flags: u32 = (bias.is_some() as u32)
+        | ((temb_nc.is_some() as u32) << 1)
+        | ((residual.is_some() as u32) << 2);
+    let bias_bind = bias.unwrap_or(&m_buf);
+    let temb_bind = temb_nc.unwrap_or(&m_buf);
+    let res_bind = residual.map(|r| &r.buffer).unwrap_or(&m_buf);
+
+    let mut th_start = 0usize;
+    while th_start < n_th {
+        let n_th_strip = strip_cap.min(n_th - th_start);
+        let p_strip = n * n_th_strip * n_tw;
+
+        // 1. Input transform: NCHW -> V[16, P, C_in]
+        let in_params = WinogradInParamsRust {
+            n: n as u32,
+            c_in: in_c as u32,
+            h: h as u32,
+            w: w as u32,
+            n_tw: n_tw as u32,
+            th_start: th_start as u32,
+            n_th_strip: n_th_strip as u32,
+        };
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.winograd_in_f16_pipe);
+            enc.set_buffer(0, Some(&input.buffer), 0);
+            enc.set_buffer(1, Some(&v_buf), 0);
+            enc.set_bytes(
+                2,
+                std::mem::size_of::<WinogradInParamsRust>() as u64,
+                &in_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(n_tw.div_ceil(8) as u64, in_c.div_ceil(32) as u64, (n * n_th_strip) as u64),
+                MTLSize::new(128, 1, 1),
+            );
+        });
+
+        // 2. 16-way batched GEMM: M[a] = V[a] * U[a]^T
+        dispatch_batched_gemm_nt(
+            &m_buf, &v_buf, &u_buf,
+            16, p_strip, out_c, in_c,
+            p_strip * in_c, out_c * in_c, p_strip * out_c,
+            use_f32,
+        );
+
+        // 3. Output transform: M[16, P, C_out] -> NCHW (+ bias + temb + residual)
+        let out_params = WinogradOutParamsRust {
+            n: n as u32,
+            c_out: out_c as u32,
+            h: h as u32,
+            w: w as u32,
+            n_tw: n_tw as u32,
+            th_start: th_start as u32,
+            n_th_strip: n_th_strip as u32,
+            flags,
+        };
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.winograd_out_f16_pipe);
+            enc.set_buffer(0, Some(&m_buf), 0);
+            enc.set_buffer(1, Some(&out.buffer), 0);
+            enc.set_buffer(2, Some(bias_bind), 0);
+            enc.set_buffer(3, Some(temb_bind), 0);
+            enc.set_buffer(4, Some(res_bind), 0);
+            enc.set_bytes(
+                5,
+                std::mem::size_of::<WinogradOutParamsRust>() as u64,
+                &out_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(n_tw.div_ceil(8) as u64, out_c.div_ceil(32) as u64, (n * n_th_strip) as u64),
+                MTLSize::new(128, 1, 1),
+            );
+        });
+
+        th_start += n_th_strip;
+    }
+
+    release_buffer(v_buf);
+    release_buffer(m_buf);
+    out
+}
+
+/// Zero-scratch direct 3×3 stride-1 pad-1 GPU convolution for small `out_c <= 16`
+/// (VAE `conv_out 128->3 @ 1024×1024`, UNet `conv_out 320->4 @ 128×128`).
+#[allow(clippy::too_many_arguments)]
+pub fn conv2d_3x3_direct_f16_gpu(
+    input: &GpuTensor,
+    weight_buf: &Buffer,
+    bias_buf: Option<&Buffer>,
+    n: usize, in_c: usize, h: usize, w: usize, out_c: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(input.dtype, GpuDtype::F16);
+    debug_assert!(out_c <= 16);
+    let out = GpuTensor::new_f16(vec![n, out_c, h, w]);
+    if n == 0 || h == 0 || w == 0 || in_c == 0 || out_c == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let params = DirectConv3x3ParamsRust {
+        n: n as u32,
+        in_c: in_c as u32,
+        out_c: out_c as u32,
+        h: h as u32,
+        w: w as u32,
+        has_bias: bias_buf.is_some() as u32,
+    };
+    let bias_bind = bias_buf.unwrap_or(weight_buf);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.conv2d_3x3_direct_f16_pipe);
+        enc.set_buffer(0, Some(&input.buffer), 0);
+        enc.set_buffer(1, Some(weight_buf), 0);
+        enc.set_buffer(2, Some(bias_bind), 0);
+        enc.set_buffer(3, Some(&out.buffer), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<DirectConv3x3ParamsRust>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(w.div_ceil(16) as u64, h.div_ceil(16) as u64, n as u64),
+            MTLSize::new(16, 16, 1),
+        );
+    });
+    out
+}
+
+/// Native bf16-in / f32-accum / bf16-out hardware-MMA GEMM (`C = A * B^T`).
+/// Runs at ~5.9 TF/s on Apple M1 Max with full fp32 dynamic range.
+pub fn sgemm_bf16_btrans_gpu(out: &Buffer, a: &Buffer, b: &Buffer,
+                             m: usize, n: usize, k: usize) {
+    dispatch_native_gemm(out, 0, a, 0, b, 0, m, n, k, true, false, true);
+}
+
+/// Legacy MPS row chunk cap (only used when `KLEARU_USE_MPS_GEMM=1`).
 const MPS_MAX_ROWS: usize = 4096;
 
 /// `C[m,n] = A[m,k] * B[n,k]^T` — every `Linear` in the model.
 ///
-/// Chunked at `MPS_MAX_ROWS`; see there for why. The native bf16 MMA kernel
-/// (`sgemm_bf16_btrans_gpu`) is available behind `set_use_bf16_gemm` and is
-/// bit-exact, but ~10x slower than MPS, so it serves as the independent
-/// reference in tests rather than as the production path.
-///
-/// Two distinct failures were long conflated here, and both are now explained.
-/// The *non-finite* outputs at particular token counts (9360 fully NaN, 11440
-/// corrupt in its trailing 152 rows) were memory pressure on a box with no
-/// swap, not a shape-dependent MPS bug. The *finite but wrong* outputs — whole
-/// regions of exact zeros, a different M each run — were command buffers killed
-/// by the macOS GPU watchdog. Neither was MPS miscomputing, which is why no
-/// rule over M was ever found: there wasn't one to find.
+/// Uses the native Apple7 hardware-MMA kernels by default (~5.9–7.3 TF/s, zero
+/// scratch buffers, zero MPS 4 GiB / unfenced-chain bugs). Set
+/// `KLEARU_USE_MPS_GEMM=1` or `set_use_mps_gemm(true)` to fall back to MPS.
 pub fn sgemm_f16_a_btrans_buf(out: &Buffer, a: &Buffer, b: &Buffer,
                               m: usize, n: usize, k: usize) {
-    if USE_BF16_GEMM.with(|c| c.get()) {
-        sgemm_bf16_btrans_gpu(out, a, b, m, n, k);
+    if !use_mps_gemm() {
+        let half_io = SGEMM_HALF_IO.with(|c| c.get());
+        let use_f32 = USE_F32_SGEMM.with(|c| c.get()) || USE_BF16_GEMM.with(|c| c.get());
+        dispatch_native_gemm(out, 0, a, 0, b, 0, m, n, k, true, half_io, use_f32);
         return;
     }
     let backend = get_metal();
-
-    // Above MPS_MAX_ROWS, issue a series of calls that are EACH exactly
-    // MPS_MAX_ROWS tall, with the last one aligned to the bottom of the matrix
-    // rather than left ragged. Overlapping rows are simply recomputed to the
-    // same values, so the overlap is free of consequences.
-    //
-    // The raggedness is the actual trigger. 11440 as 8192+3248 was clean, but
-    // 9360 as 8192+1168 corrupted 152 rows of the small chunk, and equal chunks
-    // of 4680 were worse still — while an unchunked 5070 is fine. Holding every
-    // call at one known-good height sidesteps having to know which heights are
-    // bad, and keeps MPS's speed: the bf16 MMA fallback is ~10x slower, which
-    // at native resolution is 676 s per forward against roughly 60 s.
     if m > MPS_MAX_ROWS {
         let rows = MPS_MAX_ROWS;
         let mut start = 0usize;
@@ -6356,14 +12866,17 @@ pub fn sgemm_f16_a_btrans_buf(out: &Buffer, a: &Buffer, b: &Buffer,
     }
 }
 
-/// `C[m,n] = A[m,k] * B[k,n]`, B already in the orientation MPS wants.
+/// `C[m,n] = A[m,k] * B[k,n]` (untransposed B).
 ///
-/// Chunked above `MPS_MAX_ROWS` for the same reason as
-/// [`sgemm_f16_a_btrans_buf`]: MPS returns NaN for some large-M shapes. This
-/// path needed it the moment the DiT's `Linear`s moved onto it — 11440 rows
-/// went non-finite 6 times out of 6 until the chunking was mirrored here.
+/// Uses the native Apple7 hardware-MMA kernels by default (~5.85–7.0 TF/s).
 pub fn sgemm_f16_buf(out: &Buffer, a: &Buffer, b: &Buffer,
                      m: usize, n: usize, k: usize) {
+    if !use_mps_gemm() {
+        let half_io = SGEMM_HALF_IO.with(|c| c.get());
+        let use_f32 = USE_F32_SGEMM.with(|c| c.get());
+        dispatch_native_gemm(out, 0, a, 0, b, 0, m, n, k, false, half_io, use_f32);
+        return;
+    }
     let backend = get_metal();
     if m > MPS_MAX_ROWS {
         let rows = MPS_MAX_ROWS;
@@ -6590,7 +13103,8 @@ fn mpsgraph_conv2d_inner(
     // cast below goes to IEEE f16, which saturates at 65504 while the bf16
     // input carries f32's exponent range — so anything above that becomes Inf
     // here and there is no other sign of it.
-    if std::env::var_os("KLEARU_CONV_MAG").is_some() {
+    static CONV_MAG: OnceLock<bool> = OnceLock::new();
+    if *CONV_MAG.get_or_init(|| std::env::var_os("KLEARU_CONV_MAG").is_some()) {
         // Read the bf16 buffer directly. Wrapping it in a GpuTensor would need
         // a retained clone and a matching leak to avoid a double free, which is
         // not worth it for a diagnostic.
@@ -6625,9 +13139,6 @@ fn mpsgraph_conv2d_inner(
         b
     };
 
-    // Weight: bf16 cache → f16 cache. We use the bf16 weight cache as the
-    // canonical storage and cast to f16 once (cached per weight slice).
-    let weight_bf16 = weight_f16_buffer(weight_f32);
     let weight_elems = out_c * in_c * kh * kw;
     let weight_f16 = if half_io {
         // Upload from f32 straight to half. Going via the bf16 cache would
@@ -6638,6 +13149,8 @@ fn mpsgraph_conv2d_inner(
         // bf16 — the whole point of this path is to stop discarding mantissa.
         mpsgraph_weight_f32_cached(weight_f32, weight_id)
     } else {
+        // Only upload the bf16 cache entry when this bf16→f16 branch actually runs.
+        let weight_bf16 = weight_f16_buffer(weight_f32);
         mpsgraph_weight_f16_cached(&weight_bf16, weight_id, weight_elems)
     };
 
@@ -6702,8 +13215,12 @@ fn mpsgraph_weight_half_cached(weight_f32: &[f32], weight_id: u64) -> Buffer {
         if let Some(b) = cache.get(&key) {
             return b.clone();
         }
-        let buf = acquire_buffer(weight_f32.len() * 2);
-        flush();
+        let backend = get_metal();
+        let buf = backend.device.new_buffer(
+            (weight_f32.len() * 2).max(16) as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        PEAK_ALLOCATED.fetch_max(backend.device.current_allocated_size(), std::sync::atomic::Ordering::Relaxed);
         unsafe {
             let dst: *mut half::f16 = buf.contents() as *mut half::f16;
             let dst_slice: &mut [half::f16] =
@@ -6729,9 +13246,13 @@ fn mpsgraph_weight_f32_cached(weight_f32: &[f32], weight_id: u64) -> Buffer {
         if let Some(b) = cache.get(&key) {
             return b.clone();
         }
-        let bytes = weight_f32.len() * 4;
-        let buf = acquire_buffer(bytes);
-        flush();
+        let bytes = (weight_f32.len() * 4).max(16);
+        let backend = get_metal();
+        let buf = backend.device.new_buffer(
+            bytes as u64,
+            metal::MTLResourceOptions::StorageModeShared,
+        );
+        PEAK_ALLOCATED.fetch_max(backend.device.current_allocated_size(), std::sync::atomic::Ordering::Relaxed);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 weight_f32.as_ptr(),
@@ -6786,7 +13307,8 @@ unsafe fn encode_mpsgraph_conv(
             // Cache miss — build the graph. Catch exceptions so we report
             // the actual NSException reason rather than the opaque "Rust
             // cannot catch foreign exceptions" abort.
-            if std::env::var_os("KLEARU_CONV_KEYS").is_some() {
+            static CONV_KEYS: OnceLock<bool> = OnceLock::new();
+            if *CONV_KEYS.get_or_init(|| std::env::var_os("KLEARU_CONV_KEYS").is_some()) {
                 println!(
                     "[convkey] n={} in_c={} h={} w={} out_c={} k={}x{} s={} p={}",
                     key.n, key.in_c, key.h_in, key.w_in,
@@ -6947,8 +13469,8 @@ fn build_conv_graph(key: ConvGraphKey, h_out: usize, w_out: usize) -> CachedConv
             .expect("MPSGraph not registered — link MetalPerformanceShadersGraph.framework");
         let graph: *mut AnyObject = msg_send![graph_cls, alloc];
         let graph: *mut AnyObject = msg_send![graph, init];
-        // Retain the graph so it survives outside this scope (MPSGraphCache holds it).
-        let _: *mut AnyObject = msg_send![graph, retain];
+        // `alloc` + `init` already yields retain count 1; do not over-retain
+        // or `conv_graph_end_generation`'s `release` will leak the graph.
 
         let input_shape = make_shape(&[key.n, key.in_c, key.h_in, key.w_in]);
         let weight_shape = make_shape(&[key.out_c, key.in_c, key.kh, key.kw]);
@@ -7228,7 +13750,6 @@ unsafe fn build_sdpa_graph(key: SdpaGraphKey, scale: f32) -> CachedSdpaGraph {
         .expect("MPSGraph not registered — link MetalPerformanceShadersGraph.framework");
     let graph: *mut AnyObject = msg_send![graph_cls, alloc];
     let graph: *mut AnyObject = msg_send![graph, init];
-    let _: *mut AnyObject = msg_send![graph, retain];
 
     let q_shape = make_shape(&[key.n, key.h, key.l_q, key.d]);
     let kv_shape = make_shape(&[key.n, key.h, key.l_kv, key.d]);
@@ -7514,7 +14035,6 @@ unsafe fn build_geglu_graph(key: GegluGraphKey) -> CachedGegluGraph {
     let graph_cls = AnyClass::get("MPSGraph").expect("MPSGraph missing");
     let graph: *mut AnyObject = msg_send![graph_cls, alloc];
     let graph: *mut AnyObject = msg_send![graph, init];
-    let _: *mut AnyObject = msg_send![graph, retain];
 
     // Placeholders. Weights/biases stored row-major, dtype f16.
     let x_tensor: *mut AnyObject = msg_send![graph,
@@ -7654,13 +14174,24 @@ unsafe fn build_geglu_graph(key: GegluGraphKey) -> CachedGegluGraph {
     }
 }
 
-/// f16 MPS sgemm with per-buffer byte offsets. Storage f16, compute fp32.
+/// f16 sgemm with per-buffer element offsets (native Apple7 MMA by default).
 pub fn sgemm_f16_buf_with_offsets(
     out_buf: &Buffer, out_off_elems: usize,
     a_buf: &Buffer, a_off_elems: usize,
     b_buf: &Buffer, b_off_elems: usize,
     m: usize, n: usize, k: usize,
 ) {
+    if !use_mps_gemm() {
+        let half_io = SGEMM_HALF_IO.with(|c| c.get());
+        let use_f32 = USE_F32_SGEMM.with(|c| c.get());
+        dispatch_native_gemm(
+            out_buf, out_off_elems * 2,
+            a_buf, a_off_elems * 2,
+            b_buf, b_off_elems * 2,
+            m, n, k, false, half_io, use_f32,
+        );
+        return;
+    }
     let backend = get_metal();
     unsafe {
         dispatch_mps_matmul_bf16_via_f32_with_offsets(
@@ -7821,8 +14352,7 @@ pub fn bias_add_nc_to_nchw_f16_gpu(
     use metal::MTLSize;
     debug_assert_eq!(x.dtype, GpuDtype::F16);
     let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.bias_add_nc_pipe);
         enc.set_buffer(0, Some(&x.buffer), 0);
         enc.set_buffer(1, Some(bias_buf), 0);
@@ -7833,12 +14363,14 @@ pub fn bias_add_nc_to_nchw_f16_gpu(
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(x.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
 }
 
 /// fp16 GPU-resident flash attention. Q/K/V/O are GpuTensors in `[N, H, L, D]`
 /// head-contiguous layout. Internal accumulators are fp32 for stability.
+/// Automatically dispatches the tiled `simdgroup_float8x8` MMA kernel when
+/// `d == 512` (SDXL / SD 1.5 VAE mid_attn), cutting 128×128 VAE attention from
+/// ~5.7 s down to ~0.12 s.
 pub fn flash_attention_f16_gpu(
     q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, o: &mut GpuTensor,
     n: usize, h: usize, l_q: usize, l_kv: usize, d: usize, scale: f32,
@@ -7849,10 +14381,32 @@ pub fn flash_attention_f16_gpu(
     debug_assert_eq!(v.dtype, GpuDtype::F16);
     debug_assert_eq!(o.dtype, GpuDtype::F16);
 
+    static FLASH_SCALAR_ENV: OnceLock<bool> = OnceLock::new();
+    let force_scalar = *FLASH_SCALAR_ENV.get_or_init(|| std::env::var_os("KLEARU_FLASH_SCALAR").is_some());
+
     let backend = get_metal();
+    if d == 512 && !force_scalar && l_q > 0 && l_kv > 0 {
+        let q_blocks = l_q.div_ceil(16);
+        let scale_log2 = scale * std::f32::consts::LOG2_E;
+        let lq_u = l_q as u32;
+        let lkv_u = l_kv as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.flash_attn_d512_bf16_pipe);
+            enc.set_buffer(0, Some(&q.buffer), 0);
+            enc.set_buffer(1, Some(&k.buffer), 0);
+            enc.set_buffer(2, Some(&v.buffer), 0);
+            enc.set_buffer(3, Some(&o.buffer), 0);
+            enc.set_bytes(4, 4, &lq_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &lkv_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &scale_log2 as *const _ as *const _);
+            let groups = (n * h * q_blocks) as u64;
+            enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(256, 1, 1));
+        });
+        return;
+    }
+
     let tpg = (d as u64).next_power_of_two().max(1);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.flash_attn_f16_pipe);
         enc.set_buffer(0, Some(&q.buffer), 0);
         enc.set_buffer(1, Some(&k.buffer), 0);
@@ -7865,21 +14419,160 @@ pub fn flash_attention_f16_gpu(
         enc.set_bytes(5, 4, &lkv_u as *const _ as *const _);
         enc.set_bytes(6, 4, &d_u as *const _ as *const _);
         enc.set_bytes(7, 4, &scale as *const _ as *const _);
-        let smem_bytes = (3 * tpg * 4) as u64;  // fp32 smem
+        let smem_bytes = ((3 * tpg * 4) + 15) & !15;
         enc.set_threadgroup_memory_length(0, smem_bytes);
         let groups = (n * h * l_q) as u64;
         enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(tpg, 1, 1));
-        enc.end_encoding();
+        enc.set_threadgroup_memory_length(0, 0);
     });
 }
 
+/// Zero-permute strided D=64 self-attention directly on a fused `[N, L, 3*H*D]`
+/// QKV buffer, writing `[N, L, H*D]` directly. Eliminates 4 permutes + 4 temp
+/// buffers per self-attention block.
+///
+/// Returns `false` if `d != 64` or `KLEARU_FLASH_SCALAR` / legacy override is set.
+pub fn flash_attention_qkv_self_f16_gpu(
+    qkv: &GpuTensor, o: &mut GpuTensor,
+    n: usize, h: usize, l: usize, d: usize, scale: f32,
+) -> bool {
+    use metal::MTLSize;
+    if d != 64 || l == 0 || n == 0 || h == 0 {
+        return false;
+    }
+    static DISABLE_STRIDED: OnceLock<bool> = OnceLock::new();
+    if *DISABLE_STRIDED.get_or_init(|| {
+        std::env::var_os("KLEARU_FLASH_SCALAR").is_some()
+            || std::env::var_os("KLEARU_FLASH_TILED").is_some()
+            || std::env::var_os("KLEARU_FLASH_SPLIT").is_some()
+            || std::env::var_os("KLEARU_FLASH_LEGACY_REG").is_some()
+    }) {
+        return false;
+    }
+    debug_assert_eq!(qkv.dtype, o.dtype);
+    debug_assert!(matches!(qkv.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let backend = get_metal();
+    let pipe = if qkv.dtype.is_half() {
+        &backend.flash_attn_strided_h16_d64_pipe
+    } else {
+        &backend.flash_attn_strided_bf16_d64_pipe
+    };
+    let inner = h * d;
+    let qkv_row = 3 * inner;
+    let params = StridedFaParamsRust {
+        l_q: l as u32,
+        l_kv: l as u32,
+        scale_log2: scale * std::f32::consts::LOG2_E,
+        n_heads: h as u32,
+        q_row_s: qkv_row as u32,
+        q_head_s: d as u32,
+        q_batch_s: (l * qkv_row) as u32,
+        k_row_s: qkv_row as u32,
+        k_head_s: d as u32,
+        k_batch_s: (l * qkv_row) as u32,
+        v_row_s: qkv_row as u32,
+        v_head_s: d as u32,
+        v_batch_s: (l * qkv_row) as u32,
+        o_row_s: inner as u32,
+        o_head_s: d as u32,
+        o_batch_s: (l * inner) as u32,
+    };
+    let q_blocks = l.div_ceil(32);
+    let groups = (n * h * q_blocks) as u64;
+    let elem_bytes = 2usize;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&qkv.buffer), 0);
+        enc.set_buffer(1, Some(&qkv.buffer), (inner * elem_bytes) as u64);
+        enc.set_buffer(2, Some(&qkv.buffer), (2 * inner * elem_bytes) as u64);
+        enc.set_buffer(3, Some(&o.buffer), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<StridedFaParamsRust>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(128, 1, 1));
+    });
+    true
+}
+
+/// Zero-permute strided D=64 cross-attention: reads `Q` in `[N, L_q, H*D]`,
+/// cached `K`/`V` in `[N, H, L_kv, D]`, and writes `O` in `[N, L_q, H*D]`.
+/// Eliminates both `Q` and `O` permutes + 2 temp buffers per cross-attention block.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_cross_q_lh_f16_gpu(
+    q: &GpuTensor, k_hl: &GpuTensor, v_hl: &GpuTensor, o: &mut GpuTensor,
+    n: usize, h: usize, l_q: usize, l_kv: usize, d: usize, scale: f32,
+) -> bool {
+    use metal::MTLSize;
+    if d != 64 || l_q == 0 || l_kv == 0 || n == 0 || h == 0 {
+        return false;
+    }
+    static DISABLE_STRIDED: OnceLock<bool> = OnceLock::new();
+    if *DISABLE_STRIDED.get_or_init(|| {
+        std::env::var_os("KLEARU_FLASH_SCALAR").is_some()
+            || std::env::var_os("KLEARU_FLASH_TILED").is_some()
+            || std::env::var_os("KLEARU_FLASH_SPLIT").is_some()
+            || std::env::var_os("KLEARU_FLASH_LEGACY_REG").is_some()
+    }) {
+        return false;
+    }
+    debug_assert_eq!(q.dtype, k_hl.dtype);
+    debug_assert_eq!(q.dtype, v_hl.dtype);
+    debug_assert_eq!(q.dtype, o.dtype);
+    debug_assert!(matches!(q.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let backend = get_metal();
+    let pipe = if q.dtype.is_half() {
+        &backend.flash_attn_strided_h16_d64_pipe
+    } else {
+        &backend.flash_attn_strided_bf16_d64_pipe
+    };
+    let inner = h * d;
+    let kv_head_s = l_kv * d;
+    let kv_batch_s = h * kv_head_s;
+    let params = StridedFaParamsRust {
+        l_q: l_q as u32,
+        l_kv: l_kv as u32,
+        scale_log2: scale * std::f32::consts::LOG2_E,
+        n_heads: h as u32,
+        q_row_s: inner as u32,
+        q_head_s: d as u32,
+        q_batch_s: (l_q * inner) as u32,
+        k_row_s: d as u32,
+        k_head_s: kv_head_s as u32,
+        k_batch_s: kv_batch_s as u32,
+        v_row_s: d as u32,
+        v_head_s: kv_head_s as u32,
+        v_batch_s: kv_batch_s as u32,
+        o_row_s: inner as u32,
+        o_head_s: d as u32,
+        o_batch_s: (l_q * inner) as u32,
+    };
+    let q_blocks = l_q.div_ceil(32);
+    let groups = (n * h * q_blocks) as u64;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k_hl.buffer), 0);
+        enc.set_buffer(2, Some(&v_hl.buffer), 0);
+        enc.set_buffer(3, Some(&o.buffer), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<StridedFaParamsRust>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(128, 1, 1));
+    });
+    true
+}
+
 /// Row softmax over `[rows, width]`, with `scale` applied to the logits first.
+/// Dispatches one threadgroup per row with `simd_max`/`simd_sum` reductions.
 pub fn softmax_rows_scaled_f16_gpu(x: &mut GpuTensor, rows: usize, width: usize, scale: f32) {
-    // bfloat or IEEE f16 storage; the kernels are otherwise identical.
     let pipe = if x.dtype.is_half() { &get_metal().softmax_rows_scaled_h16_pipe } else { &get_metal().softmax_rows_scaled_f16_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(x.dtype, GpuDtype::F16 | GpuDtype::Half));
-    let backend = get_metal();
+    let tpg = width.next_power_of_two().clamp(32, 256) as u64;
     with_cmd(|cmd| {
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(pipe);
@@ -7887,7 +14580,7 @@ pub fn softmax_rows_scaled_f16_gpu(x: &mut GpuTensor, rows: usize, width: usize,
         let wu = width as u32;
         enc.set_bytes(1, 4, &wu as *const _ as *const _);
         enc.set_bytes(2, 4, &scale as *const _ as *const _);
-        enc.dispatch_threads(MTLSize::new(rows as u64, 1, 1), MTLSize::new(64, 1, 1));
+        enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
         enc.end_encoding();
     });
 }
@@ -8242,6 +14935,198 @@ pub fn flash_attention_masked_f16_gpu(
     flash_attention_tiled_impl(q, k, v, o, n, h, l_q, l_kv, kv_valid, d, scale, true)
 }
 
+/// Masking mode for [`flash_attention_gqa_f16_gpu`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionMask {
+    /// Full unmasked attention over `0..kv_valid`.
+    None,
+    /// Lower-triangular causal mask (`lk <= lq`).
+    Causal,
+    /// HiDream hybrid mask: queries `< prefix_len` are causal (`lk <= lq`),
+    /// queries `>= prefix_len` attend bidirectionally to all `0..kv_valid`.
+    HybridPrefixCausal(usize),
+}
+
+/// Unified Apple7 FlashAttention with native GQA, arbitrary ragged `l_q`/`l_kv`/`kv_valid`,
+/// both `GpuDtype::F16` (bfloat) and `GpuDtype::Half` (IEEE f16), and built-in
+/// full / causal / hybrid masking (~4.2–4.3 TF/s on M1 Max).
+///
+/// Returns `false` if `d` is not in `{32, 64, 96, 128}`.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_gqa_f16_gpu(
+    q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, o: &mut GpuTensor,
+    n: usize, n_q_heads: usize, n_kv_heads: usize,
+    l_q: usize, l_kv: usize, kv_valid: usize, d: usize, scale: f32,
+    mask: AttentionMask,
+) -> bool {
+    use metal::MTLSize;
+    debug_assert_eq!(q.dtype, k.dtype);
+    debug_assert_eq!(q.dtype, v.dtype);
+    debug_assert_eq!(q.dtype, o.dtype);
+    debug_assert!(matches!(q.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert_eq!(n_q_heads % n_kv_heads, 0);
+    if l_q == 0 || l_kv == 0 || kv_valid == 0 {
+        return false;
+    }
+    let backend = get_metal();
+    let table = if q.dtype.is_half() {
+        &backend.flash_attn_fast_h16_pipes
+    } else {
+        &backend.flash_attn_fast_bf16_pipes
+    };
+    let Some((_, pipe)) = table.iter().find(|(dim, _)| *dim == d) else {
+        return false;
+    };
+    const BMR: usize = 32;
+    const BNR: usize = 16;
+    // qtile (32*D half) + kvtile (16*D half) = 48*D*2 bytes (12 KB at D=128).
+    let smem_bytes = ((BMR + BNR) * d * 2) as u64;
+    let q_blocks = l_q.div_ceil(BMR);
+    let scale_log2 = scale * std::f32::consts::LOG2_E;
+    let (mask_mode, prefix_len): (u32, u32) = match mask {
+        AttentionMask::None => (0, 0),
+        AttentionMask::Causal => (1, 0),
+        AttentionMask::HybridPrefixCausal(p) => (2, p as u32),
+    };
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(&o.buffer), 0);
+        let lq_u = l_q as u32;
+        let lkv_u = l_kv as u32;
+        let kv_valid_u = kv_valid as u32;
+        let nqh_u = n_q_heads as u32;
+        let nkvh_u = n_kv_heads as u32;
+        enc.set_bytes(4, 4, &lq_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &lkv_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &scale_log2 as *const _ as *const _);
+        enc.set_bytes(7, 4, &kv_valid_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &nqh_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &nkvh_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &mask_mode as *const _ as *const _);
+        enc.set_bytes(11, 4, &prefix_len as *const _ as *const _);
+        enc.set_threadgroup_memory_length(0, smem_bytes);
+        let groups = (n * n_q_heads * q_blocks) as u64;
+        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(128, 1, 1));
+        enc.set_threadgroup_memory_length(0, 0);
+    });
+    true
+}
+
+/// Zero-permute strided 2-segment GQA FlashAttention for `head_dim = 128` (bf16 I/O, f32 accum).
+///
+/// Directly reads `Q, K, V` and writes `O` in arbitrary strided layouts (e.g., LH `[B, L, H, 128]`),
+/// optionally attending first over per-batch cached HL prefix KV buffers (`K_pre, V_pre`) followed
+/// by per-batch ragged `suf_valid[b]` live suffix keys — eliminating all layout permutes, KV
+/// concats, and ragged-CFG `blit_copy`s across Flux, HiDream-O1, and Krea 2.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attention_gqa_strided_d128_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    o: &mut GpuTensor,
+    batch_size: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    l_q: usize,
+    scale: f32,
+    q_strides: (usize, usize, usize),
+    k_strides: (usize, usize, usize),
+    v_strides: (usize, usize, usize),
+    o_strides: (usize, usize, usize),
+    suf_valid: &[usize],
+    prefix_kv: Option<(&Buffer, &Buffer, &[usize], &[usize])>,
+    q_head_range: (usize, usize),
+    mask: AttentionMask,
+) -> bool {
+    use metal::MTLSize;
+    if batch_size == 0 || batch_size > 4 || l_q == 0 || q_head_range.1 == 0 {
+        return false;
+    }
+    if q.dtype != GpuDtype::F16 || k.dtype != GpuDtype::F16 || v.dtype != GpuDtype::F16 || o.dtype != GpuDtype::F16 {
+        return false;
+    }
+    debug_assert_eq!(n_q_heads % n_kv_heads, 0);
+    debug_assert_eq!(suf_valid.len(), batch_size);
+
+    let mut suf_arr = [0u32; 4];
+    let mut pre_arr = [0u32; 4];
+    let mut pre_hs_arr = [0u32; 4];
+    let mut pre_off_arr = [0u32; 4];
+    for b in 0..batch_size {
+        suf_arr[b] = suf_valid[b] as u32;
+    }
+    let (k_pre_buf, v_pre_buf) = if let Some((kp, vp, pre_lens, pre_offs)) = prefix_kv {
+        debug_assert_eq!(pre_lens.len(), batch_size);
+        debug_assert_eq!(pre_offs.len(), batch_size);
+        for b in 0..batch_size {
+            pre_arr[b] = pre_lens[b] as u32;
+            pre_hs_arr[b] = (pre_lens[b] * 128) as u32;
+            pre_off_arr[b] = pre_offs[b] as u32;
+        }
+        (kp, vp)
+    } else {
+        (&k.buffer, &v.buffer)
+    };
+
+    let (mask_mode, causal_prefix): (u32, u32) = match mask {
+        AttentionMask::None => (0, 0),
+        AttentionMask::Causal => (1, 0),
+        AttentionMask::HybridPrefixCausal(p) => (2, p as u32),
+    };
+
+    let params = StridedGqaD128ParamsRust {
+        l_q: l_q as u32,
+        n_q_heads: n_q_heads as u32,
+        n_kv_heads: n_kv_heads as u32,
+        scale_log2: scale * std::f32::consts::LOG2_E,
+        q_row_s: q_strides.0 as u32,
+        q_head_s: q_strides.1 as u32,
+        q_batch_s: q_strides.2 as u32,
+        k_row_s: k_strides.0 as u32,
+        k_head_s: k_strides.1 as u32,
+        k_batch_s: k_strides.2 as u32,
+        v_row_s: v_strides.0 as u32,
+        v_head_s: v_strides.1 as u32,
+        v_batch_s: v_strides.2 as u32,
+        o_row_s: o_strides.0 as u32,
+        o_head_s: o_strides.1 as u32,
+        o_batch_s: o_strides.2 as u32,
+        mask_mode,
+        causal_prefix,
+        q_head_start: q_head_range.0 as u32,
+        q_head_count: q_head_range.1 as u32,
+        suf_valid: suf_arr,
+        pre_len: pre_arr,
+        pre_head_s: pre_hs_arr,
+        pre_batch_off: pre_off_arr,
+    };
+
+    let backend = get_metal();
+    const BMR: usize = 32;
+    let q_blocks = l_q.div_ceil(BMR);
+
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flash_attn_gqa_strided_bf16_d128_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(k_pre_buf), 0);
+        enc.set_buffer(4, Some(v_pre_buf), 0);
+        enc.set_buffer(5, Some(&o.buffer), 0);
+        enc.set_bytes(
+            6,
+            std::mem::size_of::<StridedGqaD128ParamsRust>() as u64,
+            &params as *const _ as *const _,
+        );
+        let groups = (batch_size * q_head_range.1 * q_blocks) as u64;
+        enc.dispatch_thread_groups(MTLSize::new(groups, 1, 1), MTLSize::new(128, 1, 1));
+    });
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flash_attention_tiled_impl(
     q: &GpuTensor, k: &GpuTensor, v: &GpuTensor, o: &mut GpuTensor,
@@ -8249,12 +15134,11 @@ fn flash_attention_tiled_impl(
     reg_only: bool,
 ) -> bool {
     use metal::MTLSize;
-    debug_assert_eq!(q.dtype, GpuDtype::F16);
-    debug_assert_eq!(k.dtype, GpuDtype::F16);
-    debug_assert_eq!(v.dtype, GpuDtype::F16);
-    debug_assert_eq!(o.dtype, GpuDtype::F16);
+    debug_assert_eq!(q.dtype, k.dtype);
+    debug_assert_eq!(q.dtype, v.dtype);
+    debug_assert_eq!(q.dtype, o.dtype);
+    debug_assert!(matches!(q.dtype, GpuDtype::F16 | GpuDtype::Half));
 
-    // Must match FA_BM / FA_BN / FA_SG / FA_TPG in the MSL.
     const BM: usize = 32;
     const SG: usize = 4;
     const TPG: usize = 128;
@@ -8263,48 +15147,36 @@ fn flash_attention_tiled_impl(
     if l_q == 0 || l_kv == 0 {
         return false;
     }
-    // KLEARU_FLASH_SCALAR=1 falls back to the (slow, simple) scalar kernel.
-    // An A/B against the tiled kernels is the cheapest way to tell whether an
-    // intermittent wrong answer lives in the tiled/split code or elsewhere.
-    if std::env::var_os("KLEARU_FLASH_SCALAR").is_some() {
+    static FLASH_SCALAR_ENV: OnceLock<bool> = OnceLock::new();
+    static FLASH_TILED_ENV: OnceLock<bool> = OnceLock::new();
+    static FLASH_SPLIT_ENV: OnceLock<bool> = OnceLock::new();
+    static FLASH_LEGACY_REG_ENV: OnceLock<bool> = OnceLock::new();
+
+    if *FLASH_SCALAR_ENV.get_or_init(|| std::env::var_os("KLEARU_FLASH_SCALAR").is_some()) {
+        return false;
+    }
+    let force_tiled = *FLASH_TILED_ENV.get_or_init(|| std::env::var_os("KLEARU_FLASH_TILED").is_some());
+    let force_split = *FLASH_SPLIT_ENV.get_or_init(|| std::env::var_os("KLEARU_FLASH_SPLIT").is_some());
+    let force_legacy_reg = *FLASH_LEGACY_REG_ENV.get_or_init(|| std::env::var_os("KLEARU_FLASH_LEGACY_REG").is_some());
+
+    // Default fast path: unified Apple7 half8x8-MMA FlashAttention (~4.29 TF/s),
+    // supports both bf16 and half, arbitrary ragged l_kv, and masked kv_valid.
+    if !force_tiled && !force_split && !force_legacy_reg {
+        if flash_attention_gqa_f16_gpu(
+            q, k, v, o, n, h, h, l_q, l_kv, kv_valid, d, scale, AttentionMask::None,
+        ) {
+            return true;
+        }
+    }
+    if q.dtype.is_half() {
         return false;
     }
 
-    // Region A is BM*D floats, which is exactly the 2*BN*D bfloats the K|V
-    // tiles need. Then the f32 score tile, the bf16 probability tile at half
-    // that, three per-row softmax vectors, and the diagonal scratch.
-    //
-    // The split kernel prefers itself where available: it halves the live
-    // fragment count, which is what limits throughput at D >= 96. It carries
-    // two score buffers (one per head-dim half) and runs 256 threads.
     const BN: usize = 32;
-    // Must match FA_BNS in the MSL — the split kernel's wider traversal
-    // block, affordable because it no longer stages K|V in threadgroup memory.
     const BNS: usize = 64;
-    // Must match FA_BMR in the MSL — the register-resident kernel's row block.
-    // A mismatch here does not fail loudly: `q_blocks` is derived from it, so
-    // too large a value simply leaves the tail of every head uncomputed, which
-    // reads as roughly cos_sim 0.72 rather than as an error.
     const BMR: usize = 32;
-    // Must match FA_NREG in the MSL — output fragments kept in registers.
     const NREG: usize = 6;
-    // `KLEARU_FLASH_TILED=1` forces the tiled kernel where the split one would
-    // normally win. The two differ in threadgroup budget (the split kernel
-    // carries two score buffers), so which is faster is a measurement, not a
-    // deduction — and the answer moves with D and sequence length.
-    let force_tiled = std::env::var_os("KLEARU_FLASH_TILED").is_some();
-    // The register-resident kernel is the default where it applies: measured
-    // 2.75 TF/s against the split kernel's 2.19 at D=128, 11440 tokens.
-    // `KLEARU_FLASH_SPLIT=1` forces the older one for an A/B.
-    let force_split = std::env::var_os("KLEARU_FLASH_SPLIT").is_some();
-    // The split kernel reads K/V straight from device memory and clamps a
-    // past-the-end 8-row fragment onto the last full one, which is only sound
-    // when L_kv is a multiple of 8. A ragged length takes the tiled kernel,
-    // which still stages and zero-fills. Both real generation shapes (11440
-    // native, 5070 at 480p... which is *not* a multiple of 8) matter here:
-    // only the first gets the fast path, so a ragged 480p run is slower.
     let split_ok = l_kv >= 8 && l_kv % 8 == 0;
-    // Only the register-resident kernel honours a `kv_valid` short of `l_kv`.
     let reg_available = !force_split && !force_tiled && split_ok
         && backend.flash_attn_reg_pipes.iter().any(|(dim, _)| *dim == d);
     if reg_only && !reg_available {
@@ -8318,12 +15190,6 @@ fn flash_attention_tiled_impl(
             .find(|(dim, _)| *dim == d)
             .filter(|_| !force_split && !force_tiled && split_ok)
         {
-            // Region A holds the Q tile as bfloat and later an 8 x D f32 slab;
-            // sized by the larger. Nothing else is shared — S and P live in
-            // registers — so this is the whole threadgroup budget.
-            // Region A (Q tile as bfloat, later the 8 x D output slab) plus
-            // the hand-managed spill arena: one fragment set per simdgroup for
-            // the head-dim steps that do not stay in registers.
             (p, 128usize, BMR * d / 2 + (BMR / 8) * (d / 8 - NREG) * 64)
         } else if let Some((_, p)) = backend
             .flash_attn_split_pipes
@@ -8331,10 +15197,6 @@ fn flash_attention_tiled_impl(
             .find(|(dim, _)| *dim == d)
             .filter(|_| !force_tiled && split_ok)
         {
-            // Region A is the Q tile as bfloat (BM*d/2 floats), no longer a
-            // full f32 output stage. Then the two score buffers, the bf16
-            // probability tile at half that, the per-row softmax vectors and
-            // the diagonal scratch.
             (p, 256usize,
              BM * d / 2 + 2 * BM * BNS + (BM * BNS) / 2 + 3 * BM)
         } else if let Some((_, p)) =
@@ -8350,7 +15212,6 @@ fn flash_attention_tiled_impl(
         "tiled attention threadgroup memory {smem_bytes} exceeds 32 KB at d={d}"
     );
 
-    // The register-resident kernel covers BMR queries a threadgroup, not BM.
     let reg_selected = !force_split && !force_tiled && split_ok && d >= 96;
     let q_blocks = if reg_selected {
         l_q.div_ceil(BMR)
@@ -8369,12 +15230,8 @@ fn flash_attention_tiled_impl(
         enc.set_bytes(4, 4, &lq_u as *const _ as *const _);
         enc.set_bytes(5, 4, &lkv_u as *const _ as *const _);
         enc.set_bytes(6, 4, &scale as *const _ as *const _);
-        // Total KV rows across every head — the bound the split kernel clamps
-        // its direct device reads against. Harmless for the tiled kernel,
-        // which ignores buffer(7).
         let kv_rows_u = (n * h * l_kv) as u32;
         enc.set_bytes(7, 4, &kv_rows_u as *const _ as *const _);
-        // Keys per head actually in play; read only by the register kernel.
         let kv_valid_u = kv_valid as u32;
         enc.set_bytes(8, 4, &kv_valid_u as *const _ as *const _);
         enc.set_threadgroup_memory_length(0, smem_bytes);
@@ -8385,6 +15242,516 @@ fn flash_attention_tiled_impl(
     true
 }
 
+/// Fused SwiGLU in-place: `gate[i] = silu(gate[i]) * up[i]` (bf16 or half).
+pub fn swiglu_f16_gpu(gate: &mut GpuTensor, up: &GpuTensor) {
+    use metal::MTLSize;
+    debug_assert_eq!(gate.elements(), up.elements());
+    debug_assert_eq!(gate.dtype, up.dtype);
+    let pipe = if gate.dtype.is_half() { &get_metal().swiglu_h16_pipe } else { &get_metal().swiglu_f16_pipe };
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&gate.buffer), 0);
+        enc.set_buffer(1, Some(&up.buffer), 0);
+        enc.dispatch_threads(MTLSize::new(gate.elements() as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
+/// Out-of-place RMSNorm over `n_rows` rows of `dim` (bf16 or half).
+/// Eliminates the `clone_data()` + in-place norm pattern in residual blocks.
+pub fn rms_norm_f16_gpu_out(
+    src: &GpuTensor, weight: &Buffer, n_rows: usize, dim: usize, eps: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(src.elements() >= n_rows * dim);
+    let dst = if src.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, dim])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, dim])
+    };
+    let pipe = if src.dtype.is_half() {
+        &get_metal().rms_norm_h16_out_pipe
+    } else {
+        &get_metal().rms_norm_f16_out_pipe
+    };
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
+    let d_u = dim as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(weight), 0);
+        enc.set_bytes(3, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &eps as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused out-of-place RMSNorm (f32 weight) + row modulation (`(1 + scale) * norm + shift`).
+/// Replaces `clone_data() + rms_norm_wf32_f16_gpu + modulate_rows_f16_gpu` in Krea 2 blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_wf32_modulate_f16_gpu_out(
+    src: &GpuTensor,
+    weight: &Buffer,
+    table: &Buffer,
+    temb: &Buffer,
+    n_rows: usize,
+    dim: usize,
+    eps: f32,
+    layout: ModLayout,
+    scale_i: usize,
+    shift_i: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(src.elements() >= n_rows * dim);
+    let dst = if src.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, dim])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, dim])
+    };
+    let pipe = if src.dtype.is_half() {
+        &get_metal().rms_norm_wf32_modulate_h16_out_pipe
+    } else {
+        &get_metal().rms_norm_wf32_modulate_f16_out_pipe
+    };
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
+    let d_u = dim as u32;
+    let temb_str: u32 = match layout {
+        ModLayout::PerSample => 0,
+        ModLayout::PerToken => (6 * dim) as u32,
+    };
+    let si = scale_i as u32;
+    let hi = shift_i as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(weight), 0);
+        enc.set_buffer(3, Some(table), 0);
+        enc.set_buffer(4, Some(temb), 0);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &eps as *const _ as *const _);
+        enc.set_bytes(7, 4, &temb_str as *const _ as *const _);
+        enc.set_bytes(8, 4, &si as *const _ as *const _);
+        enc.set_bytes(9, 4, &hi as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused out-of-place non-affine LayerNorm + row modulation (`(1 + scale) * norm + shift`).
+/// Replaces `layer_norm_f16_gpu_out + modulate_rows_f16_gpu` in Wan 2.2 blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn layer_norm_modulate_f16_gpu_out(
+    src: &GpuTensor,
+    table: &Buffer,
+    temb: &Buffer,
+    n_rows: usize,
+    dim: usize,
+    eps: f32,
+    layout: ModLayout,
+    scale_i: usize,
+    shift_i: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(src.elements() >= n_rows * dim);
+    let dst = if src.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, dim])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, dim])
+    };
+    let pipe = if src.dtype.is_half() {
+        &get_metal().layer_norm_modulate_h16_out_pipe
+    } else {
+        &get_metal().layer_norm_modulate_f16_out_pipe
+    };
+    let tpg = dim.next_power_of_two().clamp(32, 256) as u64;
+    let d_u = dim as u32;
+    let temb_str: u32 = match layout {
+        ModLayout::PerSample => 0,
+        ModLayout::PerToken => (6 * dim) as u32,
+    };
+    let si = scale_i as u32;
+    let hi = shift_i as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(table), 0);
+        enc.set_buffer(3, Some(temb), 0);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &eps as *const _ as *const _);
+        enc.set_bytes(6, 4, &temb_str as *const _ as *const _);
+        enc.set_bytes(7, 4, &si as *const _ as *const _);
+        enc.set_bytes(8, 4, &hi as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused SwiGLU split: `input [n_rows, 2 * hidden]` (`[gate | up]`) -> `[n_rows, hidden]`.
+pub fn swiglu_split_f16_gpu(input: &GpuTensor, n_rows: usize, hidden: usize) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(input.dtype, GpuDtype::F16 | GpuDtype::Half));
+    debug_assert!(input.elements() >= n_rows * hidden * 2);
+    let out = if input.dtype.is_half() {
+        GpuTensor::new_half(vec![n_rows, hidden])
+    } else {
+        GpuTensor::new_f16(vec![n_rows, hidden])
+    };
+    let pipe = if input.dtype.is_half() {
+        &get_metal().swiglu_split_h16_pipe
+    } else {
+        &get_metal().swiglu_split_f16_pipe
+    };
+    let hu = hidden as u32;
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&input.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &hu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n_rows * hidden) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Single-dispatch 3-way column split: `[rows, ca + cb + cc]` -> `([rows, ca], [rows, cb], [rows, cc])`.
+pub fn split_3_f16_gpu(
+    src: &GpuTensor, rows: usize, ca: usize, cb: usize, cc: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let total = ca + cb + cc;
+    debug_assert!(src.elements() >= rows * total);
+    let make = |cols: usize| {
+        if src.dtype.is_half() {
+            GpuTensor::new_half(vec![rows, cols])
+        } else {
+            GpuTensor::new_f16(vec![rows, cols])
+        }
+    };
+    let (a, b, c) = (make(ca), make(cb), make(cc));
+    let (cau, cbu, ccu) = (ca as u32, cb as u32, cc as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().split_3_u16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&a.buffer), 0);
+        enc.set_buffer(2, Some(&b.buffer), 0);
+        enc.set_buffer(3, Some(&c.buffer), 0);
+        enc.set_bytes(4, 4, &cau as *const _ as *const _);
+        enc.set_bytes(5, 4, &cbu as *const _ as *const _);
+        enc.set_bytes(6, 4, &ccu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((rows * total) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    (a, b, c)
+}
+
+/// Single-dispatch 4-way column split: `[rows, ca + cb + cc + cd]` -> 4 tensors.
+pub fn split_4_f16_gpu(
+    src: &GpuTensor, rows: usize, ca: usize, cb: usize, cc: usize, cd: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let total = ca + cb + cc + cd;
+    debug_assert!(src.elements() >= rows * total);
+    let make = |cols: usize| {
+        if src.dtype.is_half() {
+            GpuTensor::new_half(vec![rows, cols])
+        } else {
+            GpuTensor::new_f16(vec![rows, cols])
+        }
+    };
+    let (a, b, c, d) = (make(ca), make(cb), make(cc), make(cd));
+    let (cau, cbu, ccu, cdu) = (ca as u32, cb as u32, cc as u32, cd as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().split_4_u16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&a.buffer), 0);
+        enc.set_buffer(2, Some(&b.buffer), 0);
+        enc.set_buffer(3, Some(&c.buffer), 0);
+        enc.set_buffer(4, Some(&d.buffer), 0);
+        enc.set_bytes(5, 4, &cau as *const _ as *const _);
+        enc.set_bytes(6, 4, &cbu as *const _ as *const _);
+        enc.set_bytes(7, 4, &ccu as *const _ as *const _);
+        enc.set_bytes(8, 4, &cdu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((rows * total) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    (a, b, c, d)
+}
+
+/// Concatenate head-major `[h, l_pre, dh]` and `[h, l_suf, dh]` -> `[h, l_pre + l_suf, dh]`.
+pub fn concat_seq_hl_f16_gpu(
+    prefix_hl: &GpuTensor, suffix_hl: &GpuTensor, n_heads: usize, l_pre: usize, l_suf: usize, dh: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(prefix_hl.dtype, suffix_hl.dtype);
+    let l_tot = l_pre + l_suf;
+    let out = if prefix_hl.dtype.is_half() {
+        GpuTensor::new_half(vec![n_heads * l_tot * dh])
+    } else {
+        GpuTensor::new_f16(vec![n_heads * l_tot * dh])
+    };
+    let (lp, ls, dhu) = (l_pre as u32, l_suf as u32, dh as u32);
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&get_metal().concat_seq_hl_u16_pipe);
+        enc.set_buffer(0, Some(&prefix_hl.buffer), 0);
+        enc.set_buffer(1, Some(&suffix_hl.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &lp as *const _ as *const _);
+        enc.set_bytes(4, 4, &ls as *const _ as *const _);
+        enc.set_bytes(5, 4, &dhu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n_heads * l_tot * dh) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Batched im2col producing `[N * H_out * W_out, C_in * kH * kW]` (bf16).
+#[allow(clippy::too_many_arguments)]
+pub fn im2col_batched_nhwc_f16_gpu(
+    input_buf: &Buffer, col_buf: &Buffer,
+    n: usize, c_in: usize, h_in: usize, w_in: usize,
+    kh: usize, kw: usize, stride: usize, pad: usize,
+    h_out: usize, w_out: usize,
+) {
+    use metal::MTLSize;
+    let total = n * h_out * w_out * c_in * kh * kw;
+    let (c_u, hi_u, wi_u, kh_u, kw_u, st_u, pd_u, ho_u, wo_u) = (
+        c_in as u32, h_in as u32, w_in as u32, kh as u32, kw as u32,
+        stride as u32, pad as u32, h_out as u32, w_out as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&get_metal().im2col_batched_nhwc_f16_pipe);
+        enc.set_buffer(0, Some(input_buf), 0);
+        enc.set_buffer(1, Some(col_buf), 0);
+        enc.set_bytes(2, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &hi_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &wi_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &kh_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &kw_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &st_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &pd_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &ho_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &wo_u as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new(total as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+}
+
+/// Fused NHWC `[N, HW, C]` -> NCHW `[N, C, HW]` + per-channel bias (bf16).
+pub fn nhwc_to_nchw_bias_f16_gpu(
+    src: &GpuTensor, bias: &Buffer, n: usize, c: usize, hw: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(src.dtype, GpuDtype::F16);
+    let dst = GpuTensor::new_f16(vec![n, c, hw]);
+    let (cu, hwu) = (c as u32, hw as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&get_metal().nhwc_to_nchw_bias_f16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(bias), 0);
+        enc.set_bytes(3, 4, &cu as *const _ as *const _);
+        enc.set_bytes(4, 4, &hwu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n * c * hw) as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    dst
+}
+
+/// Fused gated residual add: `dst[t, d] += src[t, d] * gate[gate_off + d]` (bf16).
+pub fn gate_add_f16_gpu(dst: &mut GpuTensor, src: &GpuTensor, gate: &Buffer, gate_off: usize, n: usize, d: usize) {
+    use metal::MTLSize;
+    debug_assert_eq!(dst.dtype, GpuDtype::F16);
+    debug_assert_eq!(src.dtype, GpuDtype::F16);
+    let backend = get_metal();
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&backend.gate_add_f16_pipe);
+        enc.set_buffer(0, Some(&dst.buffer), 0);
+        enc.set_buffer(1, Some(&src.buffer), 0);
+        enc.set_buffer(2, Some(gate), (gate_off * 2) as u64);
+        let du = d as u32;
+        enc.set_bytes(3, 4, &du as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n * d) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
+/// Fused Wan gated residual add: `dst[t, d] += src[t, d] * (table[gate_i, d] + temb[t][gate_i][d])`.
+#[allow(clippy::too_many_arguments)]
+pub fn gate_rows_add_f16_gpu(
+    dst: &mut GpuTensor, src: &GpuTensor, table: &Buffer, temb: &Buffer,
+    n: usize, d: usize, layout: ModLayout, gate_i: usize,
+) {
+    use metal::MTLSize;
+    debug_assert_eq!(dst.dtype, src.dtype);
+    let pipe = if dst.dtype.is_half() { &get_metal().gate_rows_add_h16_pipe } else { &get_metal().gate_rows_add_f16_pipe };
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&dst.buffer), 0);
+        enc.set_buffer(1, Some(&src.buffer), 0);
+        enc.set_buffer(2, Some(table), 0);
+        enc.set_buffer(3, Some(temb), 0);
+        let du = d as u32;
+        let st = layout.stride(6, d);
+        let gi = gate_i as u32;
+        enc.set_bytes(4, 4, &du as *const _ as *const _);
+        enc.set_bytes(5, 4, &st as *const _ as *const _);
+        enc.set_bytes(6, 4, &gi as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n * d) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
+/// Fused bias + tanh-GELU in place: `x[t, d] = gelu(x[t, d] + bias[d])` (bf16 or half).
+pub fn bias_gelu_f16_gpu(x: &mut GpuTensor, bias: &Buffer, d: usize) {
+    use metal::MTLSize;
+    let pipe = if x.dtype.is_half() { &get_metal().bias_gelu_h16_pipe } else { &get_metal().bias_gelu_f16_pipe };
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(bias), 0);
+        let du = d as u32;
+        enc.set_bytes(2, 4, &du as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new(x.elements() as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
+/// Single-dispatch column concatenation: `[n, da] | [n, db] -> [n, da + db]` (bf16 or half).
+pub fn concat_cols_f16_gpu(a: &GpuTensor, da: usize, b: &GpuTensor, db: usize, n: usize) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(a.dtype, b.dtype);
+    let out = GpuTensor::new_like(a, vec![n, da + db]);
+    let backend = get_metal();
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&backend.concat_cols_u16_pipe);
+        enc.set_buffer(0, Some(&a.buffer), 0);
+        enc.set_buffer(1, Some(&b.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        let dau = da as u32;
+        let dbu = db as u32;
+        enc.set_bytes(3, 4, &dau as *const _ as *const _);
+        enc.set_bytes(4, 4, &dbu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((n * (da + db)) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Single-dispatch temporal tail extraction `[c, t, p] -> [c, keep, p]` (bf16 or half).
+pub fn tail_frames_u16_gpu(src: &GpuTensor, c: usize, t: usize, p: usize, keep: usize) -> GpuTensor {
+    use metal::MTLSize;
+    let keep = keep.min(t);
+    let out = GpuTensor::new_like(src, vec![c, keep, p]);
+    if keep == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&backend.tail_frames_u16_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        let (tu, ku, pu) = (t as u32, keep as u32, p as u32);
+        enc.set_bytes(2, 4, &tu as *const _ as *const _);
+        enc.set_bytes(3, 4, &ku as *const _ as *const _);
+        enc.set_bytes(4, 4, &pu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((c * keep * p) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Single-dispatch temporal concat `[c, ta, p] + [c, tb, p] -> [c, ta+tb, p]` (bf16 or half).
+pub fn concat_time_u16_gpu(a: &GpuTensor, ta: usize, b: &GpuTensor, tb: usize, c: usize, p: usize) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(a.dtype, b.dtype);
+    let out = GpuTensor::new_like(a, vec![c, ta + tb, p]);
+    let backend = get_metal();
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&backend.concat_time_u16_pipe);
+        enc.set_buffer(0, Some(&a.buffer), 0);
+        enc.set_buffer(1, Some(&b.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        let (tau, tbu, pu) = (ta as u32, tb as u32, p as u32);
+        enc.set_bytes(3, 4, &tau as *const _ as *const _);
+        enc.set_bytes(4, 4, &tbu as *const _ as *const _);
+        enc.set_bytes(5, 4, &pu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new((c * (ta + tb) * p) as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    out
+}
+
+/// Fused out-of-place Wan VAE channel RMSNorm + SiLU over `[C, P]`.
+pub fn rms_norm_channels_silu_f16_gpu_out(src: &GpuTensor, gamma: &Buffer, c: usize, p: usize) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let pipe = if src.dtype.is_half() {
+        &get_metal().rms_norm_channels_silu_h16_out_pipe
+    } else {
+        &get_metal().rms_norm_channels_silu_f16_out_pipe
+    };
+    let dst = GpuTensor::new_like(src, src.shape.clone());
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_buffer(2, Some(gamma), 0);
+        let (cu, pu) = (c as u32, p as u32);
+        enc.set_bytes(3, 4, &cu as *const _ as *const _);
+        enc.set_bytes(4, 4, &pu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new(p as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+    dst
+}
+
+/// Fused in-place Wan VAE channel RMSNorm + SiLU over `[C, P]`.
+pub fn rms_norm_channels_silu_f16_gpu_inplace(x: &mut GpuTensor, gamma: &Buffer, c: usize, p: usize) {
+    use metal::MTLSize;
+    debug_assert!(matches!(x.dtype, GpuDtype::F16 | GpuDtype::Half));
+    let pipe = if x.dtype.is_half() {
+        &get_metal().rms_norm_channels_silu_h16_inplace_pipe
+    } else {
+        &get_metal().rms_norm_channels_silu_f16_inplace_pipe
+    };
+    with_cmd(|cmd| {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(gamma), 0);
+        let (cu, pu) = (c as u32, p as u32);
+        enc.set_bytes(2, 4, &cu as *const _ as *const _);
+        enc.set_bytes(3, 4, &pu as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new(p as u64, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+    });
+}
+
 /// Flash attention with the best available kernel: tiled when the head dim has
 /// a compiled pipeline, the scalar kernel otherwise. Identical semantics either
 /// way — both read bf16 and accumulate the online softmax in f32.
@@ -8393,7 +15760,16 @@ pub fn flash_attention_best_f16_gpu(
     n: usize, h: usize, l_q: usize, l_kv: usize, d: usize, scale: f32,
 ) {
     if !flash_attention_tiled_f16_gpu(q, k, v, o, n, h, l_q, l_kv, d, scale) {
-        flash_attention_f16_gpu(q, k, v, o, n, h, l_q, l_kv, d, scale);
+        if q.dtype.is_half() {
+            let qb = tensor_half_to_bf16(q);
+            let kb = tensor_half_to_bf16(k);
+            let vb = tensor_half_to_bf16(v);
+            let mut ob = GpuTensor::new_f16(o.shape.clone());
+            flash_attention_f16_gpu(&qb, &kb, &vb, &mut ob, n, h, l_q, l_kv, d, scale);
+            *o = tensor_bf16_to_half(&ob);
+        } else {
+            flash_attention_f16_gpu(q, k, v, o, n, h, l_q, l_kv, d, scale);
+        }
     }
 }
 
@@ -8401,14 +15777,11 @@ pub fn flash_attention_best_f16_gpu(
 pub fn permute_lh_to_hl_f16_gpu(
     src: &GpuTensor, n: usize, l: usize, h: usize, d: usize,
 ) -> GpuTensor {
-    // bfloat or IEEE f16 storage; same kernel body either way.
     let pipe = if src.dtype.is_half() { &get_metal().permute_lh_to_hl_pipe_h } else { &get_metal().permute_lh_to_hl_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
-    let backend = get_metal();
     let dst = GpuTensor::new_like(src, vec![n, h, l, d]);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -8420,16 +15793,12 @@ pub fn permute_lh_to_hl_f16_gpu(
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
 
 /// Strided permute. Reads `src` as [N, L, inner_stride] (in f16 elements)
 /// at the given byte offset and writes a fresh [N, H, L, D] GpuTensor.
-/// Used for QKV-fused self-attention: the matmul produces a single
-/// [N, L, 3·H·D] buffer, and Q/K/V slices are split out by passing
-/// `inner_stride = 3·H·D` and offset = 0 / H·D / 2·H·D (in f16 bytes).
 pub fn permute_lh_to_hl_f16_gpu_strided(
     src: &Buffer, src_byte_offset: usize,
     n: usize, l: usize, h: usize, d: usize, inner_stride: usize,
@@ -8437,8 +15806,7 @@ pub fn permute_lh_to_hl_f16_gpu_strided(
     use metal::MTLSize;
     let backend = get_metal();
     let dst = GpuTensor::new_f16(vec![n, h, l, d]);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.permute_lh_to_hl_strided_pipe);
         enc.set_buffer(0, Some(src), src_byte_offset as u64);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -8452,7 +15820,6 @@ pub fn permute_lh_to_hl_f16_gpu_strided(
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
@@ -8461,14 +15828,11 @@ pub fn permute_lh_to_hl_f16_gpu_strided(
 pub fn permute_hl_to_lh_f16_gpu(
     src: &GpuTensor, n: usize, l: usize, h: usize, d: usize,
 ) -> GpuTensor {
-    // bfloat or IEEE f16 storage; same kernel body either way.
     let pipe = if src.dtype.is_half() { &get_metal().permute_hl_to_lh_pipe_h } else { &get_metal().permute_hl_to_lh_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(src.dtype, GpuDtype::F16 | GpuDtype::Half));
-    let backend = get_metal();
     let dst = GpuTensor::new_like(src, vec![n, l, h * d]);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -8480,33 +15844,41 @@ pub fn permute_hl_to_lh_f16_gpu(
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
 
 /// Fused GeGLU split: input fp16 `[n_rows, 2*hidden]` → output fp16
 /// `[n_rows, hidden]` where `out[i,j] = in[i,j] * gelu(in[i, hidden+j])`.
-/// Single kernel dispatch — fuses what would otherwise be three ops
-/// (split, GELU, elementwise multiply).
 pub fn geglu_split_f16_gpu(input: &GpuTensor, n_rows: usize, hidden: usize) -> GpuTensor {
     use metal::MTLSize;
     debug_assert_eq!(input.dtype, GpuDtype::F16);
     debug_assert_eq!(input.elements(), n_rows * 2 * hidden);
     let backend = get_metal();
     let out = GpuTensor::new_f16(vec![n_rows, hidden]);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&backend.geglu_split_pipe);
-        enc.set_buffer(0, Some(&input.buffer), 0);
-        enc.set_buffer(1, Some(&out.buffer), 0);
-        let h_u = hidden as u32;
-        enc.set_bytes(2, 4, &h_u as *const _ as *const _);
-        let group = MTLSize::new(256, 1, 1);
-        let grid = MTLSize::new(out.elements() as u64, 1, 1);
-        enc.dispatch_threads(grid, group);
-        enc.end_encoding();
-    });
+    let h_u = hidden as u32;
+    if hidden.is_multiple_of(4) && n_rows > 0 && hidden > 0 {
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.geglu_split_vec4_f16_pipe);
+            enc.set_buffer(0, Some(&input.buffer), 0);
+            enc.set_buffer(1, Some(&out.buffer), 0);
+            enc.set_bytes(2, 4, &h_u as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize::new((hidden / 4) as u64, n_rows as u64, 1),
+                MTLSize::new(64, 4, 1),
+            );
+        });
+    } else {
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.geglu_split_pipe);
+            enc.set_buffer(0, Some(&input.buffer), 0);
+            enc.set_buffer(1, Some(&out.buffer), 0);
+            enc.set_bytes(2, 4, &h_u as *const _ as *const _);
+            let group = MTLSize::new(256, 1, 1);
+            let grid = MTLSize::new(out.elements() as u64, 1, 1);
+            enc.dispatch_threads(grid, group);
+        });
+    }
     out
 }
 
@@ -8516,8 +15888,7 @@ pub fn nchw_to_nhwc_f16_gpu(src: &GpuTensor, n: usize, c: usize, hw: usize) -> G
     debug_assert_eq!(src.dtype, GpuDtype::F16);
     let backend = get_metal();
     let dst = GpuTensor::new_f16(vec![n, hw, c]);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.nchw_to_nhwc_pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -8527,7 +15898,6 @@ pub fn nchw_to_nhwc_f16_gpu(src: &GpuTensor, n: usize, c: usize, hw: usize) -> G
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
@@ -8538,8 +15908,7 @@ pub fn nhwc_to_nchw_f16_gpu(src: &GpuTensor, n: usize, c: usize, hw: usize) -> G
     debug_assert_eq!(src.dtype, GpuDtype::F16);
     let backend = get_metal();
     let dst = GpuTensor::new_f16(vec![n, c, hw]);
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.nhwc_to_nchw_pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -8549,7 +15918,6 @@ pub fn nhwc_to_nchw_f16_gpu(src: &GpuTensor, n: usize, c: usize, hw: usize) -> G
         let group = MTLSize::new(256, 1, 1);
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
@@ -8647,23 +16015,41 @@ pub fn cat_channels_f16_gpu(
     let hw = h * w;
     let out = GpuTensor::new_f16(vec![n, total_c, h, w]);
 
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(&backend.cat_channels_pipe);
-        enc.set_buffer(0, Some(&a.buffer), 0);
-        enc.set_buffer(1, Some(&b.buffer), 0);
-        enc.set_buffer(2, Some(&out.buffer), 0);
-        let ca_u = ca as u32;
-        let cb_u = cb as u32;
-        let hw_u = hw as u32;
-        enc.set_bytes(3, 4, &ca_u as *const _ as *const _);
-        enc.set_bytes(4, 4, &cb_u as *const _ as *const _);
-        enc.set_bytes(5, 4, &hw_u as *const _ as *const _);
-        let group = MTLSize::new(256, 1, 1);
-        let grid = MTLSize::new(out.elements() as u64, 1, 1);
-        enc.dispatch_threads(grid, group);
-        enc.end_encoding();
-    });
+    let ca_hw = ca * hw;
+    let cb_hw = cb * hw;
+    if ca_hw.is_multiple_of(8) && cb_hw.is_multiple_of(8) && (ca_hw + cb_hw) > 0 && n > 0 {
+        let ca_v = (ca_hw / 8) as u32;
+        let cb_v = (cb_hw / 8) as u32;
+        let tot_v = (ca_v + cb_v) as u64;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.cat_channels_vec4_f16_pipe);
+            enc.set_buffer(0, Some(&a.buffer), 0);
+            enc.set_buffer(1, Some(&b.buffer), 0);
+            enc.set_buffer(2, Some(&out.buffer), 0);
+            enc.set_bytes(3, 4, &ca_v as *const _ as *const _);
+            enc.set_bytes(4, 4, &cb_v as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize::new(tot_v, n as u64, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        });
+    } else {
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.cat_channels_pipe);
+            enc.set_buffer(0, Some(&a.buffer), 0);
+            enc.set_buffer(1, Some(&b.buffer), 0);
+            enc.set_buffer(2, Some(&out.buffer), 0);
+            let ca_u = ca as u32;
+            let cb_u = cb as u32;
+            let hw_u = hw as u32;
+            enc.set_bytes(3, 4, &ca_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &cb_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &hw_u as *const _ as *const _);
+            let group = MTLSize::new(256, 1, 1);
+            let grid = MTLSize::new(out.elements() as u64, 1, 1);
+            enc.dispatch_threads(grid, group);
+        });
+    }
     out
 }
 
@@ -8740,30 +16126,28 @@ pub fn pad_end_1_f16_gpu(input: &GpuTensor, c: usize, h: usize, w: usize) -> Gpu
 pub fn nearest_upsample_2x_f16_gpu(
     input: &GpuTensor, n: usize, c: usize, h: usize, w: usize,
 ) -> GpuTensor {
-    // bfloat or IEEE f16 storage; the kernels are otherwise identical.
     let pipe = if input.dtype.is_half() { &get_metal().upsample_2x_h_pipe } else { &get_metal().upsample_2x_pipe };
     use metal::MTLSize;
     debug_assert!(matches!(input.dtype, GpuDtype::F16 | GpuDtype::Half));
-    let backend = get_metal();
     let h_up = h * 2;
     let w_up = w * 2;
     let out = GpuTensor::new_like(input, vec![n, c, h_up, w_up]);
+    if n == 0 || c == 0 || h == 0 || w == 0 {
+        return out;
+    }
 
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(&input.buffer), 0);
         enc.set_buffer(1, Some(&out.buffer), 0);
-        let c_u = c as u32;
         let h_u = h as u32;
         let w_u = w as u32;
-        enc.set_bytes(2, 4, &c_u as *const _ as *const _);
-        enc.set_bytes(3, 4, &h_u as *const _ as *const _);
-        enc.set_bytes(4, 4, &w_u as *const _ as *const _);
-        let group = MTLSize::new(256, 1, 1);
-        let grid = MTLSize::new(out.elements() as u64, 1, 1);
-        enc.dispatch_threads(grid, group);
-        enc.end_encoding();
+        enc.set_bytes(2, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &w_u as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new(w as u64, h as u64, (n * c) as u64),
+            MTLSize::new(16, 16, 1),
+        );
     });
     out
 }
@@ -8780,19 +16164,1513 @@ impl GpuTensor {
         let elements = self.elements();
         let bytes = elements * self.dtype.bytes();
         let buf = acquire_buffer(bytes);
-        let backend = get_metal();
         with_cmd(|cmd| {
             let blit = cmd.new_blit_command_encoder();
             blit.copy_from_buffer(&self.buffer, 0, &buf, 0, bytes as u64);
             blit.end_encoding();
         });
-        Self { buffer: buf, shape: self.shape.clone(), dtype: self.dtype }
+        Self { buffer: buf, shape: self.shape.clone(), dtype: self.dtype, pooled: true }
     }
 }
 
 /// Release a buffer back to the shared pool.
 pub fn release_pool_buffer(buf: Buffer) {
     release_buffer(buf);
+}
+
+// ============================================================================
+// Exotic GPU Operators (Compact WY, Kerdock ETF, LDR FFT, Cayley SO(d),
+// Symplectic Sp(2n), Tropical (max,+), AMG V-Cycle, MaxVol/ACA & FMM Attention)
+// ============================================================================
+
+fn upload_u32_slice(data: &[u32]) -> Buffer {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+    };
+    upload_raw_bytes(bytes)
+}
+
+/// Compact WY Householder forward rotation on GPU: `Out[m, d] = X Q^T = X - ((X Y) T^T) Y^T`.
+///
+/// - `a`: `[m, d]` bf16 (`GpuDtype::F16`)
+/// - `y`: `[d, k]` bf16 Householder basis matrix
+/// - `t`: `[k, k]` bf16 upper-triangular factor
+pub fn compact_wy_apply_f16_gpu(
+    a: &GpuTensor,
+    y: &GpuTensor,
+    t: &GpuTensor,
+    m: usize,
+    d: usize,
+    k: usize,
+) -> GpuTensor {
+    if m == 0 || d == 0 || k == 0 {
+        return a.clone_data();
+    }
+    let w1 = GpuTensor::new_like(a, vec![m, k]);
+    sgemm_f16_buf(&w1.buffer, &a.buffer, &y.buffer, m, k, d);
+    let w2 = GpuTensor::new_like(a, vec![m, k]);
+    sgemm_f16_a_btrans_buf(&w2.buffer, &w1.buffer, &t.buffer, m, k, k);
+    let delta = GpuTensor::new_like(a, vec![m, d]);
+    sgemm_f16_a_btrans_buf(&delta.buffer, &w2.buffer, &y.buffer, m, d, k);
+    let mut out = a.clone_data();
+    eadd_scaled_f16_gpu(&mut out, &delta, -1.0);
+    out
+}
+
+/// Compact WY Householder inverse rotation on GPU: `Out[m, d] = X Q = X - ((X Y) T) Y^T`.
+///
+/// Matches right-rotated weights `W' = W Q` so `(X Q) (W Q)^T = X W^T` identically.
+pub fn compact_wy_apply_inverse_f16_gpu(
+    a: &GpuTensor,
+    y: &GpuTensor,
+    t: &GpuTensor,
+    m: usize,
+    d: usize,
+    k: usize,
+) -> GpuTensor {
+    if m == 0 || d == 0 || k == 0 {
+        return a.clone_data();
+    }
+    let w1 = GpuTensor::new_like(a, vec![m, k]);
+    sgemm_f16_buf(&w1.buffer, &a.buffer, &y.buffer, m, k, d);
+    let w2 = GpuTensor::new_like(a, vec![m, k]);
+    sgemm_f16_buf(&w2.buffer, &w1.buffer, &t.buffer, m, k, k);
+    let delta = GpuTensor::new_like(a, vec![m, d]);
+    sgemm_f16_a_btrans_buf(&delta.buffer, &w2.buffer, &y.buffer, m, d, k);
+    let mut out = a.clone_data();
+    eadd_scaled_f16_gpu(&mut out, &delta, -1.0);
+    out
+}
+
+/// Build bit-packed `u32` Kerdock / Gold MUB diagonal sign masks matching
+/// [`klearu_accel::etf::AnalyticEtf`] for direct GPU upload into [`etf_mlp_f16_gpu`].
+///
+/// Layout: `[num_bases * dim.div_ceil(32)]` `u32` words; bit `(i & 31)` of word `(i >> 5)` is `1`
+/// for `-1.0` and `0` for `+1.0`.
+pub fn etf_sign_masks_u32(dim: usize, num_bases: usize) -> Vec<u32> {
+    assert!(
+        dim >= 4 && dim.is_power_of_two(),
+        "etf_sign_masks_u32: dim must be power of 2 >= 4, got {dim}"
+    );
+    assert!(num_bases >= 1, "etf_sign_masks_u32: num_bases must be >= 1");
+
+    let gf2_poly = |deg: u32| -> u32 {
+        match deg {
+            1 => 0x3,
+            2 => 0x7,
+            3 => 0xB,
+            4 => 0x13,
+            5 => 0x25,
+            6 => 0x43,
+            7 => 0x83,
+            8 => 0x11D,
+            9 => 0x211,
+            10 => 0x409,
+            11 => 0x805,
+            12 => 0x1053,
+            13 => 0x201B,
+            14 => 0x402B,
+            15 => 0x8003,
+            16 => 0x1002D,
+            _ => panic!("unsupported GF(2^r) degree {deg}"),
+        }
+    };
+    let gf2_mul = |mut a: u32, mut b: u32, r: u32, poly: u32| -> u32 {
+        let hi = 1u32 << r;
+        let mut res = 0u32;
+        for _ in 0..r {
+            if (b & 1) != 0 {
+                res ^= a;
+            }
+            a <<= 1;
+            if (a & hi) != 0 {
+                a ^= poly;
+            }
+            b >>= 1;
+        }
+        res
+    };
+
+    let n = dim.trailing_zeros();
+    let wpb = dim.div_ceil(32);
+    let mut masks = vec![0u32; num_bases * wpb];
+    if n.is_multiple_of(2) {
+        let r = n / 2;
+        let field_size = 1usize << r;
+        let poly_r = gf2_poly(r);
+        let mut mul_b = vec![0u32; field_size];
+        for m in 1..num_bases {
+            let base_off = m * wpb;
+            if m < field_size {
+                let alpha = m as u32;
+                for b in 0..field_size {
+                    mul_b[b] = gf2_mul(alpha, b as u32, r, poly_r);
+                }
+                for a in 0..field_size {
+                    let a_u32 = a as u32;
+                    let a_shift = a << r;
+                    for b in 0..field_size {
+                        if ((a_u32 & mul_b[b]).count_ones() & 1) != 0 {
+                            let idx = a_shift | b;
+                            masks[base_off + (idx >> 5)] |= 1u32 << (idx & 31);
+                        }
+                    }
+                }
+            } else {
+                let alpha = ((m % (field_size - 1)) + 1) as u32;
+                let quad_a = ((m / (field_size - 1)) as u32).wrapping_mul(0x9E37_79B9)
+                    & ((field_size as u32) - 1);
+                let quad_b = (((m as u32) ^ (m as u32 >> 2)).wrapping_mul(0x517C_C1B7))
+                    & ((field_size as u32) - 1);
+                for b in 0..field_size {
+                    mul_b[b] = gf2_mul(alpha, b as u32, r, poly_r);
+                }
+                for a in 0..field_size {
+                    let a_u32 = a as u32;
+                    let a_shift = a << r;
+                    let qa = if quad_a != 0 {
+                        let a2 = gf2_mul(a_u32, a_u32, r, poly_r);
+                        (a_u32 & gf2_mul(quad_a, a2, r, poly_r)).count_ones() & 1
+                    } else {
+                        0
+                    };
+                    for b in 0..field_size {
+                        let b_u32 = b as u32;
+                        let qb = if quad_b != 0 {
+                            let b2 = gf2_mul(b_u32, b_u32, r, poly_r);
+                            (b_u32 & gf2_mul(quad_b, b2, r, poly_r)).count_ones() & 1
+                        } else {
+                            0
+                        };
+                        let bil = (a_u32 & mul_b[b]).count_ones() & 1;
+                        if (bil ^ qa ^ qb) != 0 {
+                            let idx = a_shift | b;
+                            masks[base_off + (idx >> 5)] |= 1u32 << (idx & 31);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let poly_n = gf2_poly(n);
+        let mut x_cubed = vec![0u32; dim];
+        for x in 0..dim {
+            let xu = x as u32;
+            let x2 = gf2_mul(xu, xu, n, poly_n);
+            x_cubed[x] = gf2_mul(x2, xu, n, poly_n);
+        }
+        for m in 1..num_bases {
+            let base_off = m * wpb;
+            if m < dim {
+                let alpha = m as u32;
+                for x in 0..dim {
+                    if (gf2_mul(alpha, x_cubed[x], n, poly_n) & 1) != 0 {
+                        masks[base_off + (x >> 5)] |= 1u32 << (x & 31);
+                    }
+                }
+            } else {
+                let alpha = ((m % (dim - 1)) + 1) as u32;
+                let beta = (((m / (dim - 1)) % (dim - 1)) + 1) as u32;
+                for x in 0..dim {
+                    let xu = x as u32;
+                    let x2 = gf2_mul(xu, xu, n, poly_n);
+                    let x4 = gf2_mul(x2, x2, n, poly_n);
+                    let x5 = gf2_mul(x4, xu, n, poly_n);
+                    let bit = (gf2_mul(alpha, x_cubed[x], n, poly_n)
+                        ^ gf2_mul(beta, x5, n, poly_n))
+                        & 1;
+                    if bit != 0 {
+                        masks[base_off + (x >> 5)] |= 1u32 << (x & 31);
+                    }
+                }
+            }
+        }
+    }
+    masks
+}
+
+/// Zero-weight-matrix Kerdock MUB ETF sparse-superposition MLP on Metal GPU (`dim <= 512`, power of 2):
+/// `y = F^T (top_k_silu(gate_scale * (F x) + gate_bias) * out_scale)`.
+#[allow(clippy::too_many_arguments)]
+pub fn etf_mlp_f16_gpu(
+    x: &GpuTensor,
+    sign_masks_u32: &Buffer,
+    gate_scale: &Buffer,
+    gate_bias: &Buffer,
+    out_scale: &Buffer,
+    batch: usize,
+    dim: usize,
+    num_bases: usize,
+    top_k: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    assert!(
+        dim >= 4 && dim <= 512 && dim.is_power_of_two(),
+        "etf_mlp_f16_gpu: dim must be power of 2 in 4..=512, got {dim}"
+    );
+    assert!(num_bases >= 1, "etf_mlp_f16_gpu: num_bases must be >= 1");
+    let out = GpuTensor::new_like(x, vec![batch, dim]);
+    if batch == 0 {
+        return out;
+    }
+
+    let backend = get_metal();
+    let atoms = num_bases * dim;
+    let wpb = dim.div_ceil(32) as u32;
+    let scale = 1.0f32 / (num_bases as f32).sqrt();
+    let (bu, du, mu) = (batch as u32, dim as u32, num_bases as u32);
+
+    // 1. Analysis sign expansion: x[batch, dim] -> signed[batch * num_bases, dim]
+    let z_signed = GpuTensor::new_like(x, vec![batch * num_bases, dim]);
+    let mode_an: u32 = 0;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.etf_apply_signs_bf16_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(sign_masks_u32), 0);
+        enc.set_buffer(2, Some(&z_signed.buffer), 0);
+        enc.set_bytes(3, 4, &bu as *const _ as *const _);
+        enc.set_bytes(4, 4, &du as *const _ as *const _);
+        enc.set_bytes(5, 4, &mu as *const _ as *const _);
+        enc.set_bytes(6, 4, &wpb as *const _ as *const _);
+        enc.set_bytes(7, 4, &mode_an as *const _ as *const _);
+        enc.set_bytes(8, 4, &scale as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new((batch * atoms) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // 2. Orthonormal FWHT per base: [batch * num_bases, dim]
+    let z = fwht_block_f16_gpu(&z_signed, batch * num_bases, dim, dim);
+
+    // 3. Per-row affine + SiLU + top-k sparse keep + out_scale: [batch, atoms]
+    let h = GpuTensor::new_like(x, vec![batch, atoms]);
+    let atoms_u = atoms as u32;
+    let topk_u = top_k as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.etf_topk_silu_affine_bf16_pipe);
+        enc.set_buffer(0, Some(&z.buffer), 0);
+        enc.set_buffer(1, Some(gate_scale), 0);
+        enc.set_buffer(2, Some(gate_bias), 0);
+        enc.set_buffer(3, Some(out_scale), 0);
+        enc.set_buffer(4, Some(&h.buffer), 0);
+        enc.set_bytes(5, 4, &atoms_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &topk_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(batch as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // 4. Synthesis FWHT per base: [batch * num_bases, dim]
+    let h_fwht = fwht_block_f16_gpu(&h, batch * num_bases, dim, dim);
+
+    // 5. Synthesis sign reduction across bases: [batch, dim]
+    let mode_syn: u32 = 1;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.etf_apply_signs_bf16_pipe);
+        enc.set_buffer(0, Some(&h_fwht.buffer), 0);
+        enc.set_buffer(1, Some(sign_masks_u32), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &bu as *const _ as *const _);
+        enc.set_bytes(4, 4, &du as *const _ as *const _);
+        enc.set_bytes(5, 4, &mu as *const _ as *const _);
+        enc.set_bytes(6, 4, &wpb as *const _ as *const _);
+        enc.set_bytes(7, 4, &mode_syn as *const _ as *const _);
+        enc.set_bytes(8, 4, &scale as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new((batch * dim) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    out
+}
+
+/// Precompute and upload `(G_hat, H_hat, twist)` complex `float2` GPU buffers from a
+/// [`klearu_accel::ldr::LdrOperator`] for repeated `O(alpha * n log n)` calls to [`ldr_apply_f16_gpu`].
+pub fn upload_ldr_operator_gpu(op: &klearu_accel::ldr::LdrOperator) -> (Buffer, Buffer, Buffer) {
+    use klearu_accel::ldr::{fft_f32_real, fft_inplace, Complex};
+    let n = op.n;
+    let alpha = op.alpha;
+    let step = std::f64::consts::PI / (n as f64);
+    let twist_c: Vec<Complex> = (0..n)
+        .map(|k| Complex::from_polar(1.0, step * (k as f64)))
+        .collect();
+
+    let mut twist_f32 = Vec::with_capacity(n * 2);
+    for z in &twist_c {
+        twist_f32.push(z.re as f32);
+        twist_f32.push(z.im as f32);
+    }
+
+    let mut g_hat_f32 = Vec::with_capacity(alpha * n * 2);
+    let mut h_hat_f32 = Vec::with_capacity(alpha * n * 2);
+    for j in 0..alpha {
+        let fg = fft_f32_real(&op.g[j * n..(j + 1) * n]);
+        for z in &fg {
+            g_hat_f32.push(z.re as f32);
+            g_hat_f32.push(z.im as f32);
+        }
+        let mut fh: Vec<Complex> = op.h[j * n..(j + 1) * n]
+            .iter()
+            .zip(twist_c.iter())
+            .map(|(&v, &w)| w.scale(v as f64))
+            .collect();
+        fft_inplace(&mut fh);
+        for z in &fh {
+            h_hat_f32.push(z.re as f32);
+            h_hat_f32.push(z.im as f32);
+        }
+    }
+
+    if g_hat_f32.is_empty() {
+        g_hat_f32.extend_from_slice(&[0.0f32; 2]);
+        h_hat_f32.extend_from_slice(&[0.0f32; 2]);
+    }
+    (
+        upload_f32_buffer(&g_hat_f32),
+        upload_f32_buffer(&h_hat_f32),
+        upload_f32_buffer(&twist_f32),
+    )
+}
+
+/// Apply a Low-Displacement-Rank (`LDR`) operator `M = sum_j Z_1(g_j) Z_{-1}(h_j)` to a batch of
+/// rows `x[batch, n]` (`bf16`, power-of-2 `n <= 1024`) in `O(alpha * n log n)` on Metal GPU.
+pub fn ldr_apply_f16_gpu(
+    x: &GpuTensor,
+    g_hat: &Buffer,
+    h_hat: &Buffer,
+    twist: &Buffer,
+    batch: usize,
+    n: usize,
+    alpha: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    assert!(
+        n >= 1 && n <= 1024 && n.is_power_of_two(),
+        "ldr_apply_f16_gpu: n must be power of 2 in 1..=1024, got {n}"
+    );
+    let out = GpuTensor::new_like(x, vec![batch, n]);
+    if batch == 0 {
+        return out;
+    }
+    if alpha == 0 {
+        zero_buffer(&out.buffer, batch * n * 2);
+        return out;
+    }
+    let backend = get_metal();
+    let nu = n as u32;
+    let au = alpha as u32;
+    let log2_n = n.trailing_zeros();
+    let tpg = n.min(512) as u64;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.ldr_fft_apply_bf16_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(g_hat), 0);
+        enc.set_buffer(2, Some(h_hat), 0);
+        enc.set_buffer(3, Some(twist), 0);
+        enc.set_buffer(4, Some(&out.buffer), 0);
+        enc.set_bytes(5, 4, &nu as *const _ as *const _);
+        enc.set_bytes(6, 4, &au as *const _ as *const _);
+        enc.set_bytes(7, 4, &log2_n as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+    });
+    out
+}
+
+/// Non-Abelian `SO(d)` Cayley Rotor GPU operator via Sherman–Morrison–Woodbury:
+/// `P = X W`, `T = P M_inv^T`, `Out = X - 2 T W^T`.
+///
+/// - `x`: `[batch, d]` bf16
+/// - `w_uv`: `[d, k2]` bf16 (`W = [U, V]`, `k2 = 2 * rank`)
+/// - `m_inv`: `[k2, k2]` bf16 (`J (I + G J)^{-1}` for forward `Q`, or `-J (I - G J)^{-1}` for inverse `Q^T`)
+pub fn cayley_rotor_apply_f16_gpu(
+    x: &GpuTensor,
+    w_uv: &GpuTensor,
+    m_inv: &GpuTensor,
+    batch: usize,
+    d: usize,
+    k2: usize,
+) -> GpuTensor {
+    if batch == 0 || d == 0 || k2 == 0 {
+        return x.clone_data();
+    }
+    let p = GpuTensor::new_like(x, vec![batch, k2]);
+    sgemm_f16_buf(&p.buffer, &x.buffer, &w_uv.buffer, batch, k2, d);
+    let t = GpuTensor::new_like(x, vec![batch, k2]);
+    sgemm_f16_a_btrans_buf(&t.buffer, &p.buffer, &m_inv.buffer, batch, k2, k2);
+    let delta = GpuTensor::new_like(x, vec![batch, d]);
+    sgemm_f16_a_btrans_buf(&delta.buffer, &t.buffer, &w_uv.buffer, batch, d, k2);
+    let mut out = x.clone_data();
+    eadd_scaled_f16_gpu(&mut out, &delta, -2.0);
+    out
+}
+
+/// Conservative Hamiltonian energy gradient on GPU: `g = W^T phi(W x + b)` (`[batch, half_d]`).
+#[allow(clippy::too_many_arguments)]
+fn symplectic_energy_grad_f16_gpu(
+    x: &GpuTensor,
+    w: &Buffer,
+    b: &Buffer,
+    batch: usize,
+    half_d: usize,
+    hidden: usize,
+    act_kind: u32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let mut act = GpuTensor::new_like(x, vec![batch, hidden]);
+    sgemm_f16_a_btrans_epilogue_gpu(&mut act, x, w, None, false, batch, hidden, half_d);
+
+    let backend = get_metal();
+    let hidden_u = hidden as u32;
+    let total_u = (batch * hidden) as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.symplectic_bias_act_bf16_pipe);
+        enc.set_buffer(0, Some(&act.buffer), 0);
+        enc.set_buffer(1, Some(b), 0);
+        enc.set_bytes(2, 4, &hidden_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &act_kind as *const _ as *const _);
+        enc.set_bytes(4, 4, &total_u as *const _ as *const _);
+        enc.dispatch_threads(MTLSize::new(total_u as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    let g = GpuTensor::new_like(x, vec![batch, half_d]);
+    sgemm_f16_buf(&g.buffer, &act.buffer, w, batch, half_d, hidden);
+    g
+}
+
+/// Exact volume-preserving Symplectic `Sp(2n)` Strang–Verlet leapfrog forward step on GPU:
+/// 1. `p <- p - (dt/2) grad V(q)`
+/// 2. `q <- q + dt     grad T(p)`
+/// 3. `p <- p - (dt/2) grad V(q)`
+///
+/// `act_kind`: `0 = Tanh`, `1 = SiLU`, `2 = Sigmoid`.
+#[allow(clippy::too_many_arguments)]
+pub fn symplectic_block_forward_f16_gpu(
+    q: &mut GpuTensor,
+    p: &mut GpuTensor,
+    w_v: &Buffer,
+    b_v: &Buffer,
+    w_t: &Buffer,
+    b_t: &Buffer,
+    batch: usize,
+    half_d: usize,
+    hidden: usize,
+    dt: f32,
+    act_kind: u32,
+) {
+    if batch == 0 || half_d == 0 || hidden == 0 {
+        return;
+    }
+    let half_dt = 0.5 * dt;
+    let gv0 = symplectic_energy_grad_f16_gpu(q, w_v, b_v, batch, half_d, hidden, act_kind);
+    eadd_scaled_f16_gpu(p, &gv0, -half_dt);
+    let gt = symplectic_energy_grad_f16_gpu(p, w_t, b_t, batch, half_d, hidden, act_kind);
+    eadd_scaled_f16_gpu(q, &gt, dt);
+    let gv1 = symplectic_energy_grad_f16_gpu(q, w_v, b_v, batch, half_d, hidden, act_kind);
+    eadd_scaled_f16_gpu(p, &gv1, -half_dt);
+}
+
+/// Exact analytical inverse of [`symplectic_block_forward_f16_gpu`] (time-reversed Strang–Verlet):
+/// recovers `(q_0, p_0)` from `(q_1, p_1)` with zero saved activations.
+#[allow(clippy::too_many_arguments)]
+pub fn symplectic_block_inverse_f16_gpu(
+    q: &mut GpuTensor,
+    p: &mut GpuTensor,
+    w_v: &Buffer,
+    b_v: &Buffer,
+    w_t: &Buffer,
+    b_t: &Buffer,
+    batch: usize,
+    half_d: usize,
+    hidden: usize,
+    dt: f32,
+    act_kind: u32,
+) {
+    symplectic_block_forward_f16_gpu(q, p, w_v, b_v, w_t, b_t, batch, half_d, hidden, -dt, act_kind);
+}
+
+/// Tropical `(max, +)` FP32 matmul on Metal GPU (`zero multiplications`):
+/// `C[i, j] = max_{p=0..k} (A[i, p] + B[j, p])`.
+pub fn tropical_matmul_nt_f32_gpu(
+    a: &GpuTensor,
+    b: &GpuTensor,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    debug_assert_eq!(a.dtype, GpuDtype::F32);
+    debug_assert_eq!(b.dtype, GpuDtype::F32);
+    let out = GpuTensor::new_f32(vec![m, n]);
+    if m == 0 || n == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (mu, nu, ku) = (m as u32, n as u32, k as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.tropical_matmul_nt_f32_pipe);
+        enc.set_buffer(0, Some(&a.buffer), 0);
+        enc.set_buffer(1, Some(&b.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &mu as *const _ as *const _);
+        enc.set_bytes(4, 4, &nu as *const _ as *const _);
+        enc.set_bytes(5, 4, &ku as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(16) as u64, m.div_ceil(16) as u64, 1),
+            MTLSize::new(16, 16, 1),
+        );
+    });
+    out
+}
+
+/// 100% multiplier-free INT8 tropical `(max, +)` matmul on Metal GPU:
+/// `C_i16[i, j] = max_{p=0..k} ((A_i8[i, p] as i16) + (B_i8[j, p] as i16))`.
+/// Returns an `i16` raw Metal buffer of length `m * n * 2` bytes.
+pub fn tropical_matmul_nt_i8_gpu(
+    a_i8: &Buffer,
+    b_i8: &Buffer,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Buffer {
+    use metal::MTLSize;
+    let out = acquire_buffer((m * n * 2).max(16));
+    if m == 0 || n == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (mu, nu, ku) = (m as u32, n as u32, k as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.tropical_matmul_nt_i8_pipe);
+        enc.set_buffer(0, Some(a_i8), 0);
+        enc.set_buffer(1, Some(b_i8), 0);
+        enc.set_buffer(2, Some(&out), 0);
+        enc.set_bytes(3, 4, &mu as *const _ as *const _);
+        enc.set_bytes(4, 4, &nu as *const _ as *const _);
+        enc.set_bytes(5, 4, &ku as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(16) as u64, m.div_ceil(16) as u64, 1),
+            MTLSize::new(16, 16, 1),
+        );
+    });
+    out
+}
+
+/// GPU-accelerated multiplication-free tropical `(max, +)` attention top-`k` candidate routing.
+///
+/// Lifts `q[seq_q, head_dim]` and `k[seq_k, head_dim]` (`bf16`) into sign-split log-magnitude
+/// space on GPU, scores all pairs via [`tropical_matmul_nt_f32_gpu`], and returns the top-`top_k`
+/// distinct key indices per query sorted by descending tropical alignment score.
+pub fn tropical_attention_candidates_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    seq_q: usize,
+    seq_k: usize,
+    head_dim: usize,
+    top_k: usize,
+) -> Vec<Vec<usize>> {
+    use metal::MTLSize;
+    let k_sel = top_k.min(seq_k);
+    if seq_q == 0 {
+        return Vec::new();
+    }
+    if k_sel == 0 {
+        return vec![Vec::new(); seq_q];
+    }
+    if head_dim == 0 {
+        return vec![(0..k_sel).collect(); seq_q];
+    }
+
+    let backend = get_metal();
+    let dim2 = head_dim * 2;
+    let q_lift = GpuTensor::new_f32(vec![seq_q, dim2]);
+    let k_same = GpuTensor::new_f32(vec![seq_k, dim2]);
+    let k_opp = GpuTensor::new_f32(vec![seq_k, dim2]);
+
+    let d_u = head_dim as u32;
+    let sq_u = seq_q as u32;
+    let sk_u = seq_k as u32;
+    let no_opp: u32 = 0;
+    let yes_opp: u32 = 1;
+
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.tropical_lift_bf16_to_f32_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&q_lift.buffer), 0);
+        enc.set_buffer(2, Some(&q_lift.buffer), 0);
+        enc.set_bytes(3, 4, &sq_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &no_opp as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new((seq_q * head_dim) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.tropical_lift_bf16_to_f32_pipe);
+        enc.set_buffer(0, Some(&k.buffer), 0);
+        enc.set_buffer(1, Some(&k_same.buffer), 0);
+        enc.set_buffer(2, Some(&k_opp.buffer), 0);
+        enc.set_bytes(3, 4, &sk_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &yes_opp as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new((seq_k * head_dim) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    let s_pos_gpu = tropical_matmul_nt_f32_gpu(&q_lift, &k_same, seq_q, seq_k, dim2);
+    let s_neg_gpu = tropical_matmul_nt_f32_gpu(&q_lift, &k_opp, seq_q, seq_k, dim2);
+    let s_pos = s_pos_gpu.download_to_f32();
+    let s_neg = s_neg_gpu.download_to_f32();
+
+    let mut out = Vec::with_capacity(seq_q);
+    let mut scored: Vec<(usize, f32)> = Vec::with_capacity(seq_k);
+    for i in 0..seq_q {
+        scored.clear();
+        let row_off = i * seq_k;
+        for j in 0..seq_k {
+            let sp = s_pos[row_off + j];
+            let sn = s_neg[row_off + j];
+            let has_pos = sp > -500.0;
+            let has_neg = sn > -500.0;
+            let score = match (has_pos, has_neg) {
+                (true, false) => 100.0 + sp,
+                (false, true) => -100.0 - sn,
+                (false, false) => 0.0,
+                (true, true) => {
+                    if sp > sn {
+                        let margin = (1.0 - (sn - sp).exp()).max(1e-7).ln();
+                        100.0 + sp + margin
+                    } else if sn > sp {
+                        let margin = (1.0 - (sp - sn).exp()).max(1e-7).ln();
+                        -100.0 - (sn + margin)
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            scored.push((j, score));
+        }
+        if k_sel < seq_k {
+            scored.select_nth_unstable_by(k_sel - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            scored.truncate(k_sel);
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.push(scored.iter().map(|&(idx, _)| idx).collect());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_amg_jacobi_2d_f32(
+    u_in: &Buffer,
+    rhs: &Buffer,
+    out: &Buffer,
+    c: usize,
+    h: usize,
+    w: usize,
+    lambda: f32,
+    omega: f32,
+    mode: u32,
+) {
+    use metal::MTLSize;
+    let backend = get_metal();
+    let (cu, hu, wu) = (c as u32, h as u32, w as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.amg_jacobi_smooth_2d_f32_pipe);
+        enc.set_buffer(0, Some(u_in), 0);
+        enc.set_buffer(1, Some(rhs), 0);
+        enc.set_buffer(2, Some(out), 0);
+        enc.set_bytes(3, 4, &cu as *const _ as *const _);
+        enc.set_bytes(4, 4, &hu as *const _ as *const _);
+        enc.set_bytes(5, 4, &wu as *const _ as *const _);
+        enc.set_bytes(6, 4, &lambda as *const _ as *const _);
+        enc.set_bytes(7, 4, &omega as *const _ as *const _);
+        enc.set_bytes(8, 4, &mode as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new(w as u64, h as u64, c as u64),
+            MTLSize::new(16.min(w as u64).max(1), 16.min(h as u64).max(1), 1),
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn amg_vcycle_level_f32(
+    u: &mut Buffer,
+    rhs: &Buffer,
+    c: usize,
+    h: usize,
+    w: usize,
+    level: usize,
+    lambda: f32,
+    pre_smooth: usize,
+    post_smooth: usize,
+) {
+    use metal::MTLSize;
+    const OMEGA: f32 = 2.0 / 3.0;
+    let n_bytes = c * h * w * 4;
+    let mut tmp = acquire_buffer(n_bytes);
+
+    for _ in 0..pre_smooth {
+        dispatch_amg_jacobi_2d_f32(u, rhs, &tmp, c, h, w, lambda, OMEGA, 0);
+        std::mem::swap(u, &mut tmp);
+    }
+
+    if level > 1 && (h > 2 || w > 2) {
+        let hc = (h / 2).max(1);
+        let wc = (w / 2).max(1);
+        // Residual r_f = rhs - A u into tmp
+        dispatch_amg_jacobi_2d_f32(u, rhs, &tmp, c, h, w, lambda, OMEGA, 1);
+
+        // Restrict r_c = R r_f
+        let r_c = acquire_buffer(c * hc * wc * 4);
+        let backend = get_metal();
+        let (cu, hfu, wfu, hcu, wcu) = (c as u32, h as u32, w as u32, hc as u32, wc as u32);
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.amg_restrict_2d_f32_pipe);
+            enc.set_buffer(0, Some(&tmp), 0);
+            enc.set_buffer(1, Some(&r_c), 0);
+            enc.set_bytes(2, 4, &cu as *const _ as *const _);
+            enc.set_bytes(3, 4, &hfu as *const _ as *const _);
+            enc.set_bytes(4, 4, &wfu as *const _ as *const _);
+            enc.set_bytes(5, 4, &hcu as *const _ as *const _);
+            enc.set_bytes(6, 4, &wcu as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize::new(wc as u64, hc as u64, c as u64),
+                MTLSize::new(16.min(wc as u64).max(1), 16.min(hc as u64).max(1), 1),
+            );
+        });
+
+        // Coarse-grid error solve A_c e_c = r_c starting from e_c = 0
+        let mut e_c = acquire_buffer(c * hc * wc * 4);
+        zero_buffer(&e_c, c * hc * wc * 4);
+        amg_vcycle_level_f32(
+            &mut e_c,
+            &r_c,
+            c,
+            hc,
+            wc,
+            level - 1,
+            lambda * 0.25,
+            pre_smooth,
+            post_smooth,
+        );
+
+        // Prolongate & add correction: u += P e_c
+        let alpha = 1.0f32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.amg_prolong_add_2d_f32_pipe);
+            enc.set_buffer(0, Some(&e_c), 0);
+            enc.set_buffer(1, Some(u), 0);
+            enc.set_bytes(2, 4, &cu as *const _ as *const _);
+            enc.set_bytes(3, 4, &hfu as *const _ as *const _);
+            enc.set_bytes(4, 4, &wfu as *const _ as *const _);
+            enc.set_bytes(5, 4, &hcu as *const _ as *const _);
+            enc.set_bytes(6, 4, &wcu as *const _ as *const _);
+            enc.set_bytes(7, 4, &alpha as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize::new(w as u64, h as u64, c as u64),
+                MTLSize::new(16.min(w as u64).max(1), 16.min(h as u64).max(1), 1),
+            );
+        });
+
+        release_buffer(r_c);
+        release_buffer(e_c);
+    }
+
+    for _ in 0..post_smooth {
+        dispatch_amg_jacobi_2d_f32(u, rhs, &tmp, c, h, w, lambda, OMEGA, 0);
+        std::mem::swap(u, &mut tmp);
+    }
+
+    release_buffer(tmp);
+}
+
+/// GPU-accelerated multi-level Algebraic Multigrid (AMG) 2D V-cycle latent denoiser on `[C, H, W]` bf16.
+#[allow(clippy::too_many_arguments)]
+pub fn amg_vcycle_denoise_f16_gpu(
+    x: &GpuTensor,
+    channels: usize,
+    height: usize,
+    width: usize,
+    levels: usize,
+    blend: f32,
+    pre_smooth: usize,
+    post_smooth: usize,
+) -> GpuTensor {
+    let total = channels * height * width;
+    if total == 0 || levels == 0 || blend <= 0.0 {
+        return x.clone_data();
+    }
+    let rhs_f32 = acquire_buffer(total * 4);
+    cast_bf16_to_f32_buf(&x.buffer, &rhs_f32, total);
+
+    let mut u_f32 = acquire_buffer(total * 4);
+    with_cmd(|cmd| {
+        let blit = cmd.new_blit_command_encoder();
+        blit.copy_from_buffer(&rhs_f32, 0, &u_f32, 0, (total * 4) as u64);
+        blit.end_encoding();
+    });
+
+    amg_vcycle_level_f32(
+        &mut u_f32,
+        &rhs_f32,
+        channels,
+        height,
+        width,
+        levels,
+        0.5,
+        pre_smooth.max(1),
+        post_smooth.max(1),
+    );
+
+    let out = GpuTensor::new_like(x, x.shape.clone());
+    if blend < 1.0 {
+        let blended = acquire_buffer(total * 4);
+        dispatch_amg_jacobi_2d_f32(
+            &u_f32,
+            &rhs_f32,
+            &blended,
+            channels,
+            height,
+            width,
+            0.0,
+            blend.clamp(0.0, 1.0),
+            2,
+        );
+        cast_f32_to_bf16_buf(&blended, &out.buffer, total);
+        release_buffer(blended);
+    } else {
+        cast_f32_to_bf16_buf(&u_f32, &out.buffer, total);
+    }
+
+    release_buffer(u_f32);
+    release_buffer(rhs_f32);
+    out
+}
+
+fn dispatch_gather_rows_bf16(
+    src: &Buffer,
+    indices_u32: &Buffer,
+    dst: &Buffer,
+    n_rows: usize,
+    d: usize,
+) {
+    use metal::MTLSize;
+    if n_rows == 0 || d == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let (nr_u, d_u) = (n_rows as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.gather_rows_bf16_pipe);
+        enc.set_buffer(0, Some(src), 0);
+        enc.set_buffer(1, Some(indices_u32), 0);
+        enc.set_buffer(2, Some(dst), 0);
+        enc.set_bytes(3, 4, &nr_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.dispatch_threads(
+            MTLSize::new((n_rows * d) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_row_exp_shift_bf16(
+    logits: &Buffer,
+    col_bias: Option<&Buffer>,
+    out_exp: &Buffer,
+    row_max: &Buffer,
+    row_sum: &Buffer,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+    normalize: bool,
+) {
+    use metal::MTLSize;
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let cols_u = cols as u32;
+    let flags: u32 = (col_bias.is_some() as u32) | ((normalize as u32) << 1);
+    let bias_bind = col_bias.unwrap_or(row_max);
+    let tpg = cols.next_power_of_two().clamp(32, 256) as u64;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.row_exp_shift_bf16_pipe);
+        enc.set_buffer(0, Some(logits), 0);
+        enc.set_buffer(1, Some(bias_bind), 0);
+        enc.set_buffer(2, Some(out_exp), 0);
+        enc.set_buffer(3, Some(row_max), 0);
+        enc.set_buffer(4, Some(row_sum), 0);
+        enc.set_bytes(5, 4, &cols_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &scale as *const _ as *const _);
+        enc.set_bytes(7, 4, &flags as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_fmm_far_accumulate_bf16(
+    o_acc: &Buffer,
+    m_acc: &Buffer,
+    l_acc: &Buffer,
+    o_add: &Buffer,
+    m_add: &Buffer,
+    l_add: &Buffer,
+    dst_rows: Option<&Buffer>,
+    n_rows: usize,
+    d: usize,
+) {
+    use metal::MTLSize;
+    if n_rows == 0 || d == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let d_u = d as u32;
+    let use_idx: u32 = dst_rows.is_some() as u32;
+    let idx_bind = dst_rows.unwrap_or(m_acc);
+    let tpg = d.next_power_of_two().clamp(32, 256) as u64;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.fmm_far_accumulate_bf16_pipe);
+        enc.set_buffer(0, Some(o_acc), 0);
+        enc.set_buffer(1, Some(m_acc), 0);
+        enc.set_buffer(2, Some(l_acc), 0);
+        enc.set_buffer(3, Some(o_add), 0);
+        enc.set_buffer(4, Some(m_add), 0);
+        enc.set_buffer(5, Some(l_add), 0);
+        enc.set_buffer(6, Some(idx_bind), 0);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &use_idx as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_rows as u64, 1, 1), MTLSize::new(tpg, 1, 1));
+    });
+}
+
+/// Hybrid Metal-GPU + tiny-`r×r`-CPU MaxVol / Adaptive Cross Approximation nonlinear softmax
+/// attention (`q: [seq, nh*d]`, `k,v: [seq, nkv*d]` flat LH `bf16` -> `[seq, nh*d]` `bf16`).
+///
+/// Runs all heavy `O(N r d)` row gathers, logit GEMMs, shifted exponentials, `R @ V`, and
+/// `Alpha @ P` reconstructions on Metal while keeping only the tiny `r×r` pivot MaxVol/LU on CPU.
+#[allow(clippy::too_many_arguments)]
+pub fn maxvol_aca_attention_f16_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    config: &crate::exotic_attn::MaxVolAcaConfig,
+) -> GpuTensor {
+    use crate::exotic_attn::{aca_discover_pivots, maxvol_refine, solve_core_matrix_f64};
+    assert!(num_heads > 0 && num_kv_heads > 0 && head_dim > 0);
+    assert!(num_heads.is_multiple_of(num_kv_heads));
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    if seq_len == 0 {
+        return GpuTensor::new_like(q, vec![0, q_dim]);
+    }
+
+    let d = head_dim;
+    let heads_per_kv = num_heads / num_kv_heads;
+    let scale_f32 = 1.0f32 / (d as f32).sqrt();
+    let r_target = config.rank.max(1).min(seq_len);
+
+    // Pre-slice KV heads on GPU and keep CPU copies of K for lightweight O(N r d) ACA discovery.
+    let mut k_gpu_heads = Vec::with_capacity(num_kv_heads);
+    let mut v_gpu_heads = Vec::with_capacity(num_kv_heads);
+    let mut k_cpu_heads = Vec::with_capacity(num_kv_heads);
+    for kvh in 0..num_kv_heads {
+        let kh = slice_cols_f16_gpu(k, seq_len, kv_dim, kvh * d, d);
+        let vh = slice_cols_f16_gpu(v, seq_len, kv_dim, kvh * d, d);
+        k_cpu_heads.push(kh.download_to_f32());
+        k_gpu_heads.push(kh);
+        v_gpu_heads.push(vh);
+    }
+
+    let out_hl = GpuTensor::new_like(q, vec![1, num_heads, seq_len, d]);
+
+    for hi in 0..num_heads {
+        let kvh = hi / heads_per_kv;
+        let qh_gpu = slice_cols_f16_gpu(q, seq_len, q_dim, hi * d, d);
+        let kh_gpu = &k_gpu_heads[kvh];
+        let vh_gpu = &v_gpu_heads[kvh];
+
+        if r_target >= seq_len {
+            // Exact GPU attention when rank covers full sequence.
+            let scores = GpuTensor::new_like(q, vec![seq_len, seq_len]);
+            sgemm_f16_a_btrans_buf(&scores.buffer, &qh_gpu.buffer, &kh_gpu.buffer, seq_len, seq_len, d);
+            let probs = GpuTensor::new_like(q, vec![seq_len, seq_len]);
+            let rmax = acquire_buffer(seq_len * 4);
+            let rsum = acquire_buffer(seq_len * 4);
+            dispatch_row_exp_shift_bf16(
+                &scores.buffer,
+                None,
+                &probs.buffer,
+                &rmax,
+                &rsum,
+                seq_len,
+                seq_len,
+                scale_f32,
+                true,
+            );
+            let oh = GpuTensor::new_like(q, vec![seq_len, d]);
+            sgemm_f16_buf(&oh.buffer, &probs.buffer, &vh_gpu.buffer, seq_len, d, seq_len);
+            blit_copy_f16(&oh.buffer, 0, &out_hl.buffer, hi * seq_len * d, seq_len * d);
+            release_buffer(rmax);
+            release_buffer(rsum);
+            continue;
+        }
+
+        // Step 1: Lightweight ACA pivot discovery on CPU
+        let qh_cpu = qh_gpu.download_to_f32();
+        let (mut row_pivots, col_pivots) = aca_discover_pivots(
+            &qh_cpu,
+            &k_cpu_heads[kvh],
+            seq_len,
+            d,
+            scale_f32,
+            r_target,
+            config.aca_tol as f64,
+        );
+        let r = row_pivots.len();
+
+        // Step 2: Gather K_J [r, d] on GPU, compute S_C = Q_h K_J^T and C_norm on GPU
+        let col_piv_u32: Vec<u32> = col_pivots.iter().map(|&j| j as u32).collect();
+        let col_piv_buf = upload_u32_slice(&col_piv_u32);
+        let k_piv_gpu = GpuTensor::new_like(q, vec![r, d]);
+        dispatch_gather_rows_bf16(&kh_gpu.buffer, &col_piv_buf, &k_piv_gpu.buffer, r, d);
+
+        let s_c_gpu = GpuTensor::new_like(q, vec![seq_len, r]);
+        sgemm_f16_a_btrans_buf(&s_c_gpu.buffer, &qh_gpu.buffer, &k_piv_gpu.buffer, seq_len, r, d);
+
+        let c_norm_gpu = GpuTensor::new_like(q, vec![seq_len, r]);
+        let row_max_c_buf = acquire_buffer(seq_len * 4);
+        let row_sum_c_buf = acquire_buffer(seq_len * 4);
+        dispatch_row_exp_shift_bf16(
+            &s_c_gpu.buffer,
+            None,
+            &c_norm_gpu.buffer,
+            &row_max_c_buf,
+            &row_sum_c_buf,
+            seq_len,
+            r,
+            scale_f32,
+            false,
+        );
+
+        let c_norm_f32 = c_norm_gpu.download_to_f32();
+        let row_max_c_f32 = GpuTensor::from_buffer(row_max_c_buf.clone(), vec![seq_len], GpuDtype::F32)
+            .download_to_f32();
+        release_buffer(row_max_c_buf);
+        release_buffer(row_sum_c_buf);
+
+        let c_f64: Vec<f64> = c_norm_f32.iter().map(|&v| v as f64).collect();
+        let _ = maxvol_refine(
+            &c_f64,
+            seq_len,
+            r,
+            &mut row_pivots,
+            config.maxvol_iters,
+            config.maxvol_tol as f64,
+        );
+
+        // Step 3: Gather Q_I [r, d] on GPU, compute S_R = Q_I K_h^T, R_mat, and RV = R_mat @ V_h on GPU
+        let row_piv_u32: Vec<u32> = row_pivots.iter().map(|&i| i as u32).collect();
+        let row_piv_buf = upload_u32_slice(&row_piv_u32);
+        let q_piv_gpu = GpuTensor::new_like(q, vec![r, d]);
+        dispatch_gather_rows_bf16(&qh_gpu.buffer, &row_piv_buf, &q_piv_gpu.buffer, r, d);
+
+        let s_r_gpu = GpuTensor::new_like(q, vec![r, seq_len]);
+        sgemm_f16_a_btrans_buf(&s_r_gpu.buffer, &q_piv_gpu.buffer, &kh_gpu.buffer, r, seq_len, d);
+
+        let r_mat_gpu = GpuTensor::new_like(q, vec![r, seq_len]);
+        let m_r_buf = acquire_buffer(r * 4);
+        let r_ones_buf = acquire_buffer(r * 4);
+        dispatch_row_exp_shift_bf16(
+            &s_r_gpu.buffer,
+            None,
+            &r_mat_gpu.buffer,
+            &m_r_buf,
+            &r_ones_buf,
+            r,
+            seq_len,
+            scale_f32,
+            false,
+        );
+
+        let rv_gpu = GpuTensor::new_like(q, vec![r, d]);
+        sgemm_f16_buf(&rv_gpu.buffer, &r_mat_gpu.buffer, &vh_gpu.buffer, r, d, seq_len);
+
+        let rv_f32 = rv_gpu.download_to_f32();
+        let m_r_f32 =
+            GpuTensor::from_buffer(m_r_buf.clone(), vec![r], GpuDtype::F32).download_to_f32();
+        let r_ones_f32 =
+            GpuTensor::from_buffer(r_ones_buf.clone(), vec![r], GpuDtype::F32).download_to_f32();
+        release_buffer(m_r_buf);
+        release_buffer(r_ones_buf);
+
+        // Step 4: Tiny r x r core LU solve on CPU + final O_h = Alpha [seq, r] @ P [r, d] on GPU
+        let mut p_f32 = vec![0.0f32; r * d];
+        let mut w_mat = vec![0.0f64; r * r];
+        let mut pivot_weight = vec![0.0f64; r];
+        for b in 0..r {
+            let r_sum = r_ones_f32[b] as f64;
+            let inv_r = if r_sum > 1e-12 { (1.0 / r_sum) as f32 } else { 0.0 };
+            for di in 0..d {
+                p_f32[b * d + di] = rv_f32[b * d + di] * inv_r;
+            }
+            let piv_row = row_pivots[b];
+            let scale_rhs = ((m_r_f32[b] as f64) - (row_max_c_f32[piv_row] as f64))
+                .clamp(-20.0, 20.0)
+                .exp();
+            pivot_weight[b] = r_sum * scale_rhs;
+            w_mat[b * r..(b + 1) * r].copy_from_slice(&c_f64[piv_row * r..(piv_row + 1) * r]);
+        }
+
+        let mut wt_mat = vec![0.0f64; r * r];
+        for a_i in 0..r {
+            for b_i in 0..r {
+                wt_mat[a_i * r + b_i] = w_mat[b_i * r + a_i];
+            }
+        }
+        let mut ct_f64 = vec![0.0f64; r * seq_len];
+        for i in 0..seq_len {
+            for a_i in 0..r {
+                ct_f64[a_i * seq_len + i] = c_f64[i * r + a_i];
+            }
+        }
+        let bt_f64 = solve_core_matrix_f64(&wt_mat, r, &ct_f64, seq_len, config.ridge as f64);
+
+        let mut alpha_f32 = vec![0.0f32; seq_len * r];
+        for i in 0..seq_len {
+            let mut sum_signed = 0.0f64;
+            let mut sum_abs = 0.0f64;
+            let mut sum_pos = 0.0f64;
+            let mut all_finite = true;
+            for b in 0..r {
+                let w_ib = bt_f64[b * seq_len + i] * pivot_weight[b];
+                if !w_ib.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                sum_signed += w_ib;
+                sum_abs += w_ib.abs();
+                if w_ib > 0.0 {
+                    sum_pos += w_ib;
+                }
+            }
+            let dst = &mut alpha_f32[i * r..(i + 1) * r];
+            if all_finite && sum_signed > 0.02 * sum_abs && sum_signed > 1e-12 {
+                let inv = 1.0 / sum_signed;
+                for b in 0..r {
+                    dst[b] = (bt_f64[b * seq_len + i] * pivot_weight[b] * inv) as f32;
+                }
+            } else if all_finite && sum_pos > 1e-12 {
+                let inv = 1.0 / sum_pos;
+                for b in 0..r {
+                    let w_ib = bt_f64[b * seq_len + i] * pivot_weight[b];
+                    dst[b] = if w_ib > 0.0 { (w_ib * inv) as f32 } else { 0.0 };
+                }
+            } else {
+                let c_row = &c_f64[i * r..(i + 1) * r];
+                let inv_c = 1.0 / c_row.iter().sum::<f64>().max(1e-12);
+                for b in 0..r {
+                    dst[b] = (c_row[b] * inv_c) as f32;
+                }
+            }
+        }
+
+        let alpha_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![seq_len, r], &alpha_f32);
+        let p_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![r, d], &p_f32);
+        let oh_gpu = GpuTensor::new_like(q, vec![seq_len, d]);
+        sgemm_f16_buf(&oh_gpu.buffer, &alpha_gpu.buffer, &p_gpu.buffer, seq_len, d, r);
+        blit_copy_f16(&oh_gpu.buffer, 0, &out_hl.buffer, hi * seq_len * d, seq_len * d);
+    }
+
+    permute_hl_to_lh_f16_gpu(&out_hl, 1, seq_len, num_heads, d)
+        .reshape(vec![seq_len, q_dim])
+}
+
+/// GPU-accelerated multi-level 2D/3D Greengard-Rokhlin FMM self-attention
+/// (`q: [seq, nh*d]`, `k,v: [seq, nkv*d]` flat LH `bf16` -> `[seq, nh*d]` `bf16`).
+///
+/// Pools hierarchical multipoles once per KV head, then executes near-field and multi-scale
+/// far-field leaf GEMMs on Metal GPU and combines them via exact online log-sum-exp merging
+/// (`fmm_far_accumulate_bf16`).
+#[allow(clippy::too_many_arguments)]
+pub fn fmm_attention_f16_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    plan: &crate::exotic_attn::FmmTreePlan,
+) -> GpuTensor {
+    assert!(num_heads > 0 && num_kv_heads > 0 && head_dim > 0);
+    assert!(num_heads.is_multiple_of(num_kv_heads));
+    let seq = plan.seq_len;
+    let d = head_dim;
+    let q_dim = num_heads * d;
+    let kv_dim = num_kv_heads * d;
+    if seq == 0 {
+        return GpuTensor::new_like(q, vec![0, q_dim]);
+    }
+
+    let heads_per_kv = num_heads / num_kv_heads;
+    let scale_f32 = 1.0f32 / (d as f32).sqrt();
+    let num_nodes = plan.num_nodes();
+
+    // Build P2M + M2M hierarchical multipole tables per KV head and upload onto GPU.
+    let mut k_gpu_heads = Vec::with_capacity(num_kv_heads);
+    let mut v_gpu_heads = Vec::with_capacity(num_kv_heads);
+    let mut k_node_gpu_heads = Vec::with_capacity(num_kv_heads);
+    let mut v_node_gpu_heads = Vec::with_capacity(num_kv_heads);
+
+    for kvh in 0..num_kv_heads {
+        let kh_gpu = slice_cols_f16_gpu(k, seq, kv_dim, kvh * d, d);
+        let vh_gpu = slice_cols_f16_gpu(v, seq, kv_dim, kvh * d, d);
+        let kh = kh_gpu.download_to_f32();
+        let vh = vh_gpu.download_to_f32();
+
+        let mut k_sum = vec![0.0f64; num_nodes * d];
+        let mut v_sum = vec![0.0f64; num_nodes * d];
+        let mut k_node = vec![0.0f32; num_nodes * d];
+        let mut v_node = vec![0.0f32; num_nodes * d];
+
+        if plan.num_levels > 0 {
+            let leaf_level = plan.num_levels - 1;
+            let leaf_start = plan.level_offsets[leaf_level];
+            let leaf_end = plan.level_offsets[leaf_level + 1];
+            for nid in leaf_start..leaf_end {
+                let node = &plan.nodes[nid];
+                let ks = &mut k_sum[nid * d..(nid + 1) * d];
+                let vs = &mut v_sum[nid * d..(nid + 1) * d];
+                for &tok in &node.members {
+                    let kt = &kh[tok * d..(tok + 1) * d];
+                    let vt = &vh[tok * d..(tok + 1) * d];
+                    for di in 0..d {
+                        ks[di] += kt[di] as f64;
+                        vs[di] += vt[di] as f64;
+                    }
+                }
+                let inv_m = 1.0f64 / (node.mass as f64);
+                for di in 0..d {
+                    k_node[nid * d + di] = (ks[di] * inv_m) as f32;
+                    v_node[nid * d + di] = (vs[di] * inv_m) as f32;
+                }
+            }
+            for level in (0..leaf_level).rev() {
+                let start = plan.level_offsets[level];
+                let end = plan.level_offsets[level + 1];
+                for nid in start..end {
+                    let node = &plan.nodes[nid];
+                    let inv_m = 1.0f64 / (node.mass as f64);
+                    for di in 0..d {
+                        let mut sk = 0.0f64;
+                        let mut sv = 0.0f64;
+                        for &cid in &node.children {
+                            sk += k_sum[cid * d + di];
+                            sv += v_sum[cid * d + di];
+                        }
+                        k_sum[nid * d + di] = sk;
+                        v_sum[nid * d + di] = sv;
+                        k_node[nid * d + di] = (sk * inv_m) as f32;
+                        v_node[nid * d + di] = (sv * inv_m) as f32;
+                    }
+                }
+            }
+        }
+
+        k_node_gpu_heads.push(GpuTensor::upload_f32_as_f16_fresh(vec![num_nodes, d], &k_node));
+        v_node_gpu_heads.push(GpuTensor::upload_f32_as_f16_fresh(vec![num_nodes, d], &v_node));
+        k_gpu_heads.push(kh_gpu);
+        v_gpu_heads.push(vh_gpu);
+    }
+
+    let text_len = plan.config.text_len;
+    let text_off = plan.text_offset;
+    let out_hl = GpuTensor::new_like(q, vec![1, num_heads, seq, d]);
+    let neg_inf_init = vec![f32::NEG_INFINITY; seq];
+    let zero_init = vec![0.0f32; seq];
+
+    for hi in 0..num_heads {
+        let kvh = hi / heads_per_kv;
+        let qh_gpu = slice_cols_f16_gpu(q, seq, q_dim, hi * d, d);
+        let kh_gpu = &k_gpu_heads[kvh];
+        let vh_gpu = &v_gpu_heads[kvh];
+        let kn_gpu = &k_node_gpu_heads[kvh];
+        let vn_gpu = &v_node_gpu_heads[kvh];
+
+        let oh_gpu = GpuTensor::new_like(q, vec![seq, d]);
+        zero_buffer(&oh_gpu.buffer, seq * d * 2);
+        let m_acc = upload_f32_buffer(&neg_inf_init);
+        let l_acc = upload_f32_buffer(&zero_init);
+
+        for lp in &plan.leaf_plans {
+            let leaf_node = &plan.nodes[lp.leaf_node_id];
+            let mq = leaf_node.mass;
+            if mq == 0 {
+                continue;
+            }
+            let q_idx_u32: Vec<u32> = leaf_node.members.iter().map(|&t| t as u32).collect();
+            let q_idx_buf = upload_u32_slice(&q_idx_u32);
+            let q_leaf = GpuTensor::new_like(q, vec![mq, d]);
+            dispatch_gather_rows_bf16(&qh_gpu.buffer, &q_idx_buf, &q_leaf.buffer, mq, d);
+
+            // Near-field (+ pinned text tokens) exact attention
+            let mut near_idx: Vec<u32> = Vec::with_capacity(text_len + lp.near_tokens.len());
+            for t in 0..text_len {
+                near_idx.push((text_off + t) as u32);
+            }
+            for &tok in &lp.near_tokens {
+                near_idx.push(tok as u32);
+            }
+            let m_near = near_idx.len();
+            if m_near > 0 {
+                let near_idx_buf = upload_u32_slice(&near_idx);
+                let k_near = GpuTensor::new_like(q, vec![m_near, d]);
+                let v_near = GpuTensor::new_like(q, vec![m_near, d]);
+                dispatch_gather_rows_bf16(&kh_gpu.buffer, &near_idx_buf, &k_near.buffer, m_near, d);
+                dispatch_gather_rows_bf16(&vh_gpu.buffer, &near_idx_buf, &v_near.buffer, m_near, d);
+
+                let s_near = GpuTensor::new_like(q, vec![mq, m_near]);
+                sgemm_f16_a_btrans_buf(&s_near.buffer, &q_leaf.buffer, &k_near.buffer, mq, m_near, d);
+                let p_near = GpuTensor::new_like(q, vec![mq, m_near]);
+                let m_n = acquire_buffer(mq * 4);
+                let l_n = acquire_buffer(mq * 4);
+                dispatch_row_exp_shift_bf16(
+                    &s_near.buffer,
+                    None,
+                    &p_near.buffer,
+                    &m_n,
+                    &l_n,
+                    mq,
+                    m_near,
+                    scale_f32,
+                    true,
+                );
+                let o_near = GpuTensor::new_like(q, vec![mq, d]);
+                sgemm_f16_buf(&o_near.buffer, &p_near.buffer, &v_near.buffer, mq, d, m_near);
+                dispatch_fmm_far_accumulate_bf16(
+                    &oh_gpu.buffer,
+                    &m_acc,
+                    &l_acc,
+                    &o_near.buffer,
+                    &m_n,
+                    &l_n,
+                    Some(&q_idx_buf),
+                    mq,
+                    d,
+                );
+                release_buffer(m_n);
+                release_buffer(l_n);
+            }
+
+            // Multi-scale well-separated far-field M2L multipoles with exact +ln(mass) bias
+            let m_far = lp.far_m2l_nodes.len();
+            if m_far > 0 {
+                let far_idx: Vec<u32> = lp.far_m2l_nodes.iter().map(|&nid| nid as u32).collect();
+                let far_bias: Vec<f32> = lp
+                    .far_m2l_nodes
+                    .iter()
+                    .map(|&nid| plan.nodes[nid].log_mass)
+                    .collect();
+                let far_idx_buf = upload_u32_slice(&far_idx);
+                let far_bias_buf = upload_f32_buffer(&far_bias);
+
+                let k_far = GpuTensor::new_like(q, vec![m_far, d]);
+                let v_far = GpuTensor::new_like(q, vec![m_far, d]);
+                dispatch_gather_rows_bf16(&kn_gpu.buffer, &far_idx_buf, &k_far.buffer, m_far, d);
+                dispatch_gather_rows_bf16(&vn_gpu.buffer, &far_idx_buf, &v_far.buffer, m_far, d);
+
+                let s_far = GpuTensor::new_like(q, vec![mq, m_far]);
+                sgemm_f16_a_btrans_buf(&s_far.buffer, &q_leaf.buffer, &k_far.buffer, mq, m_far, d);
+                let p_far = GpuTensor::new_like(q, vec![mq, m_far]);
+                let m_f = acquire_buffer(mq * 4);
+                let l_f = acquire_buffer(mq * 4);
+                dispatch_row_exp_shift_bf16(
+                    &s_far.buffer,
+                    Some(&far_bias_buf),
+                    &p_far.buffer,
+                    &m_f,
+                    &l_f,
+                    mq,
+                    m_far,
+                    scale_f32,
+                    true,
+                );
+                let o_far = GpuTensor::new_like(q, vec![mq, d]);
+                sgemm_f16_buf(&o_far.buffer, &p_far.buffer, &v_far.buffer, mq, d, m_far);
+                dispatch_fmm_far_accumulate_bf16(
+                    &oh_gpu.buffer,
+                    &m_acc,
+                    &l_acc,
+                    &o_far.buffer,
+                    &m_f,
+                    &l_f,
+                    Some(&q_idx_buf),
+                    mq,
+                    d,
+                );
+                release_buffer(m_f);
+                release_buffer(l_f);
+            }
+        }
+
+        // Pinned text queries attend at full resolution over the full sequence
+        if text_len > 0 {
+            let text_idx: Vec<u32> = (0..text_len).map(|t| (text_off + t) as u32).collect();
+            let text_idx_buf = upload_u32_slice(&text_idx);
+            let q_text = GpuTensor::new_like(q, vec![text_len, d]);
+            dispatch_gather_rows_bf16(&qh_gpu.buffer, &text_idx_buf, &q_text.buffer, text_len, d);
+
+            let s_txt = GpuTensor::new_like(q, vec![text_len, seq]);
+            sgemm_f16_a_btrans_buf(&s_txt.buffer, &q_text.buffer, &kh_gpu.buffer, text_len, seq, d);
+            let p_txt = GpuTensor::new_like(q, vec![text_len, seq]);
+            let m_t = acquire_buffer(text_len * 4);
+            let l_t = acquire_buffer(text_len * 4);
+            dispatch_row_exp_shift_bf16(
+                &s_txt.buffer,
+                None,
+                &p_txt.buffer,
+                &m_t,
+                &l_t,
+                text_len,
+                seq,
+                scale_f32,
+                true,
+            );
+            let o_txt = GpuTensor::new_like(q, vec![text_len, d]);
+            sgemm_f16_buf(&o_txt.buffer, &p_txt.buffer, &vh_gpu.buffer, text_len, d, seq);
+            dispatch_fmm_far_accumulate_bf16(
+                &oh_gpu.buffer,
+                &m_acc,
+                &l_acc,
+                &o_txt.buffer,
+                &m_t,
+                &l_t,
+                Some(&text_idx_buf),
+                text_len,
+                d,
+            );
+            release_buffer(m_t);
+            release_buffer(l_t);
+        }
+
+        blit_copy_f16(&oh_gpu.buffer, 0, &out_hl.buffer, hi * seq * d, seq * d);
+    }
+
+    permute_hl_to_lh_f16_gpu(&out_hl, 1, seq, num_heads, d)
+        .reshape(vec![seq, q_dim])
 }
 
 // GpuTensor deliberately has no Drop impl. metal::Buffer is itself a
@@ -8806,6 +17684,111 @@ pub fn release_pool_buffer(buf: Buffer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mps_column_tile_bounds_vae_scratch() {
+        // 1024-square VAE convolution: the previous full B staging buffer
+        // was exactly the reported 4,831,838,208 bytes (128 * 3 * 3 * HW * 4).
+        let (m, n, k) = (128, 1024 * 1024, 128 * 3 * 3);
+        assert_eq!(k * n * 4, 4_831_838_208);
+        for bytes in [2, 4] {
+            for (m, k) in [(m, k), (128, 27), (512, 9)] {
+                let cols = mps_column_tile_width(m, n, k, bytes, MPS_SCRATCH_LIMIT);
+                assert!(cols > 0 && cols <= n);
+                if k == 1152 { assert!(cols < n); }
+                assert!(k.div_ceil(32) * 32 * cols * bytes <= MPS_SCRATCH_LIMIT);
+                assert!(m * cols * bytes <= MPS_SCRATCH_LIMIT);
+            }
+        }
+        assert_eq!(mps_column_tile_width(128, 77, 320, 4, MPS_SCRATCH_LIMIT), 77);
+    }
+
+    #[test]
+    fn mps_column_tiles_match_reference_with_offsets() {
+        // A tiny scratch budget exercises the production tiling path without
+        // multi-GiB allocations. Odd-width tiles test packing/scattering and
+        // nonzero batch offsets, including a ragged final tile and padded K.
+        let (m, n, k) = (8, 41, 27);
+        let (a_off, b_off, c_off) = (5, 7, 9);
+        for half_io in [false, true] {
+            let quantize = |x: f32| if half_io {
+                half::f16::from_f32(x).to_f32()
+            } else {
+                half::bf16::from_f32(x).to_f32()
+            };
+            let a: Vec<f32> = (0..a_off + m * k + 3)
+                .map(|i| quantize((i % 13) as f32 / 16.0 - 0.375)).collect();
+            let b: Vec<f32> = (0..b_off + k * n + 3)
+                .map(|i| quantize((i % 17) as f32 / 32.0 - 0.25)).collect();
+            let initial = vec![-7.0; c_off + m * n + 3];
+            let upload = |v: &[f32]| if half_io {
+                GpuTensor::upload_f32_as_half(vec![v.len()], v)
+            } else {
+                GpuTensor::upload_f32_as_f16(vec![v.len()], v)
+            };
+            let ga = upload(&a);
+            let gb = upload(&b);
+            for f32_scratch in [false, true] {
+                let out = upload(&initial);
+                set_sgemm_half_io(half_io);
+                set_use_f32_sgemm(f32_scratch);
+                unsafe {
+                    dispatch_mps_matmul_bf16_tiled_with_offsets(
+                        get_metal(), &ga.buffer, a_off * 2, &gb.buffer, b_off * 2,
+                        &out.buffer, c_off * 2, m, n, k, false, false, k, n,
+                        32 * 4 * 13,
+                    );
+                }
+                let got = out.download_to_f32();
+                set_sgemm_half_io(false);
+                set_use_f32_sgemm(false);
+                assert_eq!(&got[..c_off], &initial[..c_off]);
+                assert_eq!(&got[c_off + m * n..], &initial[c_off + m * n..]);
+                for row in 0..m {
+                    for col in 0..n {
+                        let expected: f32 = (0..k).map(|i|
+                            a[a_off + row * k + i] * b[b_off + i * n + col]
+                        ).sum();
+                        let actual = got[c_off + row * n + col];
+                        assert!((actual - quantize(expected)).abs() < 0.005,
+                            "half={half_io} f32={f32_scratch} row={row} col={col}: {actual} vs {expected}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exercises the reported 4.5 GiB fp32 operand through the public conv
+    /// entry point. Run alone: its bf16 source still requires 2.25 GiB.
+    #[test]
+    #[ignore]
+    fn mps_column_tiles_large_vae_operand() {
+        let (m, n, k) = (128, 1024 * 1024, 1152);
+        let mut weights = vec![0.0; m * k];
+        for row in 0..m { weights[row * k] = 1.0; }
+        let a = GpuTensor::upload_f32_as_f16(vec![m, k], &weights);
+        let b = acquire_buffer(k * n * 2);
+        // Every bf16 element is 0x3c3c, a finite exactly representable value.
+        with_cmd(|cmd| {
+            let blit = cmd.new_blit_command_encoder();
+            blit.fill_buffer(&b, metal::NSRange::new(0, (k * n * 2) as u64), 0x3c);
+            blit.end_encoding();
+        });
+        let out = GpuTensor::new_f16(vec![m, n]);
+        set_use_f32_sgemm(true);
+        sgemm_f16_buf_with_offsets(&out.buffer, 0, &a.buffer, 0, &b, 0, m, n, k);
+        flush();
+        set_use_f32_sgemm(false);
+        let cols = mps_column_tile_width(m, n, k, 4, MPS_SCRATCH_LIMIT);
+        for row in [0, m / 2, m - 1] {
+            for start in (0..n).step_by(cols) {
+                for col in [start, (start + cols - 1).min(n - 1)] {
+                    let bits = unsafe { *(out.buffer.contents() as *const u16).add(row * n + col) };
+                    assert_eq!(bits, 0x3c3c, "row={row} col={col}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn upload_download_roundtrip_f16() {
@@ -9650,10 +18633,12 @@ mod tests {
 
             set_use_f32_sgemm(true);
             set_use_bf16_gemm(false);
+            set_use_mps_gemm(true);
             let ref_out = GpuTensor::new_f16(vec![m, n]);
             sgemm_f16_a_btrans_buf(&ref_out.buffer, &ga.buffer, &gb.buffer, m, n, k);
             let expect = ref_out.download_to_f32();
 
+            set_use_mps_gemm(false);
             set_use_bf16_gemm(true);
             let got_t = GpuTensor::new_f16(vec![m, n]);
             sgemm_f16_a_btrans_buf(&got_t.buffer, &ga.buffer, &gb.buffer, m, n, k);
@@ -9726,36 +18711,9 @@ mod tests {
     ///
     /// The native bf16 MMA kernel is the reference here: it shares no code with
     /// MPS and is bit-exact against it below the chunking threshold.
-    #[test]
     /// The UNTRANSPOSED matmul's chunking, which every DiT `Linear` now uses.
-    ///
-    /// **`#[ignore]`d because it reproduces a real, unfixed bug** — it is not a
-    /// flaky test, it is a flaky *product*. Roughly 2 runs in 3 it reports
-    /// cos_sim ~0.33 at some M (which M varies), and the rest of the time
-    /// 1.00000000. Within a single process both matmul paths are perfectly
-    /// self-consistent (`which_matmul_is_unstable`: 0/7 repeats disagree), so
-    /// whatever is wrong is fixed at process start and then stable — the same
-    /// signature as the intermittent all-NaN generations. Run it on demand:
-    ///
-    ///   cargo test -p klearu-diffusion --features metal --lib --release \
-    ///     -- --ignored --nocapture chunked_sgemm_f16_buf
-    ///
-    /// It reproduces in ~6 s where a generation took 40 minutes, so it is the
-    /// right harness for chasing that bug.
-    // Ignored because it must run alone. It is a minute of sustained GEMM, and
-    // with anything else on the GPU macOS starts killing command buffers
-    // (kIOGPUCommandBufferCallbackErrorImpactingInteractivity), which `flush`
-    // now reports as a panic. That is the correct behaviour, but it makes the
-    // test a contention detector rather than a correctness one when run
-    // alongside the rest of the suite. Run it with `--ignored --test-threads=1`.
-    #[ignore]
-    ///
-    /// `chunked_sgemm_matches_unchunked` covers `sgemm_f16_a_btrans_buf` only.
-    /// When the weight transpose moved every `Linear` onto `sgemm_f16_buf`,
-    /// nothing checked that path above the 8192-row threshold — and the DiT
-    /// correctness test runs at 192 tokens, far below it. A 30-step 704x1280
-    /// generation came out as pure noise before this test existed.
     #[test]
+    #[ignore]
     fn chunked_sgemm_f16_buf_matches_reference() {
         let (n, k) = (3072usize, 3072usize);
         let mut seed = 99991u32;
@@ -10472,6 +19430,7 @@ mod gemm_bench {
             let gflop = 2.0 * m as f64 * n as f64 * k as f64 / 1e9;
 
             let mut time = |use_mma: bool| -> f64 {
+                set_use_mps_gemm(!use_mma);
                 set_use_bf16_gemm(use_mma);
                 set_use_f32_sgemm(!use_mma);
                 // Warm up: first call compiles/caches, and MPS pays graph setup.
@@ -10485,6 +19444,7 @@ mod gemm_bench {
                 flush();
                 let dt = t.elapsed().as_secs_f64() / reps as f64;
                 set_use_bf16_gemm(false);
+                set_use_mps_gemm(false);
                 set_use_f32_sgemm(false);
                 dt
             };
@@ -10923,5 +19883,328 @@ mod matmul_truth {
                  mma_err={err_mma:.4e}"
             );
         }
+    }
+
+    #[test]
+    fn native_gemm_and_gemv_match_cpu_all_modes_and_edges() {
+        let cases = [
+            (1usize, 37usize, 29usize),
+            (3, 64, 64),
+            (8, 131, 97),
+            (13, 37, 29),
+            (64, 64, 64),
+            (73, 131, 97),
+        ];
+        for &(m, n, k) in &cases {
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05).collect();
+            let b_nt: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.05).collect();
+            let mut b_nn = vec![0.0f32; k * n];
+            for row in 0..n {
+                for col in 0..k {
+                    b_nn[col * n + row] = b_nt[row * k + col];
+                }
+            }
+            let mut want = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = 0.0f64;
+                    for kk in 0..k {
+                        acc += a[r * k + kk] as f64 * b_nt[c * k + kk] as f64;
+                    }
+                    want[r * n + c] = acc as f32;
+                }
+            }
+
+            for (half_io, use_f32) in [(false, true), (false, false), (true, false)] {
+                let _hg = scoped_sgemm_half_io(half_io);
+                let _fg = scoped_f32_sgemm(use_f32);
+                let ga = if half_io {
+                    GpuTensor::upload_f32_as_half(vec![m, k], &a)
+                } else {
+                    GpuTensor::upload_f32_as_f16(vec![m, k], &a)
+                };
+                let gb_nt = if half_io {
+                    GpuTensor::upload_f32_as_half(vec![n, k], &b_nt)
+                } else {
+                    GpuTensor::upload_f32_as_f16(vec![n, k], &b_nt)
+                };
+                let gb_nn = if half_io {
+                    GpuTensor::upload_f32_as_half(vec![k, n], &b_nn)
+                } else {
+                    GpuTensor::upload_f32_as_f16(vec![k, n], &b_nn)
+                };
+                let out_nt = if half_io { GpuTensor::new_half(vec![m, n]) } else { GpuTensor::new_f16(vec![m, n]) };
+                let out_nn = if half_io { GpuTensor::new_half(vec![m, n]) } else { GpuTensor::new_f16(vec![m, n]) };
+                sgemm_f16_a_btrans_buf(&out_nt.buffer, &ga.buffer, &gb_nt.buffer, m, n, k);
+                sgemm_f16_buf(&out_nn.buffer, &ga.buffer, &gb_nn.buffer, m, n, k);
+
+                let got_nt = out_nt.download_to_f32();
+                let got_nn = out_nn.download_to_f32();
+                let tol = if half_io { 0.02 } else { 0.05 };
+                for (label, got) in [("NT", &got_nt), ("NN", &got_nn)] {
+                    let max_err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0f32, f32::max);
+                    assert!(
+                        max_err < tol,
+                        "native GEMM/GEMV {label} (half={half_io}, f32={use_f32}) {m}x{n}x{k}: max_err={max_err} >= {tol}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flash_attention_gqa_causal_hybrid_half_matches_cpu() {
+        let (n, hq, hkv, lq, lkv, l_valid, d) = (1usize, 8usize, 2usize, 37usize, 53usize, 41usize, 64usize);
+        let scale = 1.0 / (d as f32).sqrt();
+        let q: Vec<f32> = (0..n * hq * lq * d).map(|i| (((i * 7 + 1) % 31) as f32 - 15.0) * 0.04).collect();
+        let k: Vec<f32> = (0..n * hkv * lkv * d).map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.04).collect();
+        let v: Vec<f32> = (0..n * hkv * lkv * d).map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.04).collect();
+
+        for mask in [AttentionMask::None, AttentionMask::Causal, AttentionMask::HybridPrefixCausal(11)] {
+            let mut want = vec![0.0f32; n * hq * lq * d];
+            let gqa = hq / hkv;
+            for h in 0..hq {
+                let kh = h / gqa;
+                for qi in 0..lq {
+                    let max_k = match mask {
+                        AttentionMask::None => l_valid,
+                        AttentionMask::Causal => l_valid.min(qi + 1),
+                        AttentionMask::HybridPrefixCausal(p) => {
+                            // Prefix (0..p) is causal; suffix (p..L) is full bidirectional.
+                            if qi < p { l_valid.min(qi + 1) } else { l_valid }
+                        }
+                    };
+                    let mut scores = vec![f32::NEG_INFINITY; max_k];
+                    let mut m_val = f32::NEG_INFINITY;
+                    for ki in 0..max_k {
+                        let mut dot = 0.0f64;
+                        for di in 0..d {
+                            dot += q[(h * lq + qi) * d + di] as f64 * k[(kh * lkv + ki) * d + di] as f64;
+                        }
+                        let s = (dot as f32) * scale;
+                        scores[ki] = s;
+                        m_val = m_val.max(s);
+                    }
+                    let mut sum = 0.0f64;
+                    let mut probs = vec![0.0f64; max_k];
+                    for ki in 0..max_k {
+                        let p = ((scores[ki] - m_val) as f64).exp();
+                        probs[ki] = p;
+                        sum += p;
+                    }
+                    for di in 0..d {
+                        let mut acc = 0.0f64;
+                        for ki in 0..max_k {
+                            acc += (probs[ki] / sum) * v[(kh * lkv + ki) * d + di] as f64;
+                        }
+                        want[(h * lq + qi) * d + di] = acc as f32;
+                    }
+                }
+            }
+
+            for half_io in [false, true] {
+                let (gq, gk, gv, mut go) = if half_io {
+                    (
+                        GpuTensor::upload_f32_as_half(vec![n, hq, lq, d], &q),
+                        GpuTensor::upload_f32_as_half(vec![n, hkv, lkv, d], &k),
+                        GpuTensor::upload_f32_as_half(vec![n, hkv, lkv, d], &v),
+                        GpuTensor::new_half(vec![n, hq, lq, d]),
+                    )
+                } else {
+                    (
+                        GpuTensor::upload_f32_as_f16(vec![n, hq, lq, d], &q),
+                        GpuTensor::upload_f32_as_f16(vec![n, hkv, lkv, d], &k),
+                        GpuTensor::upload_f32_as_f16(vec![n, hkv, lkv, d], &v),
+                        GpuTensor::new_f16(vec![n, hq, lq, d]),
+                    )
+                };
+                assert!(flash_attention_gqa_f16_gpu(
+                    &gq, &gk, &gv, &mut go, n, hq, hkv, lq, lkv, l_valid, d, scale, mask,
+                ));
+                let got = go.download_to_f32();
+                let max_err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let tol = if half_io { 5e-3 } else { 2e-2 };
+                assert!(
+                    max_err < tol,
+                    "FlashAttention GQA (half={half_io}, mask={mask:?}) max_err={max_err} >= {tol}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_opt_kernels_match_unfused_reference() {
+        let rows = 12usize;
+        let dim = 64usize;
+        let x: Vec<f32> = (0..rows * dim).map(|i| ((i * 17) % 29) as f32 * 0.07 - 0.9).collect();
+        let w: Vec<f32> = (0..dim).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+        let table: Vec<f32> = (0..6 * dim).map(|i| ((i * 13) % 19) as f32 * 0.03 - 0.25).collect();
+        let temb: Vec<f32> = (0..6 * dim).map(|i| ((i * 7) % 11) as f32 * 0.04 - 0.2).collect();
+
+        // 1. rms_norm_f16_gpu_out vs in-place rms_norm_f16_gpu
+        for half_io in [false, true] {
+            let (gx, gw) = if half_io {
+                (GpuTensor::upload_f32_as_half(vec![rows, dim], &x), upload_f32_as_half_buffer(&w))
+            } else {
+                (GpuTensor::upload_f32_as_f16(vec![rows, dim], &x), upload_f32_as_f16_buffer(&w))
+            };
+            let mut ref_x = gx.clone_data();
+            rms_norm_f16_gpu(&mut ref_x, &gw, rows, dim, 1e-6);
+            let got = rms_norm_f16_gpu_out(&gx, &gw, rows, dim, 1e-6).download_to_f32();
+            let want = ref_x.download_to_f32();
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 1e-3, "rms_norm_out half={half_io} err={err}");
+        }
+
+        // 2. rms_norm_wf32_modulate_f16_gpu_out vs clone + rms_norm_wf32 + modulate_rows
+        {
+            let gx = GpuTensor::upload_f32_as_f16(vec![rows, dim], &x);
+            let gw = upload_f32_buffer(&w);
+            let gt = upload_f32_as_f16_buffer(&table);
+            let ge = upload_f32_as_f16_buffer(&temb);
+            let mut ref_x = gx.clone_data();
+            rms_norm_wf32_f16_gpu(&mut ref_x, &gw, rows, dim, 1e-6);
+            modulate_rows_f16_gpu(&mut ref_x, &gt, &ge, rows, dim, ModLayout::PerSample, 0, 1);
+            let got = rms_norm_wf32_modulate_f16_gpu_out(
+                &gx, &gw, &gt, &ge, rows, dim, 1e-6, ModLayout::PerSample, 0, 1,
+            ).download_to_f32();
+            let want = ref_x.download_to_f32();
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 3e-2, "rms_norm_wf32_modulate err={err}");
+        }
+
+        // 3. layer_norm_modulate_f16_gpu_out vs layer_norm_out(1, 0) + modulate_rows (both bf16 & half)
+        for half_io in [false, true] {
+            let (gx, gt, ge, ones, zeros) = if half_io {
+                (
+                    GpuTensor::upload_f32_as_half(vec![rows, dim], &x),
+                    upload_f32_as_half_buffer(&table),
+                    upload_f32_as_half_buffer(&temb),
+                    upload_f32_as_half_buffer(&vec![1.0; dim]),
+                    upload_f32_as_half_buffer(&vec![0.0; dim]),
+                )
+            } else {
+                (
+                    GpuTensor::upload_f32_as_f16(vec![rows, dim], &x),
+                    upload_f32_as_f16_buffer(&table),
+                    upload_f32_as_f16_buffer(&temb),
+                    upload_f32_as_f16_buffer(&vec![1.0; dim]),
+                    upload_f32_as_f16_buffer(&vec![0.0; dim]),
+                )
+            };
+            let mut ref_x = layer_norm_f16_gpu_out(&gx, &ones, &zeros, dim, 1e-6);
+            modulate_rows_f16_gpu(&mut ref_x, &gt, &ge, rows, dim, ModLayout::PerSample, 1, 0);
+            let got = layer_norm_modulate_f16_gpu_out(
+                &gx, &gt, &ge, rows, dim, 1e-6, ModLayout::PerSample, 1, 0,
+            ).download_to_f32();
+            let want = ref_x.download_to_f32();
+            let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(err < 3e-2, "layer_norm_modulate half={half_io} err={err}");
+        }
+
+        // 4. swiglu_split_f16_gpu + split_3 + split_4 + concat_seq_hl
+        {
+            let hidden = 32usize;
+            let gu: Vec<f32> = (0..rows * hidden * 2).map(|i| ((i * 11) % 23) as f32 * 0.1 - 1.0).collect();
+            let ggu = GpuTensor::upload_f32_as_f16(vec![rows, hidden * 2], &gu);
+            let got = swiglu_split_f16_gpu(&ggu, rows, hidden).download_to_f32();
+            for r in 0..rows {
+                for j in 0..hidden {
+                    let g = gu[r * 2 * hidden + j];
+                    let u = gu[r * 2 * hidden + hidden + j];
+                    let want = (g / (1.0 + (-g).exp())) * u;
+                    assert!((got[r * hidden + j] - want).abs() < 3e-2);
+                }
+            }
+
+            let fused: Vec<f32> = (0..rows * (16 + 8 + 8 + 16)).map(|i| (i % 97) as f32 * 0.25).collect();
+            let gf = GpuTensor::upload_f32_as_f16(vec![rows, 48], &fused);
+            let (a, b, c, d) = split_4_f16_gpu(&gf, rows, 16, 8, 8, 16);
+            assert_eq!(a.download_to_f32()[0..16], fused[0..16]);
+            assert_eq!(b.download_to_f32()[0..8], fused[16..24]);
+            assert_eq!(c.download_to_f32()[0..8], fused[24..32]);
+            assert_eq!(d.download_to_f32()[0..16], fused[32..48]);
+
+            let (a3, b3, c3) = split_3_f16_gpu(&gf, rows, 16, 16, 16);
+            assert_eq!(a3.download_to_f32()[0..16], fused[0..16]);
+            assert_eq!(b3.download_to_f32()[0..16], fused[16..32]);
+            assert_eq!(c3.download_to_f32()[0..16], fused[32..48]);
+
+            let pre: Vec<f32> = (0..2 * 3 * 4).map(|i| i as f32).collect();
+            let suf: Vec<f32> = (0..2 * 2 * 4).map(|i| 100.0 + i as f32).collect();
+            let gp = GpuTensor::upload_f32_as_f16(vec![2, 3, 4], &pre);
+            let gs = GpuTensor::upload_f32_as_f16(vec![2, 2, 4], &suf);
+            let cat = concat_seq_hl_f16_gpu(&gp, &gs, 2, 3, 2, 4).download_to_f32();
+            assert_eq!(&cat[0..12], &pre[0..12]);
+            assert_eq!(&cat[12..20], &suf[0..8]);
+            assert_eq!(&cat[20..32], &pre[12..24]);
+            assert_eq!(&cat[32..40], &suf[8..16]);
+        }
+    }
+
+    /// Pure-CPU test (ZERO Metal/GPU calls): verifies `etf_sign_masks_u32` matches
+    /// `klearu_accel::etf::AnalyticEtf` across even (`d=16,64,256`) and odd (`d=8,32,128,512`)
+    /// powers of two, and checks that all new exotic MSL kernels are embedded in `KERNELS_MSL`.
+    #[test]
+    fn pure_cpu_etf_masks_and_msl_exotic_kernels_check() {
+        use klearu_accel::e8::fwht_block_inplace;
+        use klearu_accel::etf::AnalyticEtf;
+
+        for &(dim, num_bases) in &[(16usize, 4usize), (32, 6), (64, 8), (128, 4), (256, 4), (512, 4)] {
+            let etf = AnalyticEtf::new(dim, num_bases);
+            let masks = etf_sign_masks_u32(dim, num_bases);
+            let wpb = dim.div_ceil(32);
+            assert_eq!(masks.len(), num_bases * wpb);
+
+            let x: Vec<f32> = (0..dim).map(|i| ((i as f32 * 0.37).sin()) * 1.5).collect();
+            let mut want = vec![0.0f32; num_bases * dim];
+            etf.analysis(&x, &mut want);
+
+            let scale = 1.0f32 / (num_bases as f32).sqrt();
+            let mut got = vec![0.0f32; num_bases * dim];
+            for m in 0..num_bases {
+                let dst = &mut got[m * dim..(m + 1) * dim];
+                for i in 0..dim {
+                    let bit = (masks[m * wpb + (i >> 5)] >> (i & 31)) & 1;
+                    dst[i] = x[i] * if bit != 0 { -scale } else { scale };
+                }
+                fwht_block_inplace(dst, dim);
+            }
+
+            let max_diff = want
+                .iter()
+                .zip(got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "etf_sign_masks_u32 diverged from AnalyticEtf at dim={dim}, bases={num_bases}: {max_diff}"
+            );
+        }
+
+        for kernel_name in [
+            "kernel void fwht_block_bf16(",
+            "kernel void gemv_leech_bf16(",
+            "kernel void sgemm_leech_bf16(",
+            "kernel void etf_apply_signs_bf16(",
+            "kernel void etf_topk_silu_affine_bf16(",
+            "kernel void ldr_fft_apply_bf16(",
+            "kernel void symplectic_bias_act_bf16(",
+            "kernel void tropical_matmul_nt_f32(",
+            "kernel void tropical_matmul_nt_i8(",
+            "kernel void tropical_lift_bf16_to_f32(",
+            "kernel void amg_restrict_2d_f32(",
+            "kernel void amg_prolong_add_2d_f32(",
+            "kernel void amg_jacobi_smooth_2d_f32(",
+            "kernel void gather_rows_bf16(",
+            "kernel void row_exp_shift_bf16(",
+            "kernel void fmm_far_accumulate_bf16(",
+        ] {
+            assert!(
+                KERNELS_MSL.contains(kernel_name),
+                "missing MSL kernel: {kernel_name}"
+            );
+        }
+        assert!(KERNELS_MSL.contains("threadgroup float smem[512];"));
     }
 }

@@ -1,9 +1,11 @@
 //! Weight loading from SD checkpoint files (Diffusers safetensors format).
 
 pub mod flux_checkpoint;
+pub mod gguf;
 pub mod inventory;
 pub mod load_helpers;
 pub mod loader;
+pub mod quant;
 pub mod single_file;
 
 pub use flux_checkpoint::{

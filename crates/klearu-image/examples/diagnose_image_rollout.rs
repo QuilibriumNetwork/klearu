@@ -55,7 +55,7 @@ fn main() -> Result<(),Box<dyn std::error::Error+Send+Sync>> {
         let mut completions=Vec::new();
         for length in [0,n/4,n/2,3*n/4] {
             for (mode,k,temp,p) in [("greedy",1,1.0,0.0),("standard",64,0.9,0.95),("wide",0,1.0,0.95)] {
-                let cfg=SampleConfig{top_k:k,temperature:temp,top_p:p,seed:0};
+                let cfg=SampleConfig{top_k:k,temperature:temp,top_p:p,cfg_scale:1.0,seed:0};
                 let tokens=sample_image_tokens_from_prefix(&model,&text,&batch.targets[..length],&cfg)?;
                 assert_eq!(&tokens[..length],&batch.targets[..length]);
                 completions.push(serde_json::json!({"mode":mode,"prefix_tokens":length,"image_tokens":tokens}));

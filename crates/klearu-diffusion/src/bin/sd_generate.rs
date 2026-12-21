@@ -440,6 +440,17 @@ fn main() -> ExitCode {
     let mut motion_adapter_path: Option<PathBuf> = None;
     let mut num_frames: usize = 16;
     let mut fps: usize = 8;
+    // Compression, exotic attention, and acceleration flags (mapped to runtime
+    // env vars before model loading so every component picks them up).
+    let mut weight_quant: Option<String> = None;
+    let mut wy_rank: Option<String> = None;
+    let mut text_leech: Option<String> = None;
+    let mut text_e8: Option<String> = None;
+    let mut exotic_attn: Option<String> = None;
+    let mut amg_denoise: Option<String> = None;
+    let mut deepcache: Option<String> = None;
+    let mut tome: Option<String> = None;
+    let mut toca_keep: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -473,6 +484,15 @@ fn main() -> ExitCode {
             "--motion-adapter" => { i += 1; motion_adapter_path = Some(PathBuf::from(&args[i])); }
             "--num-frames" => { i += 1; num_frames = args[i].parse().expect("usize"); }
             "--fps" => { i += 1; fps = args[i].parse().expect("usize"); }
+            "--weight-quant" => { i += 1; weight_quant = Some(args[i].clone()); }
+            "--wy-rank" => { i += 1; wy_rank = Some(args[i].clone()); }
+            "--text-leech" => { i += 1; text_leech = Some(args[i].clone()); }
+            "--text-e8" => { i += 1; text_e8 = Some(args[i].clone()); }
+            "--exotic-attn" => { i += 1; exotic_attn = Some(args[i].clone()); }
+            "--amg-denoise" => { i += 1; amg_denoise = Some(args[i].clone()); }
+            "--deepcache" => { i += 1; deepcache = Some(args[i].clone()); }
+            "--tome" => { i += 1; tome = Some(args[i].clone()); }
+            "--toca-keep" => { i += 1; toca_keep = Some(args[i].clone()); }
             "--help" | "-h" => {
                 eprintln!("usage:");
                 eprintln!("  sd_generate --checkpoint DIR --prompt \"...\" --out OUT.png");
@@ -483,6 +503,18 @@ fn main() -> ExitCode {
                 eprintln!("    [--variant sd15|sdxl] [--tokenizer-2 tokenizer_2.json]");
                 eprintln!("    [--negative-prompt \"...\"] [--cfg-scale 7.5] [--steps] [--seed]");
                 eprintln!("    [--gpu-residence  (experimental: full GPU residence path)]");
+                eprintln!();
+                eprintln!("Quantization / Exotic Attention / Acceleration:");
+                eprintln!("  --weight-quant SPEC     Weight quantization (bf16|q8|q4|svdq4[:r]|e8|svde8[:r]|");
+                eprintln!("                          leech1.5|leech2.5|svdleech1.5[:r]|svdleech2.5[:r]).");
+                eprintln!("  --wy-rank K             Compact WY Householder outlier-alignment rank K.");
+                eprintln!("  --text-leech 1.5|2.5    Quantize text encoders with Leech lattice (1.5 or 2.5 bpw).");
+                eprintln!("  --text-e8 2|3           Quantize text encoders with E8 lattice (2 or 3 bpw).");
+                eprintln!("  --exotic-attn SPEC      Sub-quadratic self-attention (none|maxvol[:r]|fmm[:leaf]|hss).");
+                eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>]).");
+                eprintln!("  --deepcache N           DeepCache skip-branch cache interval (N >= 2).");
+                eprintln!("  --tome RATIO            ToMeSD 2D-strided token merging ratio in (0, 0.75].");
+                eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95].");
                 eprintln!();
                 eprintln!("REPL + batch:");
                 eprintln!("  --repl                  Interactive: read prompts from stdin until EOF/`exit`.");
@@ -533,6 +565,31 @@ fn main() -> ExitCode {
     let initial_out_path = out_path.unwrap_or_else(|| PathBuf::from("img.png"));
     let negative_prompt = negative_prompt.unwrap_or_default();
 
+    // Apply CLI optimization/quantization env vars before loading models.
+    if let Some(ref v) = weight_quant { std::env::set_var("KLEARU_WEIGHT_QUANT", v); }
+    if let Some(ref v) = wy_rank {
+        std::env::set_var("KLEARU_WEIGHT_QUANT_WY", v);
+        std::env::set_var("KLEARU_TEXT_ENCODER_WY", v);
+    }
+    if let Some(ref v) = text_leech { std::env::set_var("KLEARU_TEXT_ENCODER_LEECH", v); }
+    if let Some(ref v) = text_e8 { std::env::set_var("KLEARU_TEXT_ENCODER_E8", v); }
+    if let Some(ref v) = exotic_attn {
+        let lower = v.trim().to_ascii_lowercase();
+        if lower == "hss" {
+            std::env::set_var("KLEARU_HSS_ATTN", "1");
+            std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+        } else if let Some(rest) = lower.strip_prefix("hss:") {
+            std::env::set_var("KLEARU_HSS_ATTN", rest);
+            std::env::set_var("KLEARU_EXOTIC_ATTN", "none");
+        } else {
+            std::env::set_var("KLEARU_EXOTIC_ATTN", v.trim());
+        }
+    }
+    if let Some(ref v) = amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
+    if let Some(ref v) = deepcache { std::env::set_var("KLEARU_SD_DEEPCACHE", v); }
+    if let Some(ref v) = tome { std::env::set_var("KLEARU_TOME_RATIO", v); }
+    if let Some(ref v) = toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+
     // Load reference tensors for diffusers comparison, if --ref given. When
     // present we override our noise with the reference's so inputs match.
     let reference: Option<RefTensors> = match ref_path {
@@ -577,10 +634,10 @@ fn main() -> ExitCode {
         variant,
         cfg,
         weight_src: weight_src_,
-        mut text_l,
-        mut dual,
-        mut unet,
-        mut vae,
+        text_l,
+        dual,
+        unet,
+        vae,
         controlnet,
         tok_l,
         tok_g,
@@ -858,64 +915,10 @@ fn main() -> ExitCode {
                   x.len());
     }
 
-    // Encode the conditional (positive) prompt via chunked forward.
-    // For ≤75-content-token prompts this is identical to the old single-
-    // chunk path. For longer prompts the result is a longer sequence
-    // axis ([n_chunks × 77, hidden]) that the UNet cross-attention
-    // consumes natively (no length cap on the attention side).
-    let (mut text_emb, pooled_g) = match variant {
-        SDVariant::Sdxl => {
-            match &dual {
-                Some(d) => match d.forward_chunked(&chunks_l, &chunks_g) {
-                    Ok((emb, p)) => (emb, Some(p)),
-                    Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-                },
-                None => { eprintln!("SDXL detected but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-            }
-        }
-        _ => {
-            // SD 1.5: CLIP-L final hidden (matches the original `forward()`
-            // which calls `forward_layers(ids, None)`).
-            match text_l.forward_chunked(&chunks_l, None) {
-                Ok(emb) => (emb, None),
-                Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-            }
-        }
-    };
-
-    // ===== Per-user CLIP-space steering bias =====
-    // Read once, broadcast-add to every position of the cond embedding.
-    // Uncond stays unbiased on purpose — biasing both makes CFG cancel
-    // the contribution and the user's feedback signal vanishes.
-    if let Some(p) = &cond_bias_path {
-        let cad = cfg.unet.cross_attention_dim;
-        match read_f32_bin(p) {
-            Ok(bias) if bias.len() == cad => {
-                let positions = text_emb.len() / cad;
-                for i in 0..positions {
-                    let row = &mut text_emb[i * cad .. (i + 1) * cad];
-                    for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
-                }
-                eprintln!("[cond-bias] applied {}-d bias to {} positions", cad, positions);
-            }
-            Ok(bias) => {
-                eprintln!("[cond-bias] WARNING: file has {} floats, expected {} (cross_attention_dim) — skipping",
-                          bias.len(), cad);
-            }
-            Err(e) => eprintln!("[cond-bias] WARNING: read {}: {e} — skipping", p.display()),
-        }
-    }
-
-    eprintln!("text encode complete:");
-    stats("  text_emb (cond)", &text_emb);
-    if let Some(p) = &pooled_g { stats("  pooled_g (cond)", p); }
-
-    // Encode the unconditional / negative prompt for classifier-free guidance.
-    // SD/SDXL checkpoints are trained with CFG dropout (10% empty prompt) and
-    // require CFG at inference for coherent samples — without it the output is
-    // essentially noise.
+    // Encode positive (and negative when CFG is active) in a single batched
+    // CLIP pass so model weights are swept once instead of twice.
     let do_cfg = cfg_scale > 1.0 + 1e-6;
-    let (text_emb_uncond, pooled_g_uncond) = if do_cfg {
+    let (mut text_emb, pooled_g, text_emb_uncond, pooled_g_uncond) = if do_cfg {
         // Chunk the negative prompt, then pad to the positive's chunk
         // count so cross-attention sees identical sequence lengths for
         // cond vs uncond (CFG requires matched shapes). Padding chunks
@@ -949,23 +952,60 @@ fn main() -> ExitCode {
         };
 
         match variant {
-            SDVariant::Sdxl => {
-                match &dual {
-                    Some(d) => match d.forward_chunked(&neg_chunks_l, &neg_chunks_g) {
-                        Ok((e, p)) => (Some(e), Some(p)),
-                        Err(e) => { eprintln!("uncond text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-                    },
-                    None => { eprintln!("SDXL but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
-                }
-            }
-            _ => match text_l.forward_chunked(&neg_chunks_l, None) {
-                Ok(emb) => (Some(emb), None),
-                Err(e) => { eprintln!("uncond text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            SDVariant::Sdxl => match &dual {
+                Some(d) => match d.forward_chunked_pair(&chunks_l, &chunks_g, &neg_chunks_l, &neg_chunks_g) {
+                    Ok(((emb, p), (u_emb, u_p))) => (emb, Some(p), Some(u_emb), Some(u_p)),
+                    Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+                },
+                None => { eprintln!("SDXL detected but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            },
+            _ => match text_l.forward_chunked_pair(&chunks_l, &neg_chunks_l, None) {
+                Ok((emb, u_emb)) => (emb, None, Some(u_emb), None),
+                Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
             },
         }
     } else {
-        (None, None)
+        match variant {
+            SDVariant::Sdxl => match &dual {
+                Some(d) => match d.forward_chunked(&chunks_l, &chunks_g) {
+                    Ok((emb, p)) => (emb, Some(p), None, None),
+                    Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+                },
+                None => { eprintln!("SDXL detected but no dual encoder"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            },
+            _ => match text_l.forward_chunked(&chunks_l, None) {
+                Ok(emb) => (emb, None, None, None),
+                Err(e) => { eprintln!("text encode: {e}"); if repl { continue 'main; } break 'main ExitCode::FAILURE; }
+            },
+        }
     };
+
+    // ===== Per-user CLIP-space steering bias =====
+    // Read once, broadcast-add to every position of the cond embedding.
+    // Uncond stays unbiased on purpose — biasing both makes CFG cancel
+    // the contribution and the user's feedback signal vanishes.
+    if let Some(p) = &cond_bias_path {
+        let cad = cfg.unet.cross_attention_dim;
+        match read_f32_bin(p) {
+            Ok(bias) if bias.len() == cad => {
+                let positions = text_emb.len() / cad;
+                for i in 0..positions {
+                    let row = &mut text_emb[i * cad .. (i + 1) * cad];
+                    for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
+                }
+                eprintln!("[cond-bias] applied {}-d bias to {} positions", cad, positions);
+            }
+            Ok(bias) => {
+                eprintln!("[cond-bias] WARNING: file has {} floats, expected {} (cross_attention_dim) — skipping",
+                          bias.len(), cad);
+            }
+            Err(e) => eprintln!("[cond-bias] WARNING: read {}: {e} — skipping", p.display()),
+        }
+    }
+
+    eprintln!("text encode complete:");
+    stats("  text_emb (cond)", &text_emb);
+    if let Some(p) = &pooled_g { stats("  pooled_g (cond)", p); }
 
     if let Some(uemb) = &text_emb_uncond {
         stats("  text_emb (uncond)", uemb);
@@ -1089,7 +1129,7 @@ fn main() -> ExitCode {
             let force_cpu_encode = std::env::var_os("KLEARU_FORCE_CPU_VAE_ENCODE").is_some();
             let try_gpu = {
                 #[cfg(feature = "metal")] { gpu_residence && !force_cpu_encode }
-                #[cfg(not(feature = "metal"))] { false }
+                #[cfg(not(feature = "metal"))] { let _ = force_cpu_encode; false }
             };
             let unscaled = if try_gpu {
                 #[cfg(feature = "metal")]
@@ -1279,20 +1319,27 @@ fn main() -> ExitCode {
     };
 
     // Precompute cross-attention K, V from the (now possibly batched) text
-    // embedding. The cache holds K, V for [n_batch × text_seq × inner].
+    // embedding. On GPU residence (unless KLEARU_DISABLE_GPU_TRANSFORMER falls
+    // back to CPU), skip the redundant CPU precompute.
     eprintln!("precomputing cross-attention K, V from text embedding ({} cross-attn blocks, n_batch={n_batch})...",
         count_cross_attn_blocks(&unet));
-    unet.precompute_text_kv(&text_emb_run, text_seq_cond);
     #[cfg(feature = "metal")]
     if gpu_residence {
-        // Also populate the GPU-resident cache. forward_gpu reads from this
-        // (skipping K, V matmul on every step) — ~3500 matmuls saved per
-        // inference for SDXL. Done in addition to the CPU cache so both
-        // forward_gpu and forward_sdxl share the same precompute call.
         unet.precompute_text_kv_gpu(&text_emb_run, text_seq_cond);
         eprintln!("  ✓ GPU KV cache populated");
+        if std::env::var_os("KLEARU_DISABLE_GPU_TRANSFORMER").is_some() {
+            unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+            eprintln!("  ✓ CPU KV cache populated");
+        }
+    } else {
+        unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+        eprintln!("  ✓ KV cache populated");
     }
-    eprintln!("  ✓ KV cache populated");
+    #[cfg(not(feature = "metal"))]
+    {
+        unet.precompute_text_kv(&text_emb_run, text_seq_cond);
+        eprintln!("  ✓ KV cache populated");
+    }
 
     let single_latent_floats = latent_c * latent_h * latent_w;
     let single_unet_input_floats = unet_in_c * latent_h * latent_w;
@@ -1306,6 +1353,7 @@ fn main() -> ExitCode {
     // — always start from pure noise, full step count). The `start_step`
     // skip is only for the naive img2img blending path.
     let effective_start_step = if native_inpaint { 0 } else { start_step };
+    let amg_cfg = klearu_diffusion::exotic_attn::AmgDenoiseConfig::from_env();
 
     for (step_idx, &t) in scheduler.timesteps().to_vec().iter().enumerate() {
         // Inpainting / img2img: skip the high-noise steps (sigma > start σ).
@@ -1330,7 +1378,7 @@ fn main() -> ExitCode {
             // sub-tensors in order.
             let masked = masked_init_latent.as_ref().unwrap();
             let mask_l = mask_lat_for_unet.as_ref().unwrap();
-            let mut push_one = |latent_input: &mut Vec<f32>| {
+            let push_one = |latent_input: &mut Vec<f32>| {
                 latent_input.extend_from_slice(&latent);          // 4 ch
                 latent_input.extend_from_slice(masked);            // 4 ch
                 latent_input.extend_from_slice(&mask_l[..lat_pixel]); // 1 ch
@@ -1514,6 +1562,19 @@ fn main() -> ExitCode {
         }
 
         latent = scheduler.step(&eps, step_idx, &latent);
+
+        if let Some(ref amg) = amg_cfg {
+            if step_idx + 1 < total_steps || total_steps <= 1 {
+                klearu_diffusion::pipeline::apply_amg_denoise_chw(
+                    &mut latent,
+                    latent_c,
+                    latent_h,
+                    latent_w,
+                    amg,
+                    gpu_residence,
+                );
+            }
+        }
 
         // ===== Inpainting / img2img per-step blend =====
         // Native-inpaint UNets handle mask via the 9-channel input; no

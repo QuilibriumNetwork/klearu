@@ -41,7 +41,9 @@ pub fn load_convnext_model(model_dir: &Path, config: ConvNextConfig) -> Result<C
         }
     }
 
-    Ok(model)
+    Err(VisionError::WeightLoad(
+        "load_convnext_model is incomplete: stage block & downsample weights are not yet mapped; refusing to return a zero-initialized backbone".into(),
+    ))
 }
 
 fn load_convnext_weight(

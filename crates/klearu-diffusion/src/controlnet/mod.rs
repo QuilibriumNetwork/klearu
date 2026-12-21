@@ -499,18 +499,19 @@ impl ControlNet2DModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
+        // Upload both inputs BEFORE begin_batch() so upload's flush() doesn't
+        // immediately close the batch.
+        let lat_gpu = GpuTensor::upload_f32_as_f16(
+            vec![n, cfg.in_channels, h, w], latent);
+        let img_gpu = GpuTensor::upload_f32_as_f16(
+            vec![n, self.config.conditioning_channels, image_h, image_w], image);
+
         // Open a single command batch for the whole ControlNet pass.
         begin_batch();
 
-        // Upload latent and run conv_in.
-        let lat_gpu = GpuTensor::upload_f32_as_f16(
-            vec![n, cfg.in_channels, h, w], latent);
         let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&lat_gpu, n, h, w);
         drop(lat_gpu);
 
-        // Upload control image, run cond_embedding, add to x.
-        let img_gpu = GpuTensor::upload_f32_as_f16(
-            vec![n, self.config.conditioning_channels, image_h, image_w], image);
         let (cond, ch, cw) = self.cond_embedding.forward_gpu(
             &img_gpu, n, image_h, image_w);
         drop(img_gpu);

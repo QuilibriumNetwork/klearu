@@ -37,10 +37,34 @@ pub use text_time_embedding::TextTimeEmbedding;
 pub use time_embedding::{TimeEmbedding, sinusoidal_embedding};
 pub use transformer_2d::{BasicTransformerBlock, FeedForwardGeGLU, Transformer2DModel};
 
+#[cfg(feature = "metal")]
+use std::sync::OnceLock;
+
 use crate::config::{AttentionHeadDim, UNetConfig};
 use crate::error::{DiffusionError, Result};
 use crate::layers::{Conv2d, GroupNorm, silu_inplace};
 use crate::weight::{ComponentTensors, load_conv2d, load_group_norm};
+
+#[cfg(feature = "metal")]
+#[inline]
+fn unet_trace() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_UNET_TRACE").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+fn unet_timing() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_TIMING").is_some())
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+fn disable_fused_norms() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some())
+}
 
 pub struct UNet2DConditionModel {
     pub config: UNetConfig,
@@ -52,6 +76,13 @@ pub struct UNet2DConditionModel {
     pub up_blocks: Vec<UpBlock2D>,
     pub conv_norm_out: GroupNorm,
     pub conv_out: Conv2d,
+    /// Cached GPU copy of `text_embedding` keyed by `(content_hash, shape)`.
+    /// Uploaded once per prompt and reused across all denoising steps and all
+    /// Transformer2DModels without touching the global weight cache or flushing.
+    #[cfg(feature = "metal")]
+    cached_text_emb_gpu: std::cell::RefCell<Option<(u64, Vec<usize>, metal::Buffer)>>,
+    /// Opt-in DeepCache + TaylorSeer skip-branch feature cache (`KLEARU_SD_DEEPCACHE=<interval>`).
+    deepcache: std::cell::RefCell<Option<crate::temporal_cache::DeepCacheState>>,
 }
 
 /// SDXL conditioning ids: original / target / crop dimensions.
@@ -231,7 +262,213 @@ impl UNet2DConditionModel {
             conv_norm_out: GroupNorm::new(groups, bottom_c, eps),
             conv_out: Conv2d::new(bottom_c, config.out_channels, 3, 1, 1, true),
             config,
+            #[cfg(feature = "metal")]
+            cached_text_emb_gpu: std::cell::RefCell::new(None),
+            deepcache: std::cell::RefCell::new(crate::temporal_cache::DeepCacheState::from_env()),
         }
+    }
+
+    /// Enable or disable DeepCache skip-branch caching with optional TaylorSeer extrapolation.
+    pub fn set_deepcache_config(&self, cfg: Option<crate::temporal_cache::DeepCacheConfig>) {
+        *self.deepcache.borrow_mut() = cfg.map(crate::temporal_cache::DeepCacheState::new);
+    }
+
+    /// Reset DeepCache step history between independent generations.
+    pub fn reset_deepcache(&self) {
+        if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+            dc.reset();
+        }
+    }
+
+    /// Return `(hits, total)` DeepCache step statistics if enabled.
+    pub fn deepcache_stats(&self) -> Option<(usize, usize)> {
+        self.deepcache.borrow().as_ref().map(|dc| (dc.hits, dc.total))
+    }
+
+    /// Factorize heavy `3×3` ResNet / downsample / upsample convolutions across
+    /// the UNet using Tucker-2 decomposition (`rank_ratio` e.g. `0.5`). Returns
+    /// the number of convolutions factorized.
+    pub fn factorize_convs_tucker2(&mut self, rank_ratio: f32) -> usize {
+        let mut count = 0usize;
+        let factor_resnet = |r: &mut ResnetBlock2D| -> usize {
+            usize::from(r.conv1.factorize_tucker2(rank_ratio, None))
+                + usize::from(r.conv2.factorize_tucker2(rank_ratio, None))
+        };
+        for db in &mut self.down_blocks {
+            for r in &mut db.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut ds) = db.downsample {
+                if ds.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count += factor_resnet(&mut self.mid_block.resnet_1);
+        count += factor_resnet(&mut self.mid_block.resnet_2);
+        for ub in &mut self.up_blocks {
+            for r in &mut ub.resnets {
+                count += factor_resnet(r);
+            }
+            if let Some(ref mut up) = ub.upsample {
+                if up.conv.factorize_tucker2(rank_ratio, None) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Shared CPU U-Net trunk (`conv_in -> down -> mid -> up -> norm/conv_out`)
+    /// with transparent DeepCache + TaylorSeer skip-branch acceleration.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_body_cpu(
+        &self,
+        latent: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        time_emb: &[f32],
+        text_embedding: &[f32],
+        text_seq: usize,
+        down_residuals: Option<&[Vec<f32>]>,
+        mid_residual: Option<&[f32]>,
+    ) -> Result<Vec<f32>> {
+        let mut x = Vec::new();
+        let (mut h_cur, mut w_cur) = self.conv_in.forward(latent, n, h, w, &mut x);
+
+        let n_blocks = self.down_blocks.len();
+        let has_cn = down_residuals.is_some() || mid_residual.is_some();
+        let dc_plan = if n_blocks >= 2 {
+            let mut dc_ref = self.deepcache.borrow_mut();
+            dc_ref.as_mut().map(|dc| {
+                let branch = dc.config.clamped_branch(n_blocks);
+                let cache_up_idx = n_blocks - 2 - branch;
+                let h_b = h_cur >> branch;
+                let w_b = w_cur >> branch;
+                let expected = n * self.up_blocks[cache_up_idx].channels_out * h_b * w_b;
+                let skip = dc.should_skip(false, has_cn, expected, false);
+                (branch, cache_up_idx, skip)
+            })
+        } else {
+            None
+        };
+
+        let mut all_skips: Vec<Vec<f32>> = Vec::new();
+        let mut all_skip_channels: Vec<usize> = Vec::new();
+        let conv_in_channels = x.len() / (n * h_cur * w_cur).max(1);
+        all_skip_channels.push(conv_in_channels);
+        all_skips.push(x.clone());
+
+        if let Some((branch, cache_up_idx, true)) = dc_plan {
+            // DeepCache HIT: run only shallow down_blocks[0..=branch] (skipping down[branch].downsample),
+            // extrapolate cached trunk output of up[cache_up_idx], then run shallow up_blocks[cache_up_idx+1..].
+            for db in &self.down_blocks[..branch] {
+                let (out, skips, skip_chans, hn, wn) =
+                    db.forward(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn;
+                w_cur = wn;
+            }
+            let (_out, skips, skip_chans, hn, wn) = self.down_blocks[branch]
+                .forward_no_downsample(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+            for (s, cc) in skips.into_iter().zip(skip_chans) {
+                all_skip_channels.push(cc);
+                all_skips.push(s);
+            }
+            h_cur = hn;
+            w_cur = wn;
+            x = self
+                .deepcache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .extrapolate_cpu();
+            for ub in &self.up_blocks[(cache_up_idx + 1)..] {
+                let (out, hn, wn) = ub.forward(
+                    &x,
+                    n,
+                    h_cur,
+                    w_cur,
+                    &mut all_skips,
+                    &mut all_skip_channels,
+                    time_emb,
+                    text_embedding,
+                    text_seq,
+                );
+                x = out;
+                h_cur = hn;
+                w_cur = wn;
+            }
+        } else {
+            for db in &self.down_blocks {
+                let (out, skips, skip_chans, hn, wn) =
+                    db.forward(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn;
+                w_cur = wn;
+            }
+
+            if let Some(res) = down_residuals {
+                inject_residuals_cpu(&mut all_skips, res)?;
+            }
+
+            x = self
+                .mid_block
+                .forward(&x, n, h_cur, w_cur, time_emb, text_embedding, text_seq);
+            if let Some(mr) = mid_residual {
+                if mr.len() != x.len() {
+                    return Err(DiffusionError::ShapeMismatch {
+                        expected: format!("mid residual len {}", x.len()),
+                        got: format!("{}", mr.len()),
+                    });
+                }
+                for (a, b) in x.iter_mut().zip(mr.iter()) {
+                    *a += b;
+                }
+            }
+
+            let cache_store_idx = if !has_cn {
+                dc_plan.map(|(_, idx, _)| idx)
+            } else {
+                None
+            };
+            for (ub_idx, ub) in self.up_blocks.iter().enumerate() {
+                let (out, hn, wn) = ub.forward(
+                    &x,
+                    n,
+                    h_cur,
+                    w_cur,
+                    &mut all_skips,
+                    &mut all_skip_channels,
+                    time_emb,
+                    text_embedding,
+                    text_seq,
+                );
+                x = out;
+                h_cur = hn;
+                w_cur = wn;
+                if cache_store_idx == Some(ub_idx) {
+                    if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+                        dc.store_cpu(x.clone());
+                    }
+                }
+            }
+        }
+
+        self.conv_norm_out.forward_inplace(&mut x, n, h_cur, w_cur);
+        silu_inplace(&mut x);
+        let mut out = Vec::new();
+        self.conv_out.forward(&x, n, h_cur, w_cur, &mut out);
+        Ok(out)
     }
 
     /// Forward pass for SD 1.5 / 2.x.
@@ -275,55 +512,17 @@ impl UNet2DConditionModel {
         }
 
         // conv_in
-        let mut x = Vec::new();
-        let (mut h_cur, mut w_cur) = self.conv_in.forward(latent, n, h, w, &mut x);
-
-        // Down path: collect skips. The first skip is conv_in's output
-        // (Diffusers convention) — the up-path's last resnet consumes it.
-        let mut all_skips: Vec<Vec<f32>> = Vec::new();
-        let mut all_skip_channels: Vec<usize> = Vec::new();
-        let conv_in_channels = x.len() / (n * h_cur * w_cur).max(1);
-        all_skip_channels.push(conv_in_channels);
-        all_skips.push(x.clone());
-        for db in &self.down_blocks {
-            let (out, skips, skip_chans, hn, wn) = db.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-            x = out;
-            for (s, cc) in skips.into_iter().zip(skip_chans) {
-                all_skip_channels.push(cc);
-                all_skips.push(s);
-            }
-            h_cur = hn; w_cur = wn;
-        }
-
-        // ControlNet residual injection: add to each skip and to mid.
-        if let Some(res) = down_residuals {
-            inject_residuals_cpu(&mut all_skips, res)?;
-        }
-
-        // Mid.
-        x = self.mid_block.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-        if let Some(mr) = mid_residual {
-            if mr.len() != x.len() {
-                return Err(DiffusionError::ShapeMismatch {
-                    expected: format!("mid residual len {}", x.len()),
-                    got: format!("{}", mr.len()),
-                });
-            }
-            for (a, b) in x.iter_mut().zip(mr.iter()) { *a += b; }
-        }
-
-        // Up path.
-        for ub in &self.up_blocks {
-            let (out, hn, wn) = ub.forward(&x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels, &time_emb, text_embedding, text_seq);
-            x = out; h_cur = hn; w_cur = wn;
-        }
-
-        // conv_norm_out + SiLU + conv_out
-        self.conv_norm_out.forward_inplace(&mut x, n, h_cur, w_cur);
-        silu_inplace(&mut x);
-        let mut out = Vec::new();
-        self.conv_out.forward(&x, n, h_cur, w_cur, &mut out);
-        Ok(out)
+        self.forward_body_cpu(
+            latent,
+            n,
+            h,
+            w,
+            &time_emb,
+            text_embedding,
+            text_seq,
+            down_residuals,
+            mid_residual,
+        )
     }
 
     /// Forward pass for SDXL: takes the additional conditioning (pooled
@@ -389,50 +588,17 @@ impl UNet2DConditionModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
-        let mut x = Vec::new();
-        let (mut h_cur, mut w_cur) = self.conv_in.forward(latent, n, h, w, &mut x);
-
-        let mut all_skips: Vec<Vec<f32>> = Vec::new();
-        let mut all_skip_channels: Vec<usize> = Vec::new();
-        // Push conv_in's output as the first skip (Diffusers convention).
-        let conv_in_channels = x.len() / (n * h_cur * w_cur).max(1);
-        all_skip_channels.push(conv_in_channels);
-        all_skips.push(x.clone());
-        for db in &self.down_blocks {
-            let (out, skips, skip_chans, hn, wn) = db.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-            x = out;
-            for (s, cc) in skips.into_iter().zip(skip_chans) {
-                all_skip_channels.push(cc);
-                all_skips.push(s);
-            }
-            h_cur = hn; w_cur = wn;
-        }
-
-        if let Some(res) = down_residuals {
-            inject_residuals_cpu(&mut all_skips, res)?;
-        }
-
-        x = self.mid_block.forward(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-        if let Some(mr) = mid_residual {
-            if mr.len() != x.len() {
-                return Err(DiffusionError::ShapeMismatch {
-                    expected: format!("mid residual len {}", x.len()),
-                    got: format!("{}", mr.len()),
-                });
-            }
-            for (a, b) in x.iter_mut().zip(mr.iter()) { *a += b; }
-        }
-
-        for ub in &self.up_blocks {
-            let (out, hn, wn) = ub.forward(&x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels, &time_emb, text_embedding, text_seq);
-            x = out; h_cur = hn; w_cur = wn;
-        }
-
-        self.conv_norm_out.forward_inplace(&mut x, n, h_cur, w_cur);
-        silu_inplace(&mut x);
-        let mut out = Vec::new();
-        self.conv_out.forward(&x, n, h_cur, w_cur, &mut out);
-        Ok(out)
+        self.forward_body_cpu(
+            latent,
+            n,
+            h,
+            w,
+            &time_emb,
+            text_embedding,
+            text_seq,
+            down_residuals,
+            mid_residual,
+        )
     }
 
     /// GPU-resident SD 1.5 / 2.x forward. Single CPU→GPU upload at the top,
@@ -464,8 +630,24 @@ impl UNet2DConditionModel {
         mid_residual: Option<&crate::metal_backend::GpuTensor>,
         residual_scale: f32,
     ) -> Result<Vec<f32>> {
+        objc2::rc::autoreleasepool(|_| {
+            self.forward_gpu_with_controlnet_inner(
+                latent, timestep, text_embedding, down_residuals, mid_residual, residual_scale,
+            )
+        })
+    }
+
+    #[cfg(feature = "metal")]
+    fn forward_gpu_with_controlnet_inner(
+        &self,
+        latent: &[f32],
+        timestep: f32,
+        text_embedding: &[f32],
+        down_residuals: Option<&[crate::metal_backend::GpuTensor]>,
+        mid_residual: Option<&crate::metal_backend::GpuTensor>,
+        residual_scale: f32,
+    ) -> Result<Vec<f32>> {
         use crate::metal_backend::*;
-        begin_batch();
         let h = self.config.sample_size;
         let w = self.config.sample_size;
         let n = (latent.len() / (self.config.in_channels * h * w)).max(1);
@@ -478,11 +660,20 @@ impl UNet2DConditionModel {
             for _ in 0..n { time_emb.extend_from_slice(&single); }
         }
 
-        // Upload latent: f32 → fp16 GPU buffer.
+        // Pre-apply SiLU and upload time_emb ONCE per step (shared by all ResNet blocks),
+        // and reuse/upload text_embedding ONCE per prompt before begin_batch().
+        let time_dim = time_emb.len() / n.max(1);
+        silu_inplace(&mut time_emb);
+        let time_emb_silu_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![n, time_dim], &time_emb);
+        let text_emb_key = crate::layers::attention::cross_kv_cache_key(text_embedding, n, text_seq);
+        let text_emb_gpu = self.get_or_upload_text_emb_gpu(text_embedding, n, text_seq, text_emb_key);
+
+        // Upload latent BEFORE begin_batch() so upload's flush() doesn't close the batch.
         let x_in = GpuTensor::upload_f32_as_f16(
             vec![n, self.config.in_channels, h, w], latent);
+        begin_batch();
 
-        let trace = std::env::var_os("KLEARU_UNET_TRACE").is_some();
+        let trace = unet_trace();
         let trace_stat = |name: &str, x: &GpuTensor| {
             if trace {
                 let f32 = x.download_to_f32();
@@ -506,52 +697,114 @@ impl UNet2DConditionModel {
         trace_stat("after conv_in", &x);
 
         // Down path. First skip is conv_in's output (Diffusers convention).
+        let n_blocks = self.down_blocks.len();
+        let has_cn = down_residuals.is_some() || mid_residual.is_some();
+        let dc_plan = if n_blocks >= 2 {
+            let mut dc_ref = self.deepcache.borrow_mut();
+            dc_ref.as_mut().map(|dc| {
+                let branch = dc.config.clamped_branch(n_blocks);
+                let cache_up_idx = n_blocks - 2 - branch;
+                let expected =
+                    n * self.up_blocks[cache_up_idx].channels_out * (h_cur >> branch) * (w_cur >> branch);
+                let skip = dc.should_skip(false, has_cn, expected, true);
+                (branch, cache_up_idx, skip)
+            })
+        } else {
+            None
+        };
+
         let mut all_skips: Vec<GpuTensor> = Vec::new();
         let mut all_skip_channels: Vec<usize> = Vec::new();
         let conv_in_channels = x.shape[1];
         all_skip_channels.push(conv_in_channels);
         all_skips.push(x.clone_data());
-        for (db_idx, db) in self.down_blocks.iter().enumerate() {
-            let (out, skips, skip_chans, hn, wn) =
-                db.forward_gpu(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-            x = out;
+        if let Some((branch, cache_up_idx, true)) = dc_plan {
+            for (db_idx, db) in self.down_blocks[..branch].iter().enumerate() {
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                trace_stat(&format!("after down_block[{db_idx}]"), &x);
+            }
+            let (_out, skips, skip_chans, hn, wn) = down_block_forward_gpu_no_downsample(
+                &self.down_blocks[branch], x, n, h_cur, w_cur,
+                &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+            );
             for (s, cc) in skips.into_iter().zip(skip_chans) {
                 all_skip_channels.push(cc);
                 all_skips.push(s);
             }
             h_cur = hn; w_cur = wn;
-            trace_stat(&format!("after down_block[{db_idx}]"), &x);
-        }
-
-        if let Some(res) = down_residuals {
-            inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
-        }
-
-        // Mid.
-        x = self.mid_block.forward_gpu(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-        if let Some(mr) = mid_residual {
-            if (residual_scale - 1.0).abs() < 1e-6 {
-                eadd_f16_gpu(&mut x, mr);
-            } else {
-                eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+            x = self.deepcache.borrow().as_ref().unwrap().extrapolate_gpu();
+            for (offset, ub) in self.up_blocks[(cache_up_idx + 1)..].iter().enumerate() {
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                trace_stat(&format!("after up_block[{}] (deepcache)", cache_up_idx + 1 + offset), &x);
             }
-        }
-        trace_stat("after mid_block", &x);
+        } else {
+            for (db_idx, db) in self.down_blocks.iter().enumerate() {
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                trace_stat(&format!("after down_block[{db_idx}]"), &x);
+            }
 
-        // Up path.
-        for (ub_idx, ub) in self.up_blocks.iter().enumerate() {
-            let (out, hn, wn) = ub.forward_gpu(
-                &x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
-                &time_emb, text_embedding, text_seq);
-            x = out; h_cur = hn; w_cur = wn;
-            trace_stat(&format!("after up_block[{ub_idx}]"), &x);
+            if let Some(res) = down_residuals {
+                inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
+            }
+
+            // Mid.
+            x = mid_block_forward_gpu(
+                &self.mid_block, &x, n, h_cur, w_cur,
+                &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+            );
+            if let Some(mr) = mid_residual {
+                if (residual_scale - 1.0).abs() < 1e-6 {
+                    eadd_f16_gpu(&mut x, mr);
+                } else {
+                    eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+                }
+            }
+            trace_stat("after mid_block", &x);
+
+            let cache_store_idx = if !has_cn { dc_plan.map(|(_, idx, _)| idx) } else { None };
+            // Up path.
+            for (ub_idx, ub) in self.up_blocks.iter().enumerate() {
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                if cache_store_idx == Some(ub_idx) {
+                    if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+                        dc.store_gpu(x.clone_data());
+                    }
+                }
+                trace_stat(&format!("after up_block[{ub_idx}]"), &x);
+            }
         }
 
         // conv_norm_out + SiLU + conv_out, GPU-resident.
         let no_g = weight_f16_buffer(&self.conv_norm_out.gamma);
         let no_b = weight_f16_buffer(&self.conv_norm_out.beta);
         let c_now = x.shape[1];
-        if std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some() {
+        if disable_fused_norms() {
             groupnorm_f16_gpu(&mut x, &no_g, &no_b,
                               n, c_now, h_cur, w_cur,
                               self.conv_norm_out.num_groups, self.conv_norm_out.eps);
@@ -588,6 +841,7 @@ impl UNet2DConditionModel {
     /// Same as `forward_sdxl_gpu` but with optional ControlNet residuals.
     /// See `forward_gpu_with_controlnet` for `residual_scale` semantics.
     #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_sdxl_gpu_with_controlnet(
         &self,
         latent: &[f32],
@@ -599,8 +853,34 @@ impl UNet2DConditionModel {
         mid_residual: Option<&crate::metal_backend::GpuTensor>,
         residual_scale: f32,
     ) -> Result<Vec<f32>> {
+        objc2::rc::autoreleasepool(|_| {
+            self.forward_sdxl_gpu_with_controlnet_inner(
+                latent,
+                timestep,
+                text_embedding,
+                pooled_text_embedding,
+                additional_cond,
+                down_residuals,
+                mid_residual,
+                residual_scale,
+            )
+        })
+    }
+
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_sdxl_gpu_with_controlnet_inner(
+        &self,
+        latent: &[f32],
+        timestep: f32,
+        text_embedding: &[f32],
+        pooled_text_embedding: &[f32],
+        additional_cond: SDXLAdditionalConditioning,
+        down_residuals: Option<&[crate::metal_backend::GpuTensor]>,
+        mid_residual: Option<&crate::metal_backend::GpuTensor>,
+        residual_scale: f32,
+    ) -> Result<Vec<f32>> {
         use crate::metal_backend::*;
-        begin_batch();
         if !self.config.is_sdxl() {
             return Err(DiffusionError::Unsupported(
                 "forward_sdxl_gpu called on a non-SDXL UNet config".into(),
@@ -614,7 +894,7 @@ impl UNet2DConditionModel {
         // KLEARU_TIMING=1 prints per-section GPU timings. Inserts a
         // `flush()` between sections so the timings are exclusive — total
         // wall time grows because cross-section batching is disabled.
-        let timing = std::env::var_os("KLEARU_TIMING").is_some();
+        let timing = unet_timing();
         let tick = |label: &str, t0: std::time::Instant| {
             if timing {
                 flush();
@@ -641,55 +921,130 @@ impl UNet2DConditionModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
-        // Upload latent.
+        // Pre-apply SiLU and upload time_emb ONCE per step, and reuse/upload
+        // text_embedding ONCE per prompt BEFORE begin_batch().
+        let time_dim = time_emb.len() / n.max(1);
+        silu_inplace(&mut time_emb);
+        let time_emb_silu_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![n, time_dim], &time_emb);
+        let text_emb_key = crate::layers::attention::cross_kv_cache_key(text_embedding, n, text_seq);
+        let text_emb_gpu = self.get_or_upload_text_emb_gpu(text_embedding, n, text_seq, text_emb_key);
+
+        // Upload latent BEFORE begin_batch() so the whole UNet pass stays batched.
         let t = std::time::Instant::now();
         let x_in = GpuTensor::upload_f32_as_f16(
             vec![n, self.config.in_channels, h, w], latent);
+        begin_batch();
         let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&x_in, n, h, w);
         drop(x_in);
         tick("conv_in", t);
 
-        // Down path with conv_in skip.
+        // Down path with conv_in skip (and opt-in DeepCache + TaylorSeer).
+        let n_blocks = self.down_blocks.len();
+        let has_cn = down_residuals.is_some() || mid_residual.is_some();
+        let dc_plan = if n_blocks >= 2 {
+            let mut dc_ref = self.deepcache.borrow_mut();
+            dc_ref.as_mut().map(|dc| {
+                let branch = dc.config.clamped_branch(n_blocks);
+                let cache_up_idx = n_blocks - 2 - branch;
+                let expected =
+                    n * self.up_blocks[cache_up_idx].channels_out * (h_cur >> branch) * (w_cur >> branch);
+                let skip = dc.should_skip(false, has_cn, expected, true);
+                (branch, cache_up_idx, skip)
+            })
+        } else {
+            None
+        };
+
         let mut all_skips: Vec<GpuTensor> = Vec::new();
         let mut all_skip_channels: Vec<usize> = Vec::new();
         let conv_in_channels = x.shape[1];
         all_skip_channels.push(conv_in_channels);
         all_skips.push(x.clone_data());
-        for (i, db) in self.down_blocks.iter().enumerate() {
+        if let Some((branch, cache_up_idx, true)) = dc_plan {
+            for (i, db) in self.down_blocks[..branch].iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                tick(&format!("down_block[{i}] @{h_cur}×{w_cur}"), t);
+            }
             let t = std::time::Instant::now();
-            let (out, skips, skip_chans, hn, wn) =
-                db.forward_gpu(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-            x = out;
+            let (_out, skips, skip_chans, hn, wn) = down_block_forward_gpu_no_downsample(
+                &self.down_blocks[branch], x, n, h_cur, w_cur,
+                &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+            );
             for (s, cc) in skips.into_iter().zip(skip_chans) {
                 all_skip_channels.push(cc);
                 all_skips.push(s);
             }
             h_cur = hn; w_cur = wn;
-            tick(&format!("down_block[{i}] @{h_cur}×{w_cur}"), t);
-        }
-
-        if let Some(res) = down_residuals {
-            inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
-        }
-
-        let t = std::time::Instant::now();
-        x = self.mid_block.forward_gpu(&x, n, h_cur, w_cur, &time_emb, text_embedding, text_seq);
-        if let Some(mr) = mid_residual {
-            if (residual_scale - 1.0).abs() < 1e-6 {
-                eadd_f16_gpu(&mut x, mr);
-            } else {
-                eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+            x = self.deepcache.borrow().as_ref().unwrap().extrapolate_gpu();
+            tick(&format!("deepcache_trunk_skip @{h_cur}×{w_cur}"), t);
+            for (offset, ub) in self.up_blocks[(cache_up_idx + 1)..].iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                tick(&format!("up_block[{}]   @{h_cur}×{w_cur}", cache_up_idx + 1 + offset), t);
             }
-        }
-        tick("mid_block", t);
+        } else {
+            for (i, db) in self.down_blocks.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, skips, skip_chans, hn, wn) = down_block_forward_gpu(
+                    db, x, n, h_cur, w_cur,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out;
+                for (s, cc) in skips.into_iter().zip(skip_chans) {
+                    all_skip_channels.push(cc);
+                    all_skips.push(s);
+                }
+                h_cur = hn; w_cur = wn;
+                tick(&format!("down_block[{i}] @{h_cur}×{w_cur}"), t);
+            }
 
-        for (i, ub) in self.up_blocks.iter().enumerate() {
+            if let Some(res) = down_residuals {
+                inject_residuals_gpu(&mut all_skips, res, residual_scale)?;
+            }
+
             let t = std::time::Instant::now();
-            let (out, hn, wn) = ub.forward_gpu(
-                &x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
-                &time_emb, text_embedding, text_seq);
-            x = out; h_cur = hn; w_cur = wn;
-            tick(&format!("up_block[{i}]   @{h_cur}×{w_cur}"), t);
+            x = mid_block_forward_gpu(
+                &self.mid_block, &x, n, h_cur, w_cur,
+                &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+            );
+            if let Some(mr) = mid_residual {
+                if (residual_scale - 1.0).abs() < 1e-6 {
+                    eadd_f16_gpu(&mut x, mr);
+                } else {
+                    eadd_scaled_f16_gpu(&mut x, mr, residual_scale);
+                }
+            }
+            tick("mid_block", t);
+
+            let cache_store_idx = if !has_cn { dc_plan.map(|(_, idx, _)| idx) } else { None };
+            for (i, ub) in self.up_blocks.iter().enumerate() {
+                let t = std::time::Instant::now();
+                let (out, hn, wn) = up_block_forward_gpu(
+                    ub, x, n, h_cur, w_cur, &mut all_skips, &mut all_skip_channels,
+                    &time_emb_silu_gpu, text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                );
+                x = out; h_cur = hn; w_cur = wn;
+                if cache_store_idx == Some(i) {
+                    if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+                        dc.store_gpu(x.clone_data());
+                    }
+                }
+                tick(&format!("up_block[{i}]   @{h_cur}×{w_cur}"), t);
+            }
         }
 
         // Final norm + activation + conv.
@@ -697,7 +1052,7 @@ impl UNet2DConditionModel {
         let no_g = weight_f16_buffer(&self.conv_norm_out.gamma);
         let no_b = weight_f16_buffer(&self.conv_norm_out.beta);
         let c_now = x.shape[1];
-        if std::env::var_os("KLEARU_DISABLE_FUSED_NORMS").is_some() {
+        if disable_fused_norms() {
             groupnorm_f16_gpu(&mut x, &no_g, &no_b,
                               n, c_now, h_cur, w_cur,
                               self.conv_norm_out.num_groups, self.conv_norm_out.eps);
@@ -711,6 +1066,33 @@ impl UNet2DConditionModel {
         tick("conv_out + norm", t);
 
         Ok(out_gpu.download_to_f32())
+    }
+
+    /// Return a GPU copy of `text_embedding`, uploading at most once per
+    /// distinct `(content_hash, shape)`. Uses a fresh non-pooled Metal buffer
+    /// so it never calls `flush()` and never collides with `F16_CACHE`.
+    #[cfg(feature = "metal")]
+    fn get_or_upload_text_emb_gpu(
+        &self,
+        text_embedding: &[f32],
+        n: usize,
+        text_seq: usize,
+        key: u64,
+    ) -> crate::metal_backend::GpuTensor {
+        use crate::metal_backend::{GpuDtype, GpuTensor};
+        let dim = text_embedding.len() / (n.max(1) * text_seq.max(1));
+        let shape = vec![n, text_seq, dim];
+        {
+            let cache = self.cached_text_emb_gpu.borrow();
+            if let Some((cached_key, cached_shape, buf)) = &*cache {
+                if *cached_key == key && *cached_shape == shape {
+                    return GpuTensor::from_buffer(buf.clone(), shape, GpuDtype::F16);
+                }
+            }
+        }
+        let buf = GpuTensor::upload_f32_as_f16_fresh(shape.clone(), text_embedding).into_buffer();
+        *self.cached_text_emb_gpu.borrow_mut() = Some((key, shape.clone(), buf.clone()));
+        GpuTensor::from_buffer(buf, shape, GpuDtype::F16)
     }
 }
 
@@ -726,6 +1108,10 @@ impl UNet2DConditionModel {
     /// the video forward to avoid stale GPU buffer references across
     /// per-frame dispatches.
     pub fn clear_all_kv_caches(&self) {
+        #[cfg(feature = "metal")]
+        {
+            *self.cached_text_emb_gpu.borrow_mut() = None;
+        }
         let clear = |t2d: &Transformer2DModel| {
             for tb in &t2d.blocks { tb.cross_attn.clear_kv_cache(); }
         };
@@ -774,28 +1160,61 @@ impl UNet2DConditionModel {
     /// ~50-100ms total — negligible vs. the 25-step UNet body.
     #[cfg(feature = "metal")]
     pub fn precompute_text_kv_gpu(&self, text_embedding: &[f32], text_seq: usize) {
+        use rayon::prelude::*;
         let n = (text_embedding.len() / (text_seq * self.config.cross_attention_dim)).max(1);
-        let visit = |t2d: &Transformer2DModel| {
+        let key = crate::layers::attention::cross_kv_cache_key(text_embedding, n, text_seq);
+
+        let mut pending: Vec<&crate::layers::Attention> = Vec::new();
+        let all_t2d = self
+            .down_blocks
+            .iter()
+            .filter_map(|db| db.attentions.as_deref())
+            .flatten()
+            .chain(std::iter::once(&self.mid_block.attn))
+            .chain(
+                self.up_blocks
+                    .iter()
+                    .filter_map(|ub| ub.attentions.as_deref())
+                    .flatten(),
+            );
+        for t2d in all_t2d {
             for tb in &t2d.blocks {
-                tb.cross_attn.precompute_kv_gpu_from_f32(text_embedding, n, text_seq);
-            }
-        };
-        for db in &self.down_blocks {
-            if let Some(attns) = &db.attentions {
-                for t2d in attns { visit(t2d); }
+                if tb.cross_attn.needs_kv_cache_refresh(n, text_seq, key) {
+                    pending.push(&tb.cross_attn);
+                }
             }
         }
-        visit(&self.mid_block.attn);
-        for ub in &self.up_blocks {
-            if let Some(attns) = &ub.attentions {
-                for t2d in attns { visit(t2d); }
-            }
+        if pending.is_empty() {
+            return;
+        }
+
+        // Extract Sync `&Linear` references so all 70 cross-attention K/V
+        // projections + permutes + bf16 conversions run in parallel across CPU
+        // cores, then upload into fresh non-pooled Metal buffers (zero flush).
+        let jobs: Vec<(&crate::layers::Linear, &crate::layers::Linear, usize, usize)> = pending
+            .iter()
+            .map(|a| (&a.to_k, &a.to_v, a.num_heads, a.head_dim))
+            .collect();
+        let computed: Vec<(Vec<half::bf16>, Vec<half::bf16>)> = jobs
+            .into_par_iter()
+            .map(|(to_k, to_v, h, d)| {
+                crate::layers::Attention::compute_kv_bf16_permuted(
+                    to_k, to_v, h, d, text_embedding, n, text_seq,
+                )
+            })
+            .collect();
+        for (attn, (k_bf16, v_bf16)) in pending.into_iter().zip(computed) {
+            attn.install_kv_bf16_gpu(&k_bf16, &v_bf16, n, text_seq, key);
         }
     }
 
     /// Drop all precomputed cross-attention K/V caches (call between
     /// generations if the text changes).
     pub fn clear_text_kv(&self) {
+        #[cfg(feature = "metal")]
+        {
+            *self.cached_text_emb_gpu.borrow_mut() = None;
+        }
         let visit = |t2d: &Transformer2DModel| {
             for tb in &t2d.blocks {
                 tb.cross_attn.clear_kv_cache();
@@ -1089,8 +1508,6 @@ impl UNet2DConditionModel {
         let cfg_batch = n / num_frames;
         let text_seq = text_embedding.len() / (n * self.config.cross_attention_dim);
 
-        begin_batch();
-
         // Time embedding (CPU, small). Replicate for all n samples,
         // then add per-sample TextTimeEmbedding (same order as
         // forward_sdxl_gpu_with_controlnet).
@@ -1111,9 +1528,18 @@ impl UNet2DConditionModel {
             for (a, b) in time_emb.iter_mut().zip(add.iter()) { *a += b; }
         }
 
-        // Upload latent — all frames at once.
+        // Pre-apply SiLU and upload time_emb ONCE per step, and reuse/upload
+        // text_embedding ONCE per prompt BEFORE begin_batch().
+        let time_dim = time_emb.len() / n.max(1);
+        silu_inplace(&mut time_emb);
+        let time_emb_silu_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![n, time_dim], &time_emb);
+        let text_emb_key = crate::layers::attention::cross_kv_cache_key(text_embedding, n, text_seq);
+        let text_emb_gpu = self.get_or_upload_text_emb_gpu(text_embedding, n, text_seq, text_emb_key);
+
+        // Upload latent BEFORE begin_batch() so upload's flush() doesn't kill the batch.
         let x_in = GpuTensor::upload_f32_as_f16(
             vec![n, self.config.in_channels, h, w], latent);
+        begin_batch();
         let (mut x, mut h_cur, mut w_cur) = self.conv_in.forward_gpu(&x_in, n, h, w);
         drop(x_in);
 
@@ -1125,9 +1551,12 @@ impl UNet2DConditionModel {
 
         for (di, db) in self.down_blocks.iter().enumerate() {
             for (li, resnet) in db.resnets.iter().enumerate() {
-                x = resnet.forward_gpu(&x, n, h_cur, w_cur, &time_emb);
+                x = resnet.forward_gpu_with_temb(&x, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
                 if let Some(attns) = &db.attentions {
-                    x = attns[li].forward_gpu(&x, n, h_cur, w_cur, text_embedding, text_seq);
+                    x = run_transformer_gpu(
+                        &attns[li], &x, n, h_cur, w_cur,
+                        text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                    );
                 }
                 if di < motion.down.len() && li < motion.down[di].len() {
                     motion.down[di][li].forward_gpu(&mut x, cfg_batch, num_frames, h_cur, w_cur);
@@ -1144,12 +1573,15 @@ impl UNet2DConditionModel {
         }
 
         // Mid block.
-        x = self.mid_block.resnet_1.forward_gpu(&x, n, h_cur, w_cur, &time_emb);
-        x = self.mid_block.attn.forward_gpu(&x, n, h_cur, w_cur, text_embedding, text_seq);
+        x = self.mid_block.resnet_1.forward_gpu_with_temb(&x, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
+        x = run_transformer_gpu(
+            &self.mid_block.attn, &x, n, h_cur, w_cur,
+            text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+        );
         if !motion.mid.is_empty() {
             motion.mid[0].forward_gpu(&mut x, cfg_batch, num_frames, h_cur, w_cur);
         }
-        x = self.mid_block.resnet_2.forward_gpu(&x, n, h_cur, w_cur, &time_emb);
+        x = self.mid_block.resnet_2.forward_gpu_with_temb(&x, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
 
         // Up path.
         for (ui, ub) in self.up_blocks.iter().enumerate() {
@@ -1159,10 +1591,13 @@ impl UNet2DConditionModel {
                 let xc = x.shape[1];
                 let cat = cat_channels_f16_gpu(&x, xc, &skip, skip_c, n, h_cur, w_cur);
                 drop(skip);
-                x = resnet.forward_gpu(&cat, n, h_cur, w_cur, &time_emb);
+                x = resnet.forward_gpu_with_temb(&cat, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
                 drop(cat);
                 if let Some(attns) = &ub.attentions {
-                    x = attns[li].forward_gpu(&x, n, h_cur, w_cur, text_embedding, text_seq);
+                    x = run_transformer_gpu(
+                        &attns[li], &x, n, h_cur, w_cur,
+                        text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                    );
                 }
                 if ui < motion.up.len() && li < motion.up[ui].len() {
                     motion.up[ui][li].forward_gpu(&mut x, cfg_batch, num_frames, h_cur, w_cur);
@@ -1178,18 +1613,496 @@ impl UNet2DConditionModel {
         let no_g = weight_f16_buffer(&self.conv_norm_out.gamma);
         let no_b = weight_f16_buffer(&self.conv_norm_out.beta);
         let c_now = x.shape[1];
-        groupnorm_silu_f16_gpu_inplace(&mut x, &no_g, &no_b,
-            n, c_now, h_cur, w_cur,
-            self.conv_norm_out.num_groups, self.conv_norm_out.eps);
+        if disable_fused_norms() {
+            groupnorm_f16_gpu(&mut x, &no_g, &no_b,
+                n, c_now, h_cur, w_cur,
+                self.conv_norm_out.num_groups, self.conv_norm_out.eps);
+            silu_f16_gpu(&mut x);
+        } else {
+            groupnorm_silu_f16_gpu_inplace(&mut x, &no_g, &no_b,
+                n, c_now, h_cur, w_cur,
+                self.conv_norm_out.num_groups, self.conv_norm_out.eps);
+        }
         let (out_gpu, _, _) = self.conv_out.forward_gpu(&x, n, h_cur, w_cur);
 
         Ok(out_gpu.download_to_f32())
     }
 } // end AnimateDiff video impl
 
+#[cfg(feature = "metal")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run_transformer_gpu(
+    attn: &Transformer2DModel,
+    x: &crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+) -> crate::metal_backend::GpuTensor {
+    if transformer_2d::disable_gpu_transformer() {
+        attn.forward_gpu(x, n, h, w, text_emb_cpu, text_seq)
+    } else {
+        attn.forward_gpu_with_text(x, n, h, w, text_emb_gpu, text_seq, text_emb_key)
+    }
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn down_block_forward_gpu(
+    db: &DownBlock2D,
+    mut x: crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    time_emb_silu_gpu: &crate::metal_backend::GpuTensor,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+) -> (
+    crate::metal_backend::GpuTensor,
+    Vec<crate::metal_backend::GpuTensor>,
+    Vec<usize>,
+    usize,
+    usize,
+) {
+    let mut h_cur = h;
+    let mut w_cur = w;
+    let mut skips = Vec::new();
+    let mut skip_channels = Vec::new();
+    let trace = unet_trace();
+    let trace_stat = |label: &str, t: &crate::metal_backend::GpuTensor| {
+        if trace {
+            let f32 = t.download_to_f32();
+            let mut nan = 0; let mut inf = 0;
+            let mut mn = f32::INFINITY; let mut mx = f32::NEG_INFINITY;
+            let mut sum_abs = 0.0f64;
+            for &v in &f32 {
+                if v.is_nan() { nan += 1; }
+                else if v.is_infinite() { inf += 1; }
+                else { mn = mn.min(v); mx = mx.max(v); sum_abs += v.abs() as f64; }
+            }
+            eprintln!("      [db] {label:<32} shape={:?}, min={mn:.3}, max={mx:.3}, mean_abs={:.4}, NaN={nan}, Inf={inf}",
+                      t.shape, sum_abs / f32.len() as f64);
+        }
+    };
+    for (i, resnet) in db.resnets.iter().enumerate() {
+        x = resnet.forward_gpu_with_temb(&x, n, h_cur, w_cur, Some(time_emb_silu_gpu));
+        trace_stat(&format!("resnet[{i}]"), &x);
+        if let Some(attns) = &db.attentions {
+            x = run_transformer_gpu(
+                &attns[i], &x, n, h_cur, w_cur,
+                text_emb_cpu, text_emb_gpu, text_seq, text_emb_key,
+            );
+            trace_stat(&format!("transformer[{i}]"), &x);
+        }
+        skips.push(x.clone_data());
+        skip_channels.push(db.channels_out);
+    }
+    if let Some(down) = &db.downsample {
+        let (next, hn, wn) = down.forward_gpu(&x, n, h_cur, w_cur);
+        x = next; h_cur = hn; w_cur = wn;
+        trace_stat("downsample", &x);
+        skips.push(x.clone_data());
+        skip_channels.push(db.channels_out);
+    }
+    (x, skips, skip_channels, h_cur, w_cur)
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn down_block_forward_gpu_no_downsample(
+    db: &DownBlock2D,
+    mut x: crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    time_emb_silu_gpu: &crate::metal_backend::GpuTensor,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+) -> (
+    crate::metal_backend::GpuTensor,
+    Vec<crate::metal_backend::GpuTensor>,
+    Vec<usize>,
+    usize,
+    usize,
+) {
+    let mut skips = Vec::with_capacity(db.resnets.len());
+    let mut skip_channels = Vec::with_capacity(db.resnets.len());
+    for (i, resnet) in db.resnets.iter().enumerate() {
+        x = resnet.forward_gpu_with_temb(&x, n, h, w, Some(time_emb_silu_gpu));
+        if let Some(attns) = &db.attentions {
+            x = run_transformer_gpu(
+                &attns[i], &x, n, h, w,
+                text_emb_cpu, text_emb_gpu, text_seq, text_emb_key,
+            );
+        }
+        skips.push(x.clone_data());
+        skip_channels.push(db.channels_out);
+    }
+    (x, skips, skip_channels, h, w)
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn mid_block_forward_gpu(
+    mb: &MidBlock,
+    input: &crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    time_emb_silu_gpu: &crate::metal_backend::GpuTensor,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+) -> crate::metal_backend::GpuTensor {
+    let mut x = mb.resnet_1.forward_gpu_with_temb(input, n, h, w, Some(time_emb_silu_gpu));
+    x = run_transformer_gpu(
+        &mb.attn, &x, n, h, w,
+        text_emb_cpu, text_emb_gpu, text_seq, text_emb_key,
+    );
+    mb.resnet_2.forward_gpu_with_temb(&x, n, h, w, Some(time_emb_silu_gpu))
+}
+
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+fn up_block_forward_gpu(
+    ub: &UpBlock2D,
+    mut x: crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    skip_states: &mut Vec<crate::metal_backend::GpuTensor>,
+    skip_channels: &mut Vec<usize>,
+    time_emb_silu_gpu: &crate::metal_backend::GpuTensor,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+) -> (crate::metal_backend::GpuTensor, usize, usize) {
+    use crate::metal_backend::cat_channels_f16_gpu;
+    let mut x_c = if n * h * w > 0 { x.elements() / (n * h * w) } else { 0 };
+    for (i, resnet) in ub.resnets.iter().enumerate() {
+        let skip = skip_states.pop().expect("ran out of skip states");
+        let sc = skip_channels.pop().expect("ran out of skip channels");
+        x = cat_channels_f16_gpu(&x, x_c, &skip, sc, n, h, w);
+        drop(skip);
+        x = resnet.forward_gpu_with_temb(&x, n, h, w, Some(time_emb_silu_gpu));
+        x_c = resnet.out_channels;
+        if let Some(attns) = &ub.attentions {
+            x = run_transformer_gpu(
+                &attns[i], &x, n, h, w,
+                text_emb_cpu, text_emb_gpu, text_seq, text_emb_key,
+            );
+        }
+    }
+    let _ = x_c;
+    let mut h_out = h;
+    let mut w_out = w;
+    if let Some(up) = &ub.upsample {
+        let (nx, hn, wn) = up.forward_gpu(&x, n, h_out, w_out);
+        x = nx; h_out = hn; w_out = wn;
+    }
+    (x, h_out, w_out)
+}
+
 pub fn expand_attention_head_dim(d: &AttentionHeadDim, n_blocks: usize) -> Vec<usize> {
     match d {
         AttentionHeadDim::Single(n) => vec![*n; n_blocks],
         AttentionHeadDim::PerBlock(v) => v.clone(),
+    }
+}
+
+#[cfg(all(test, feature = "metal"))]
+mod tests {
+    use super::*;
+    use crate::config::{OnlyCrossAttention, TransformerLayersPerBlock};
+
+    fn fill_det(v: &mut [f32], seed: usize, scale: f32) {
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = (((i * 31 + seed * 17) % 29) as f32 / 29.0 - 0.5) * scale;
+        }
+    }
+
+    fn fill_linear(l: &mut crate::layers::Linear, seed: usize) {
+        fill_det(&mut l.weight, seed, 0.25);
+        if let Some(b) = &mut l.bias {
+            fill_det(b, seed + 1, 0.05);
+        }
+    }
+
+    fn fill_conv(c: &mut Conv2d, seed: usize) {
+        fill_det(&mut c.weight, seed, 0.2);
+        if let Some(b) = &mut c.bias {
+            fill_det(b, seed + 1, 0.05);
+        }
+    }
+
+    fn fill_resnet(r: &mut ResnetBlock2D, seed: usize) {
+        fill_conv(&mut r.conv1, seed);
+        if let Some(p) = &mut r.time_emb_proj {
+            fill_linear(p, seed + 2);
+        }
+        fill_conv(&mut r.conv2, seed + 4);
+        if let Some(sc) = &mut r.conv_shortcut {
+            fill_conv(sc, seed + 6);
+        }
+    }
+
+    fn fill_t2d(t: &mut Transformer2DModel, seed: usize) {
+        match &mut t.proj_in {
+            transformer_2d::ProjIn::Conv(c) => fill_conv(c, seed),
+            transformer_2d::ProjIn::Linear(l) => fill_linear(l, seed),
+        }
+        for (bi, blk) in t.blocks.iter_mut().enumerate() {
+            let s = seed + 10 + bi * 20;
+            fill_linear(&mut blk.self_attn.to_q, s);
+            fill_linear(&mut blk.self_attn.to_k, s + 2);
+            fill_linear(&mut blk.self_attn.to_v, s + 4);
+            fill_linear(&mut blk.self_attn.to_out, s + 6);
+            fill_linear(&mut blk.cross_attn.to_q, s + 8);
+            fill_linear(&mut blk.cross_attn.to_k, s + 10);
+            fill_linear(&mut blk.cross_attn.to_v, s + 12);
+            fill_linear(&mut blk.cross_attn.to_out, s + 14);
+            fill_linear(&mut blk.ff.proj_in, s + 16);
+            fill_linear(&mut blk.ff.proj_out, s + 18);
+        }
+        match &mut t.proj_out {
+            transformer_2d::ProjOut::Conv(c) => fill_conv(c, seed + 90),
+            transformer_2d::ProjOut::Linear(l) => fill_linear(l, seed + 90),
+        }
+    }
+
+    #[test]
+    fn unet_forward_gpu_batched_n2_matches_cpu_and_caches_kv() {
+        let cfg = UNetConfig {
+            sample_size: 8,
+            in_channels: 4,
+            out_channels: 4,
+            layers_per_block: 1,
+            block_out_channels: vec![16, 32],
+            down_block_types: vec![
+                "CrossAttnDownBlock2D".into(),
+                "CrossAttnDownBlock2D".into(),
+            ],
+            up_block_types: vec![
+                "CrossAttnUpBlock2D".into(),
+                "CrossAttnUpBlock2D".into(),
+            ],
+            attention_head_dim: AttentionHeadDim::Single(4),
+            cross_attention_dim: 24,
+            act_fn: "silu".into(),
+            norm_num_groups: 4,
+            norm_eps: 1e-5,
+            use_linear_projection: true,
+            only_cross_attention: OnlyCrossAttention::Bool(false),
+            dual_cross_attention: false,
+            class_embed_type: None,
+            time_embedding_type: None,
+            transformer_layers_per_block: Some(TransformerLayersPerBlock::Single(1)),
+            addition_embed_type: None,
+            addition_time_embed_dim: None,
+            addition_embed_type_num_heads: None,
+            projection_class_embeddings_input_dim: None,
+        };
+
+        let mut unet = UNet2DConditionModel::from_config(cfg);
+        fill_conv(&mut unet.conv_in, 1);
+        fill_linear(&mut unet.time_embedding.linear_1, 3);
+        fill_linear(&mut unet.time_embedding.linear_2, 5);
+        for (i, db) in unet.down_blocks.iter_mut().enumerate() {
+            for (j, r) in db.resnets.iter_mut().enumerate() {
+                fill_resnet(r, 20 + i * 100 + j * 10);
+            }
+            if let Some(attns) = &mut db.attentions {
+                for (j, t) in attns.iter_mut().enumerate() {
+                    fill_t2d(t, 50 + i * 100 + j * 10);
+                }
+            }
+            if let Some(d) = &mut db.downsample {
+                fill_conv(&mut d.conv, 90 + i * 100);
+            }
+        }
+        fill_resnet(&mut unet.mid_block.resnet_1, 400);
+        fill_t2d(&mut unet.mid_block.attn, 420);
+        fill_resnet(&mut unet.mid_block.resnet_2, 460);
+        for (i, ub) in unet.up_blocks.iter_mut().enumerate() {
+            for (j, r) in ub.resnets.iter_mut().enumerate() {
+                fill_resnet(r, 600 + i * 100 + j * 10);
+            }
+            if let Some(attns) = &mut ub.attentions {
+                for (j, t) in attns.iter_mut().enumerate() {
+                    fill_t2d(t, 650 + i * 100 + j * 10);
+                }
+            }
+            if let Some(up) = &mut ub.upsample {
+                fill_conv(&mut up.conv, 690 + i * 100);
+            }
+        }
+        fill_conv(&mut unet.conv_out, 900);
+
+        let n = 2;
+        let text_seq = 8;
+        let latent: Vec<f32> = (0..n * 4 * 8 * 8)
+            .map(|i| ((i * 7 + 3) % 19) as f32 / 19.0 - 0.5)
+            .collect();
+        let text1: Vec<f32> = (0..n * text_seq * 24)
+            .map(|i| ((i * 11 + 1) % 17) as f32 / 17.0 - 0.5)
+            .collect();
+        let text2: Vec<f32> = (0..n * text_seq * 24)
+            .map(|i| ((i * 13 + 7) % 23) as f32 / 23.0 - 0.5)
+            .collect();
+
+        let key1 = crate::layers::attention::cross_kv_cache_key(&text1, n, text_seq);
+        let key2 = crate::layers::attention::cross_kv_cache_key(&text2, n, text_seq);
+        assert_ne!(key1, key2);
+
+        // Step 1: cold KV cache with text1, t=500.
+        let cpu1 = unet.forward(&latent, 500.0, &text1).unwrap();
+        let gpu1 = unet.forward_gpu(&latent, 500.0, &text1).unwrap();
+        let max_diff1 = cpu1.iter().zip(gpu1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff1 < 0.25, "UNet step 1 GPU vs CPU max_diff={max_diff1}");
+        assert_eq!(
+            unet.mid_block.attn.blocks[0].cross_attn.cached_kv_gpu.borrow().as_ref().and_then(|c| c.key),
+            Some(key1)
+        );
+
+        // Step 2: same text1 (cache hit!), different timestep t=250.
+        let cpu2 = unet.forward(&latent, 250.0, &text1).unwrap();
+        let gpu2 = unet.forward_gpu(&latent, 250.0, &text1).unwrap();
+        let max_diff2 = cpu2.iter().zip(gpu2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff2 < 0.25, "UNet step 2 (KV cache hit) GPU vs CPU max_diff={max_diff2}");
+
+        // Step 3: new prompt text2 (auto-invalidates KV cache!), t=250.
+        let cpu3 = unet.forward(&latent, 250.0, &text2).unwrap();
+        let gpu3 = unet.forward_gpu(&latent, 250.0, &text2).unwrap();
+        let max_diff3 = cpu3.iter().zip(gpu3.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff3 < 0.25, "UNet step 3 (KV cache refresh) GPU vs CPU max_diff={max_diff3}");
+        assert_eq!(
+            unet.mid_block.attn.blocks[0].cross_attn.cached_kv_gpu.borrow().as_ref().and_then(|c| c.key),
+            Some(key2)
+        );
+    }
+
+    #[test]
+    fn test_unet_deepcache_tucker2_and_tome_cpu() {
+        use crate::temporal_cache::{DeepCacheConfig, TaylorOrder};
+        use crate::token_opt::{TokenCacheConfig, TomeSdConfig};
+
+        let cfg = UNetConfig {
+            sample_size: 16,
+            in_channels: 4,
+            out_channels: 4,
+            down_block_types: vec![
+                "DownBlock2D".into(),
+                "CrossAttnDownBlock2D".into(),
+                "CrossAttnDownBlock2D".into(),
+            ],
+            up_block_types: vec![
+                "CrossAttnUpBlock2D".into(),
+                "CrossAttnUpBlock2D".into(),
+                "UpBlock2D".into(),
+            ],
+            block_out_channels: vec![32, 64, 64],
+            layers_per_block: 2,
+            cross_attention_dim: 24,
+            attention_head_dim: AttentionHeadDim::Single(16),
+            act_fn: "silu".into(),
+            norm_num_groups: 8,
+            norm_eps: 1e-5,
+            use_linear_projection: true,
+            only_cross_attention: OnlyCrossAttention::Bool(false),
+            dual_cross_attention: false,
+            class_embed_type: None,
+            time_embedding_type: None,
+            transformer_layers_per_block: Some(TransformerLayersPerBlock::Single(1)),
+            addition_embed_type: None,
+            addition_time_embed_dim: None,
+            addition_embed_type_num_heads: None,
+            projection_class_embeddings_input_dim: None,
+        };
+        let mut unet = UNet2DConditionModel::from_config(cfg);
+        let fill = |v: &mut [f32], seed: usize| {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = (((i.wrapping_mul(31).wrapping_add(seed * 17)) % 29) as f32 - 14.0) * 0.01;
+            }
+        };
+        fill(&mut unet.conv_in.weight, 1);
+        for (i, db) in unet.down_blocks.iter_mut().enumerate() {
+            for (j, r) in db.resnets.iter_mut().enumerate() {
+                fill(&mut r.conv1.weight, 10 + i * 7 + j);
+                fill(&mut r.conv2.weight, 20 + i * 7 + j);
+            }
+            if let Some(ds) = &mut db.downsample {
+                fill(&mut ds.conv.weight, 30 + i);
+            }
+        }
+        fill(&mut unet.mid_block.resnet_1.conv1.weight, 41);
+        fill(&mut unet.mid_block.resnet_2.conv2.weight, 42);
+        for (i, ub) in unet.up_blocks.iter_mut().enumerate() {
+            for (j, r) in ub.resnets.iter_mut().enumerate() {
+                fill(&mut r.conv1.weight, 50 + i * 7 + j);
+                fill(&mut r.conv2.weight, 60 + i * 7 + j);
+            }
+            if let Some(up) = &mut ub.upsample {
+                fill(&mut up.conv.weight, 70 + i);
+            }
+        }
+        fill(&mut unet.conv_out.weight, 99);
+
+        let latent: Vec<f32> = (0..4 * 16 * 16).map(|i| ((i * 7 + 3) % 19) as f32 * 0.05 - 0.45).collect();
+        let text: Vec<f32> = (0..4 * 24).map(|i| ((i * 5 + 1) % 13) as f32 * 0.05 - 0.3).collect();
+
+        // 1. Baseline full UNet forward
+        let base = unet.forward(&latent, 500.0, &text).unwrap();
+        assert_eq!(base.len(), 4 * 16 * 16);
+        assert!(base.iter().all(|v| v.is_finite()));
+
+        // 2. DeepCache (branch 0 and branch 1) with stationary input reproduces baseline exactly on skip step!
+        for branch in [0usize, 1usize] {
+            unet.set_deepcache_config(Some(DeepCacheConfig::new(2, branch, TaylorOrder::Second)));
+            let s0 = unet.forward(&latent, 500.0, &text).unwrap();
+            let s1 = unet.forward(&latent, 500.0, &text).unwrap(); // DeepCache HIT!
+            let s2 = unet.forward(&latent, 500.0, &text).unwrap(); // Full refresh
+            let s3 = unet.forward(&latent, 500.0, &text).unwrap(); // DeepCache HIT (Order 1/2)!
+            assert_eq!(unet.deepcache_stats(), Some((2, 4)));
+            for (step_name, out) in [("s0", &s0), ("s1", &s1), ("s2", &s2), ("s3", &s3)] {
+                let max_err = base
+                    .iter()
+                    .zip(out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "DeepCache branch={branch} {step_name} mismatch on stationary input: {max_err}"
+                );
+            }
+        }
+        unet.set_deepcache_config(None);
+
+        // 3. ToMeSD + ToCa inside Transformer2DModel
+        if let Some(attns) = &mut unet.down_blocks[1].attentions {
+            attns[0].set_tome_config(Some(TomeSdConfig {
+                ratio: 0.25,
+                stride_h: 2,
+                stride_w: 2,
+                min_tokens: 16,
+            }));
+        }
+        if let Some(attns) = &mut unet.up_blocks[1].attentions {
+            attns[0].set_toca_config(Some(TokenCacheConfig {
+                keep_ratio: 0.5,
+                interval: 2,
+                min_tokens: 8,
+            }));
+        }
+        let y_opt1 = unet.forward(&latent, 500.0, &text).unwrap();
+        let y_opt2 = unet.forward(&latent, 480.0, &text).unwrap();
+        assert!(y_opt1.iter().all(|v| v.is_finite()));
+        assert!(y_opt2.iter().all(|v| v.is_finite()));
+
+        // 4. Tucker-2 Conv2d factorization across the UNet
+        let n_fact = unet.factorize_convs_tucker2(0.5);
+        assert!(n_fact > 0, "expected heavy 3x3 UNet convs to factorize");
+        let y_tk = unet.forward(&latent, 500.0, &text).unwrap();
+        assert_eq!(y_tk.len(), base.len());
+        assert!(y_tk.iter().all(|v| v.is_finite()));
     }
 }

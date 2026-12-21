@@ -214,9 +214,18 @@ function Metric({ label, value }: { label: string; value: string }) {
 function TrainImageForm({ onLaunched }: { onLaunched: () => void }) {
   const [form, setForm] = useState<JobTrainImageArgs>({
     manifest: '', out: 'klearu_image.safetensors', steps: 10000, lr: 3e-4, log_every: 100,
+    mlp_type: 'swiglu',
   });
+  const [showExotic, setShowExotic] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const hasExoticConfig =
+    (form.mlp_type != null && form.mlp_type !== 'swiglu')
+    || (form.cayley_rank ?? 0) > 0
+    || (form.ldr_rank ?? 0) > 0
+    || (form.wy_rank ?? 0) > 0
+    || (form.tropical_topk ?? 0) > 0;
 
   async function pick(field: 'manifest' | 'out' | 'resume' | 'bpe' | 'binary_path', isDir = false) {
     const { open, save } = await import('@tauri-apps/plugin-dialog');
@@ -236,7 +245,29 @@ function TrainImageForm({ onLaunched }: { onLaunched: () => void }) {
     if (!form.manifest) { setErr('manifest is required'); return; }
     setSubmitting(true);
     try {
-      await jobTrainImage(form);
+      const mlpType = form.mlp_type || 'swiglu';
+      const payload: JobTrainImageArgs = {
+        manifest: form.manifest,
+        out: form.out,
+        steps: form.steps,
+        lr: form.lr,
+        log_every: form.log_every,
+        seed: form.seed,
+        resume: form.resume,
+        bpe: form.bpe,
+        binary_path: form.binary_path,
+        label: form.label,
+        mlp_type: mlpType !== 'swiglu' ? mlpType : undefined,
+        etf_bases: mlpType === 'etf' ? form.etf_bases : undefined,
+        etf_topk: mlpType === 'etf' ? form.etf_topk : undefined,
+        symplectic_layers: mlpType === 'symplectic' ? form.symplectic_layers : undefined,
+        symplectic_dt: mlpType === 'symplectic' ? form.symplectic_dt : undefined,
+        cayley_rank: form.cayley_rank && form.cayley_rank > 0 ? form.cayley_rank : undefined,
+        ldr_rank: form.ldr_rank && form.ldr_rank > 0 ? form.ldr_rank : undefined,
+        wy_rank: form.wy_rank && form.wy_rank > 0 ? form.wy_rank : undefined,
+        tropical_topk: form.tropical_topk && form.tropical_topk > 0 ? form.tropical_topk : undefined,
+      };
+      await jobTrainImage(payload);
       onLaunched();
     } catch (e) {
       const msg = (e && typeof e === 'object' && 'message' in e) ? (e as { message: string }).message : String(e);
@@ -296,6 +327,127 @@ function TrainImageForm({ onLaunched }: { onLaunched: () => void }) {
           placeholder="auto-locate via target/{release,debug}" className={inputClass} />
         <button onClick={() => pick('binary_path')} className={pickClass}>pick…</button>
       </Row>
+
+      {/* Collapsible Exotic linear-algebra architecture section */}
+      <div className="mt-4 pt-3 border-t border-gray-800">
+        <button
+          type="button"
+          onClick={() => setShowExotic((v) => !v)}
+          className="flex items-center gap-2 text-xs text-gray-300 hover:text-gray-100 mb-2"
+        >
+          <span>{showExotic ? '▾' : '▸'} Exotic linear-algebra architecture</span>
+          {hasExoticConfig && (
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400" title="Exotic architecture options active" />
+          )}
+        </button>
+
+        {showExotic && (
+          <div className="pl-3 border-l border-gray-800 space-y-1">
+            <Row label="MLP architecture">
+              <select
+                value={form.mlp_type ?? 'swiglu'}
+                onChange={(e) => setForm({ ...form, mlp_type: e.target.value })}
+                className="w-64 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm text-gray-100"
+              >
+                <option value="swiglu">SwiGLU (default)</option>
+                <option value="etf">Zero-Weight ETF (MUB Hadamard)</option>
+                <option value="symplectic">Symplectic Sp(2n) (O(1) memory)</option>
+              </select>
+            </Row>
+
+            {form.mlp_type === 'etf' && (
+              <>
+                <Row label="ETF MUB bases">
+                  <input
+                    type="number"
+                    min={1}
+                    value={form.etf_bases ?? 8}
+                    onChange={(e) => setForm({ ...form, etf_bases: Number(e.target.value) || undefined })}
+                    className={inputClassNarrow}
+                  />
+                  <span className="text-[11px] text-gray-500">default 8</span>
+                </Row>
+                <Row label="ETF active top-k">
+                  <input
+                    type="number"
+                    min={0}
+                    value={form.etf_topk ?? 0}
+                    onChange={(e) => setForm({ ...form, etf_topk: Number(e.target.value) || undefined })}
+                    className={inputClassNarrow}
+                  />
+                  <span className="text-[11px] text-gray-500">0 = dense</span>
+                </Row>
+              </>
+            )}
+
+            {form.mlp_type === 'symplectic' && (
+              <>
+                <Row label="Symplectic layers">
+                  <input
+                    type="number"
+                    min={1}
+                    value={form.symplectic_layers ?? 4}
+                    onChange={(e) => setForm({ ...form, symplectic_layers: Number(e.target.value) || undefined })}
+                    className={inputClassNarrow}
+                  />
+                  <span className="text-[11px] text-gray-500">leapfrog steps/block (default 4)</span>
+                </Row>
+                <Row label="Symplectic dt">
+                  <input
+                    type="number"
+                    step="0.05"
+                    value={form.symplectic_dt ?? 0.25}
+                    onChange={(e) => setForm({ ...form, symplectic_dt: Number(e.target.value) })}
+                    className={inputClassNarrow}
+                  />
+                  <span className="text-[11px] text-gray-500">default 0.25</span>
+                </Row>
+              </>
+            )}
+
+            <Row label="Cayley SO(d) rotor rank">
+              <input
+                type="number"
+                min={0}
+                value={form.cayley_rank ?? 0}
+                onChange={(e) => setForm({ ...form, cayley_rank: Number(e.target.value) || undefined })}
+                className={inputClassNarrow}
+              />
+              <span className="text-[11px] text-gray-500">non-Abelian half-rank (0 = off)</span>
+            </Row>
+            <Row label="LDR FFT o_proj rank">
+              <input
+                type="number"
+                min={0}
+                value={form.ldr_rank ?? 0}
+                onChange={(e) => setForm({ ...form, ldr_rank: Number(e.target.value) || undefined })}
+                className={inputClassNarrow}
+              />
+              <span className="text-[11px] text-gray-500">displacement rank (0 = dense)</span>
+            </Row>
+            <Row label="Compact WY rank">
+              <input
+                type="number"
+                min={0}
+                value={form.wy_rank ?? 0}
+                onChange={(e) => setForm({ ...form, wy_rank: Number(e.target.value) || undefined })}
+                className={inputClassNarrow}
+              />
+              <span className="text-[11px] text-gray-500">outlier preconditioner (0 = off)</span>
+            </Row>
+            <Row label="Tropical attn top-k">
+              <input
+                type="number"
+                min={0}
+                value={form.tropical_topk ?? 0}
+                onChange={(e) => setForm({ ...form, tropical_topk: Number(e.target.value) || undefined })}
+                className={inputClassNarrow}
+              />
+              <span className="text-[11px] text-gray-500">(max, +) candidate cap (0 = dense)</span>
+            </Row>
+          </div>
+        )}
+      </div>
 
       {err && <div className="mt-3 text-xs px-3 py-2 rounded bg-red-900/40 text-red-200">{err}</div>}
       <div className="mt-4 flex items-center gap-3">

@@ -27,6 +27,14 @@ impl TransformerBlock {
     }
 
     pub fn new_for_layer(config: &LlmConfig, layer_idx: usize) -> Self {
+        Self::build_for_layer(config, layer_idx, false)
+    }
+
+    pub(crate) fn new_for_layer_placeholder(config: &LlmConfig, layer_idx: usize) -> Self {
+        Self::build_for_layer(config, layer_idx, true)
+    }
+
+    fn build_for_layer(config: &LlmConfig, layer_idx: usize, placeholder: bool) -> Self {
         let layer_type = config.layer_type(layer_idx);
         let use_one_plus_weight = config.is_qwen35();
 
@@ -44,24 +52,53 @@ impl TransformerBlock {
 
         let attention = match layer_type {
             LayerType::LinearAttention => {
-                AttentionLayer::GatedDeltaNet(GatedDeltaNet::new(
-                    config.hidden_size,
-                    config.linear_num_key_heads,
-                    config.linear_num_value_heads,
-                    config.linear_key_head_dim,
-                    config.linear_value_head_dim,
-                    config.linear_conv_kernel_dim,
-                    config.rms_norm_eps,
-                ))
+                if placeholder {
+                    AttentionLayer::GatedDeltaNet(GatedDeltaNet::new_placeholder(
+                        config.hidden_size,
+                        config.linear_num_key_heads,
+                        config.linear_num_value_heads,
+                        config.linear_key_head_dim,
+                        config.linear_value_head_dim,
+                        config.linear_conv_kernel_dim,
+                        config.rms_norm_eps,
+                    ))
+                } else {
+                    AttentionLayer::GatedDeltaNet(GatedDeltaNet::new(
+                        config.hidden_size,
+                        config.linear_num_key_heads,
+                        config.linear_num_value_heads,
+                        config.linear_key_head_dim,
+                        config.linear_value_head_dim,
+                        config.linear_conv_kernel_dim,
+                        config.rms_norm_eps,
+                    ))
+                }
             }
             LayerType::FullAttention => {
                 if config.is_qwen35() && config.attn_output_gate {
-                    AttentionLayer::Standard(Attention::new_gated(
+                    if placeholder {
+                        AttentionLayer::Standard(Attention::new_gated_placeholder(
+                            config.hidden_size,
+                            config.num_heads,
+                            config.num_kv_heads,
+                            config.head_dim,
+                            config.rms_norm_eps,
+                        ))
+                    } else {
+                        AttentionLayer::Standard(Attention::new_gated(
+                            config.hidden_size,
+                            config.num_heads,
+                            config.num_kv_heads,
+                            config.head_dim,
+                            config.rms_norm_eps,
+                        ))
+                    }
+                } else if placeholder {
+                    AttentionLayer::Standard(Attention::new_placeholder(
                         config.hidden_size,
                         config.num_heads,
                         config.num_kv_heads,
                         config.head_dim,
-                        config.rms_norm_eps,
                     ))
                 } else {
                     AttentionLayer::Standard(Attention::new(
@@ -74,11 +111,17 @@ impl TransformerBlock {
             }
         };
 
+        let mlp = if placeholder {
+            Mlp::new_placeholder(config.hidden_size, config.intermediate_size)
+        } else {
+            Mlp::new(config.hidden_size, config.intermediate_size)
+        };
+
         Self {
             attn_norm,
             attention,
             mlp_norm,
-            mlp: Mlp::new(config.hidden_size, config.intermediate_size),
+            mlp,
         }
     }
 }

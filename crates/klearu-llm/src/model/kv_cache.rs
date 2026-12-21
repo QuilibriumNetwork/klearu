@@ -1,10 +1,22 @@
+/// Block granularity (in tokens) for Quest-style min/max key summaries used by
+/// long-context KV-cache sparsity.
+pub const KV_SUMMARY_BLOCK_SIZE: usize = 16;
+
 /// Per-layer KV cache with head-major layout.
 ///
 /// Layout: `[num_kv_heads][max_seq_len][head_dim]` -- all positions for a single
 /// KV head are contiguous, optimal for attention score dot products.
+/// Also maintains lightweight per-16-token elementwise min/max key summaries
+/// (Quest upper-bound summaries, ~6% memory overhead) for fast O(L/16) block
+/// selection in long-context sparse attention.
 pub struct KvCache {
     k: Vec<f32>,
     v: Vec<f32>,
+    /// Per-block elementwise min of K: `[num_kv_heads][num_summary_blocks][head_dim]`.
+    k_block_min: Vec<f32>,
+    /// Per-block elementwise max of K: `[num_kv_heads][num_summary_blocks][head_dim]`.
+    k_block_max: Vec<f32>,
+    num_summary_blocks: usize,
     num_kv_heads: usize,
     head_dim: usize,
     max_seq_len: usize,
@@ -14,9 +26,14 @@ pub struct KvCache {
 impl KvCache {
     pub fn new(num_kv_heads: usize, max_seq_len: usize, head_dim: usize) -> Self {
         let total = num_kv_heads * max_seq_len * head_dim;
+        let num_summary_blocks = max_seq_len.div_ceil(KV_SUMMARY_BLOCK_SIZE);
+        let summary_total = num_kv_heads * num_summary_blocks * head_dim;
         Self {
             k: vec![0.0; total],
             v: vec![0.0; total],
+            k_block_min: vec![0.0; summary_total],
+            k_block_max: vec![0.0; summary_total],
+            num_summary_blocks,
             num_kv_heads,
             head_dim,
             max_seq_len,
@@ -36,15 +53,52 @@ impl KvCache {
         assert!(self.current_len < self.max_seq_len, "KV cache is full");
 
         let pos = self.current_len;
+        let blk = pos / KV_SUMMARY_BLOCK_SIZE;
+        let in_blk = pos % KV_SUMMARY_BLOCK_SIZE;
         for h in 0..self.num_kv_heads {
             let src_offset = h * self.head_dim;
+            let k_slice = &k_new[src_offset..src_offset + self.head_dim];
+            let v_slice = &v_new[src_offset..src_offset + self.head_dim];
             let dst_offset = h * self.max_seq_len * self.head_dim + pos * self.head_dim;
-            self.k[dst_offset..dst_offset + self.head_dim]
-                .copy_from_slice(&k_new[src_offset..src_offset + self.head_dim]);
-            self.v[dst_offset..dst_offset + self.head_dim]
-                .copy_from_slice(&v_new[src_offset..src_offset + self.head_dim]);
+            self.k[dst_offset..dst_offset + self.head_dim].copy_from_slice(k_slice);
+            self.v[dst_offset..dst_offset + self.head_dim].copy_from_slice(v_slice);
+
+            // Update Quest-style elementwise min/max block summary.
+            let b_off = (h * self.num_summary_blocks + blk) * self.head_dim;
+            let bmin = &mut self.k_block_min[b_off..b_off + self.head_dim];
+            let bmax = &mut self.k_block_max[b_off..b_off + self.head_dim];
+            if in_blk == 0 {
+                bmin.copy_from_slice(k_slice);
+                bmax.copy_from_slice(k_slice);
+            } else {
+                for d in 0..self.head_dim {
+                    let kv = k_slice[d];
+                    if kv < bmin[d] {
+                        bmin[d] = kv;
+                    }
+                    if kv > bmax[d] {
+                        bmax[d] = kv;
+                    }
+                }
+            }
         }
         self.current_len += 1;
+    }
+
+    /// Quest upper-bound attention score for a 16-token summary block:
+    /// `sum_d max(q[d] * k_min[d], q[d] * k_max[d]) >= max_{j in block} (q · k_j)`.
+    #[inline]
+    pub fn quest_block_score(&self, kv_head: usize, block_idx: usize, q: &[f32]) -> f32 {
+        debug_assert_eq!(q.len(), self.head_dim);
+        let b_off = (kv_head * self.num_summary_blocks + block_idx) * self.head_dim;
+        let kmin = &self.k_block_min[b_off..b_off + self.head_dim];
+        let kmax = &self.k_block_max[b_off..b_off + self.head_dim];
+        let mut sum = 0.0f32;
+        for d in 0..self.head_dim {
+            let qd = q[d];
+            sum += (qd * kmin[d]).max(qd * kmax[d]);
+        }
+        sum
     }
 
     /// Get K values for a specific KV head, for positions `0..num_positions`.
@@ -186,6 +240,28 @@ impl KvCacheStore {
     ) -> Self {
         let caches = (0..num_layers)
             .map(|_| KvCache::new(num_kv_heads, max_seq_len, head_dim))
+            .collect();
+        Self { caches }
+    }
+
+    /// Allocate full KV buffers only for layers where `needs_kv[i]` is true;
+    /// linear-attention layers receive zero-capacity placeholders so layer
+    /// indexing stays unchanged while cutting hybrid-model KV memory by 4x.
+    pub fn new_masked(
+        needs_kv: &[bool],
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+    ) -> Self {
+        let caches = needs_kv
+            .iter()
+            .map(|&need| {
+                if need {
+                    KvCache::new(num_kv_heads, max_seq_len, head_dim)
+                } else {
+                    KvCache::new(0, 0, 0)
+                }
+            })
             .collect();
         Self { caches }
     }

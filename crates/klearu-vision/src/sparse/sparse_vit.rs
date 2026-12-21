@@ -1,20 +1,37 @@
+use crate::layers::gelu_inplace;
 use crate::model::vit::{PoolType, ViTModel};
+use crate::sparse::calibrate::mean_token;
 use crate::sparse::predictor_store::VisionPredictorStore;
-use crate::sparse::sparse_attention::select_active_heads;
-use crate::sparse::sparse_mlp::forward_sparse_mlp;
+use crate::sparse::sparse_attention::{forward_attention_with_options, forward_sparse_attention};
+use crate::sparse::sparse_mlp::forward_sparse_mlp_batch;
+use crate::sparse::tome::{TomeConfig, merge_tokens, merge_tokens_by_features};
 
-/// ViT model with SLIDE-based sparsity for MLPs and attention heads.
+/// ViT / DINOv2 model with SLIDE-based sparsity and optional training-free
+/// Token Merging (ToMe).
 pub struct SparseViTModel {
     pub model: ViTModel,
     pub predictors: VisionPredictorStore,
+    /// Optional training-free Bolya et al. (ICLR 2023) Token Merging configuration.
+    pub tome: Option<TomeConfig>,
 }
 
 impl SparseViTModel {
     pub fn new(model: ViTModel, predictors: VisionPredictorStore) -> Self {
-        Self { model, predictors }
+        Self {
+            model,
+            predictors,
+            tome: None,
+        }
     }
 
-    /// Forward pass with sparse MLP and sparse attention heads.
+    /// Enable training-free Token Merging (ToMe) on this ViT / DINOv2 model.
+    pub fn with_tome(mut self, tome: TomeConfig) -> Self {
+        self.tome = Some(tome);
+        self
+    }
+
+    /// Forward pass with sparse/dense BLAS attention, optional LayerScale (`ls1`/`ls2`),
+    /// optional Token Merging (ToMe), and packed-weight sparse/dense BLAS MLP.
     pub fn forward(&self, image: &[f32]) -> Vec<f32> {
         let embed_dim = self.model.config.embed_dim;
         let image_size = self.model.config.image_size;
@@ -22,7 +39,7 @@ impl SparseViTModel {
         let patch_tokens = self.model.patch_embed.forward(image, image_size, image_size);
         let num_patches = patch_tokens.len() / embed_dim;
 
-        let (mut tokens, seq_len) = if self.model.pool_type == PoolType::Cls {
+        let (mut tokens, mut seq_len) = if self.model.pool_type == PoolType::Cls {
             let seq_len = 1 + num_patches;
             let mut tokens = vec![0.0f32; seq_len * embed_dim];
             tokens[..embed_dim].copy_from_slice(&self.model.cls_token);
@@ -37,87 +54,145 @@ impl SparseViTModel {
             *t += p;
         }
 
-        // Transformer blocks with sparsity
-        let mlp_hidden = self.model.blocks[0].mlp_fc1.out_features();
+        let mut token_sizes = vec![1.0f32; seq_len];
 
+        // Transformer blocks (guarded cleanly for empty blocks)
         for (block_idx, block) in self.model.blocks.iter().enumerate() {
-            // Pre-norm for predictor input (use mean token)
-            let mut mean_token = vec![0.0f32; embed_dim];
+            if seq_len == 0 {
+                break;
+            }
+            let mlp_hidden = block.mlp_fc1.out_features();
+
+            // ── 1. Pre-attention LayerNorm ────────────────────────────────
+            let mut normed1 = tokens.clone();
             for t in 0..seq_len {
-                for d in 0..embed_dim {
-                    mean_token[d] += tokens[t * embed_dim + d];
+                block
+                    .norm1
+                    .forward(&mut normed1[t * embed_dim..(t + 1) * embed_dim]);
+            }
+
+            // Head predictor uses pre-attention normalized mean token
+            let attn_mean = mean_token(&normed1, seq_len, embed_dim);
+            let active_heads =
+                self.predictors
+                    .select_heads(block_idx, &attn_mean, block.attn.num_heads);
+
+            // Attention (dense or packed-sparse, with proportional bias if ToMe is enabled)
+            let (mut attn_out, mean_keys) = if self.tome.is_some() {
+                forward_attention_with_options(
+                    &block.attn,
+                    &normed1,
+                    seq_len,
+                    active_heads.as_deref(),
+                    None,
+                    Some(&token_sizes),
+                    true,
+                )
+            } else if let Some(ref heads) = active_heads {
+                (
+                    forward_sparse_attention(&block.attn, &normed1, seq_len, heads),
+                    None,
+                )
+            } else {
+                (block.attn.forward(&normed1, seq_len), None)
+            };
+
+            // Apply LayerScale 1 if present (e.g. DINOv2)
+            if let Some(ref ls1) = block.ls1 {
+                for t in 0..seq_len {
+                    ls1.forward(&mut attn_out[t * embed_dim..(t + 1) * embed_dim]);
                 }
             }
-            let inv_seq = 1.0 / seq_len as f32;
-            for v in &mut mean_token {
-                *v *= inv_seq;
-            }
-
-            // Attention (with head sparsity prediction)
-            let mut normed = tokens.clone();
-            for t in 0..seq_len {
-                block.norm1.forward(&mut normed[t * embed_dim..(t + 1) * embed_dim]);
-            }
-
-            let head_scores = self.predictors.head_predictors[block_idx].predict(&mean_token);
-            let active_heads = select_active_heads(
-                &head_scores,
-                block.attn.num_heads,
-                self.predictors.head_sparsity,
-            );
-            let attn_out = forward_sparse_attention(
-                &block.attn,
-                &normed,
-                seq_len,
-                &active_heads,
-            );
             for (x, a) in tokens.iter_mut().zip(attn_out.iter()) {
                 *x += a;
             }
 
-            // MLP (with neuron sparsity prediction)
-            let active_neurons = self.predictors.select_neurons(block_idx, &mean_token, mlp_hidden);
+            // ── 2. Optional Token Merging (Bolya et al., between Attn & MLP) ──
+            if let Some(tome_cfg) = self.tome {
+                seq_len = if let Some(ref keys) = mean_keys {
+                    merge_tokens(
+                        &mut tokens,
+                        keys,
+                        block.attn.head_dim,
+                        embed_dim,
+                        &mut token_sizes,
+                        &tome_cfg,
+                    )
+                } else {
+                    merge_tokens_by_features(&mut tokens, embed_dim, &mut token_sizes, &tome_cfg)
+                };
+            }
 
+            // ── 3. Post-attention LayerNorm & MLP ─────────────────────────
+            let mut normed2 = tokens.clone();
             for t in 0..seq_len {
-                let token = &mut tokens[t * embed_dim..(t + 1) * embed_dim];
-                let mut normed_token = token.to_vec();
-                block.norm2.forward(&mut normed_token);
+                block
+                    .norm2
+                    .forward(&mut normed2[t * embed_dim..(t + 1) * embed_dim]);
+            }
 
-                let mlp_out = forward_sparse_mlp(
+            // MLP predictor uses post-attention (pre-MLP) normalized mean token
+            let mlp_mean = mean_token(&normed2, seq_len, embed_dim);
+            let active_neurons =
+                self.predictors
+                    .select_neurons(block_idx, &mlp_mean, mlp_hidden);
+
+            let mut mlp_out = if let Some(ref neurons) = active_neurons {
+                forward_sparse_mlp_batch(
                     &block.mlp_fc1,
                     &block.mlp_fc2,
-                    &normed_token,
-                    &active_neurons,
-                );
-                for d in 0..embed_dim {
-                    token[d] += mlp_out[d];
+                    &normed2,
+                    seq_len,
+                    neurons,
+                )
+            } else {
+                let mut hidden = block.mlp_fc1.forward_batch_alloc(&normed2, seq_len);
+                gelu_inplace(&mut hidden);
+                block.mlp_fc2.forward_batch_alloc(&hidden, seq_len)
+            };
+
+            // Apply LayerScale 2 if present (e.g. DINOv2)
+            if let Some(ref ls2) = block.ls2 {
+                for t in 0..seq_len {
+                    ls2.forward(&mut mlp_out[t * embed_dim..(t + 1) * embed_dim]);
                 }
+            }
+            for (x, m) in tokens.iter_mut().zip(mlp_out.iter()) {
+                *x += m;
             }
         }
 
         // Final norm
         for t in 0..seq_len {
-            self.model.norm.forward(&mut tokens[t * embed_dim..(t + 1) * embed_dim]);
+            self.model
+                .norm
+                .forward(&mut tokens[t * embed_dim..(t + 1) * embed_dim]);
         }
 
         // Pool
         let pooled = match self.model.pool_type {
-            PoolType::Cls => tokens[..embed_dim].to_vec(),
+            PoolType::Cls => {
+                if seq_len > 0 {
+                    tokens[..embed_dim].to_vec()
+                } else {
+                    vec![0.0f32; embed_dim]
+                }
+            }
             PoolType::Mean => {
                 let mut avg = vec![0.0f32; embed_dim];
-                for t in 0..num_patches {
-                    let offset = if self.model.pool_type == PoolType::Cls {
-                        (t + 1) * embed_dim
-                    } else {
-                        t * embed_dim
-                    };
-                    for d in 0..embed_dim {
-                        avg[d] += tokens[offset + d];
+                let total_size: f32 = token_sizes.iter().sum();
+                if total_size > 0.0 {
+                    for t in 0..seq_len {
+                        let w = token_sizes[t];
+                        let tok = &tokens[t * embed_dim..(t + 1) * embed_dim];
+                        for d in 0..embed_dim {
+                            avg[d] += w * tok[d];
+                        }
                     }
-                }
-                let inv = 1.0 / num_patches as f32;
-                for v in &mut avg {
-                    *v *= inv;
+                    let inv = 1.0 / total_size;
+                    for v in &mut avg {
+                        *v *= inv;
+                    }
                 }
                 avg
             }
@@ -129,157 +204,150 @@ impl SparseViTModel {
     }
 }
 
-/// Sparse attention: only compute Q/K/V and attention for active heads.
-fn forward_sparse_attention(
-    attn: &crate::model::vit::ViTSelfAttention,
-    input: &[f32],
-    seq_len: usize,
-    active_heads: &[usize],
-) -> Vec<f32> {
-    let dim = attn.num_heads * attn.head_dim;
-    let head_dim = attn.head_dim;
-
-    // Full QKV projection (dense — projections are cheap)
-    let mut qkv = vec![0.0f32; seq_len * 3 * dim];
-    for t in 0..seq_len {
-        attn.qkv.forward(
-            &input[t * dim..(t + 1) * dim],
-            &mut qkv[t * 3 * dim..(t + 1) * 3 * dim],
-        );
-    }
-
-    // Only compute attention for active heads
-    let mut output = vec![0.0f32; seq_len * dim];
-
-    for &h in active_heads {
-        let scale = 1.0 / (head_dim as f32).sqrt();
-
-        // Extract Q, K, V for this head
-        let mut q = vec![0.0f32; seq_len * head_dim];
-        let mut k = vec![0.0f32; seq_len * head_dim];
-        let mut v = vec![0.0f32; seq_len * head_dim];
-
-        for t in 0..seq_len {
-            let qkv_base = t * 3 * dim;
-            for d in 0..head_dim {
-                q[t * head_dim + d] = qkv[qkv_base + h * head_dim + d];
-                k[t * head_dim + d] = qkv[qkv_base + dim + h * head_dim + d];
-                v[t * head_dim + d] = qkv[qkv_base + 2 * dim + h * head_dim + d];
-            }
-        }
-
-        // Attention scores
-        let mut scores = vec![0.0f32; seq_len * seq_len];
-        for i in 0..seq_len {
-            for j in 0..seq_len {
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q[i * head_dim + d] * k[j * head_dim + d];
-                }
-                scores[i * seq_len + j] = dot * scale;
-            }
-        }
-
-        // Softmax per row
-        for i in 0..seq_len {
-            let row = &mut scores[i * seq_len..(i + 1) * seq_len];
-            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0f32;
-            for v in row.iter_mut() {
-                *v = (*v - max).exp();
-                sum += *v;
-            }
-            let inv = 1.0 / sum;
-            for v in row.iter_mut() {
-                *v *= inv;
-            }
-        }
-
-        // Weighted V
-        for i in 0..seq_len {
-            for d in 0..head_dim {
-                let mut val = 0.0f32;
-                for j in 0..seq_len {
-                    val += scores[i * seq_len + j] * v[j * head_dim + d];
-                }
-                output[i * dim + h * head_dim + d] = val;
-            }
-        }
-    }
-
-    // Output projection
-    let mut proj_out = vec![0.0f32; seq_len * dim];
-    for t in 0..seq_len {
-        attn.proj.forward(
-            &output[t * dim..(t + 1) * dim],
-            &mut proj_out[t * dim..(t + 1) * dim],
-        );
-    }
-
-    proj_out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ViTConfig;
+    use crate::layers::LayerScale;
+    use crate::sparse::test_utils::{init_vit_nonzero, make_test_image};
 
-    #[test]
-    fn test_sparse_vit_runs() {
-        let config = ViTConfig {
+    fn tiny_vit_config(pool_type: PoolType) -> ViTConfig {
+        ViTConfig {
             image_size: 32,
             in_channels: 3,
             patch_size: 8,
             embed_dim: 16,
-            num_heads: 2,
+            num_heads: 4,
             num_layers: 2,
             mlp_ratio: 2.0,
             num_classes: 5,
             layer_norm_eps: 1e-5,
-            pool_type: PoolType::Cls,
-        };
-
-        let model = ViTModel::new(config);
-        let predictors = VisionPredictorStore::new(2, 16, 32, 2, 8, 0.5, 0.5, 42);
-        let sparse_model = SparseViTModel::new(model, predictors);
-
-        let input = vec![0.1f32; 3 * 32 * 32];
-        let logits = sparse_model.forward(&input);
-        assert_eq!(logits.len(), 5);
+            pool_type,
+        }
     }
 
     #[test]
-    fn test_sparse_vit_full_sparsity_matches_dense() {
-        let config = ViTConfig {
-            image_size: 32,
-            in_channels: 3,
-            patch_size: 8,
-            embed_dim: 16,
-            num_heads: 2,
-            num_layers: 1,
-            mlp_ratio: 2.0,
-            num_classes: 5,
-            layer_norm_eps: 1e-5,
-            pool_type: PoolType::Cls,
+    fn test_sparse_vit_nonzero_with_layerscale_matches_dense() {
+        // Test BOTH Cls and Mean pooling with non-zero weights AND DINOv2 ls1/ls2!
+        for pool in [PoolType::Cls, PoolType::Mean] {
+            let config = tiny_vit_config(pool);
+            let mut dense_model = ViTModel::new(config);
+            for block in &mut dense_model.blocks {
+                block.ls1 = Some(LayerScale::new(16, 1.0));
+                block.ls2 = Some(LayerScale::new(16, 1.0));
+            }
+            init_vit_nonzero(&mut dense_model, 101);
+
+            let mut sparse_inner = ViTModel::new(config);
+            for block in &mut sparse_inner.blocks {
+                block.ls1 = Some(LayerScale::new(16, 1.0));
+                block.ls2 = Some(LayerScale::new(16, 1.0));
+            }
+            init_vit_nonzero(&mut sparse_inner, 101);
+
+            let input = make_test_image(3 * 32 * 32, 7);
+            let dense_out = dense_model.forward(&input);
+            assert!(
+                dense_out.iter().any(|&v| v.abs() > 1e-3),
+                "non-zero model must produce non-zero logits"
+            );
+
+            // Full keep (sparsity=1.0)
+            let predictors = VisionPredictorStore::new(2, 16, 32, 4, 8, 1.0, 1.0, 42)
+                .with_calibrated(true);
+            let sparse_model = SparseViTModel::new(sparse_inner, predictors);
+            let sparse_out = sparse_model.forward(&input);
+
+            for i in 0..dense_out.len() {
+                assert!(
+                    (dense_out[i] - sparse_out[i]).abs() < 1e-4,
+                    "pool={pool:?} logit[{i}]: dense={}, sparse={}",
+                    dense_out[i],
+                    sparse_out[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_sparse_vit_calibrated_pruning_and_empty_blocks() {
+        let config = tiny_vit_config(PoolType::Cls);
+        let mut model_dense = ViTModel::new(config);
+        init_vit_nonzero(&mut model_dense, 202);
+        let mut model_sparse = ViTModel::new(config);
+        init_vit_nonzero(&mut model_sparse, 202);
+
+        let input = make_test_image(3 * 32 * 32, 9);
+        let dense_out = model_dense.forward(&input);
+
+        // Calibrated 50% pruning runs cleanly and differs from dense
+        let predictors = VisionPredictorStore::new(2, 16, 32, 4, 8, 0.5, 0.5, 42)
+            .with_calibrated(true);
+        let sparse_model = SparseViTModel::new(model_sparse, predictors);
+        let sparse_out = sparse_model.forward(&input);
+        assert_eq!(sparse_out.len(), 5);
+        assert!(sparse_out.iter().all(|v| v.is_finite()));
+        let max_diff = dense_out
+            .iter()
+            .zip(sparse_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-5, "50% pruning on non-zero weights should alter outputs");
+
+        // Guard empty blocks
+        let empty_cfg = ViTConfig {
+            num_layers: 0,
+            ..tiny_vit_config(PoolType::Cls)
         };
+        let mut m0 = ViTModel::new(empty_cfg);
+        init_vit_nonzero(&mut m0, 303);
+        let mut m1 = ViTModel::new(empty_cfg);
+        init_vit_nonzero(&mut m1, 303);
+        let d0 = m0.forward(&input);
+        let s0 = SparseViTModel::new(m1, VisionPredictorStore::new(0, 16, 32, 4, 8, 0.5, 0.5, 1))
+            .forward(&input);
+        for i in 0..d0.len() {
+            assert!((d0[i] - s0[i]).abs() < 1e-4);
+        }
+    }
 
-        let model = ViTModel::new(config);
-        let dense_out = model.forward(&vec![0.1f32; 3 * 32 * 32]);
+    #[test]
+    fn test_sparse_vit_tome_r0_identity_and_active_merging() {
+        let config = tiny_vit_config(PoolType::Cls);
+        let mut dense_m = ViTModel::new(config);
+        init_vit_nonzero(&mut dense_m, 404);
+        let mut tome_r0_m = ViTModel::new(config);
+        init_vit_nonzero(&mut tome_r0_m, 404);
+        let mut tome_r4_m = ViTModel::new(config);
+        init_vit_nonzero(&mut tome_r4_m, 404);
 
-        let predictors = VisionPredictorStore::new(1, 16, 32, 2, 8, 1.0, 1.0, 42);
-        let model2 = ViTModel::new(config);
-        let sparse_model = SparseViTModel::new(model2, predictors);
-        let sparse_out = sparse_model.forward(&vec![0.1f32; 3 * 32 * 32]);
+        let input = make_test_image(3 * 32 * 32, 11);
+        let dense_out = dense_m.forward(&input);
 
-        assert_eq!(dense_out.len(), sparse_out.len());
-        // With sparsity=1.0 (keep all), results should match dense forward
+        // ToMe with r = 0 (uncalibrated store -> dense BLAS) must match dense identically!
+        let preds0 = VisionPredictorStore::new(2, 16, 32, 4, 8, 1.0, 1.0, 42);
+        let tome_r0 = SparseViTModel::new(tome_r0_m, preds0).with_tome(TomeConfig::new(0, true, 1));
+        let r0_out = tome_r0.forward(&input);
         for i in 0..dense_out.len() {
             assert!(
-                (dense_out[i] - sparse_out[i]).abs() < 1e-3,
-                "logit[{i}]: dense={}, sparse={}",
+                (dense_out[i] - r0_out[i]).abs() < 1e-4,
+                "ToMe r=0 logit[{i}]: dense={}, tome={}",
                 dense_out[i],
-                sparse_out[i]
+                r0_out[i]
             );
         }
+
+        // ToMe with r = 4 (training-free, uncalibrated) runs cleanly and changes logits
+        let preds4 = VisionPredictorStore::new(2, 16, 32, 4, 8, 1.0, 1.0, 42);
+        let tome_r4 = SparseViTModel::new(tome_r4_m, preds4).with_tome(TomeConfig::new(4, true, 4));
+        let r4_out = tome_r4.forward(&input);
+        assert_eq!(r4_out.len(), 5);
+        assert!(r4_out.iter().all(|v| v.is_finite()));
+        let delta = dense_out
+            .iter()
+            .zip(r4_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(delta > 1e-5, "ToMe r=4 should merge tokens and alter logits");
     }
 }

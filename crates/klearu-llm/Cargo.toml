@@ -53,5 +53,10 @@ name = "calibrate"
 path = "src/bin/calibrate.rs"
 required-features = ["sparse", "native-io"]
 
+[[bin]]
+name = "distill-bilinear"
+path = "src/bin/distill_bilinear.rs"
+required-features = ["native-io"]
+
 [dev-dependencies]
 rand_distr = { workspace = true }

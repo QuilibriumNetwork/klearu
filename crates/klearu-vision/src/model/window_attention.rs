@@ -1,3 +1,6 @@
+use klearu_accel::blas::sgemm_nt;
+use klearu_accel::simd::axpy_simd;
+
 use crate::layers::LinearBias;
 
 /// Spatial windowed multi-head self-attention with optional Swin-style features.
@@ -173,37 +176,37 @@ impl WindowAttention {
         attn_mask: Option<&[f32]>,
     ) -> Vec<f32> {
         let dim = self.num_heads * self.head_dim;
-
-        // QKV projection: [seq_len, dim] → [seq_len, 3*dim]
-        let mut qkv_buf = vec![0.0f32; seq_len * dim * 3];
-        for t in 0..seq_len {
-            self.qkv.forward(
-                &input[t * dim..(t + 1) * dim],
-                &mut qkv_buf[t * dim * 3..(t + 1) * dim * 3],
-            );
+        if seq_len == 0 || dim == 0 {
+            return Vec::new();
         }
+
+        // Batched QKV projection: [seq_len, dim] → [seq_len, 3*dim]
+        let qkv_buf = self.qkv.forward_batch_alloc(input, seq_len);
 
         // Split into Q, K, V and compute per-head attention
         let scale = (self.head_dim as f32).powf(-0.5);
+        let hd = self.head_dim;
+        let qkv_stride = 3 * dim;
         let mut attn_output = vec![0.0f32; seq_len * dim];
+        let mut scores = vec![0.0f32; seq_len * seq_len];
 
         for head in 0..self.num_heads {
-            let head_offset = head * self.head_dim;
+            let head_offset = head * hd;
 
-            // Compute attention scores: Q @ K^T / sqrt(head_dim)
-            let mut scores = vec![0.0f32; seq_len * seq_len];
-
-            for qi in 0..seq_len {
-                for ki in 0..seq_len {
-                    let mut dot = 0.0f32;
-                    for d in 0..self.head_dim {
-                        let q = qkv_buf[qi * dim * 3 + head_offset + d];
-                        let k = qkv_buf[ki * dim * 3 + dim + head_offset + d];
-                        dot += q * k;
-                    }
-                    scores[qi * seq_len + ki] = dot * scale;
-                }
-            }
+            // Compute attention scores: Q @ K^T / sqrt(head_dim) via BLAS SGEMM
+            sgemm_nt(
+                seq_len,
+                seq_len,
+                hd,
+                scale,
+                &qkv_buf[head_offset..],
+                qkv_stride,
+                &qkv_buf[dim + head_offset..],
+                qkv_stride,
+                0.0,
+                &mut scores,
+                seq_len,
+            );
 
             // Add relative position bias
             if let Some(bias) = rel_bias {
@@ -230,35 +233,26 @@ impl WindowAttention {
                     sum += *v;
                 }
                 if sum > 0.0 {
+                    let inv = 1.0 / sum;
                     for v in row.iter_mut() {
-                        *v /= sum;
+                        *v *= inv;
                     }
                 }
             }
 
-            // Weighted sum of V: attn_scores @ V
+            // Cache-friendly weighted sum of V: for qi { for vi { axpy_simd(out_i, v_j, score) } }
             for qi in 0..seq_len {
-                for d in 0..self.head_dim {
-                    let mut sum = 0.0f32;
-                    for vi in 0..seq_len {
-                        let v = qkv_buf[vi * dim * 3 + 2 * dim + head_offset + d];
-                        sum += scores[qi * seq_len + vi] * v;
-                    }
-                    attn_output[qi * dim + head_offset + d] = sum;
+                let out_row = &mut attn_output[qi * dim + head_offset..qi * dim + head_offset + hd];
+                let score_row = &scores[qi * seq_len..(qi + 1) * seq_len];
+                for (vi, &s) in score_row.iter().enumerate() {
+                    let v_base = vi * qkv_stride + 2 * dim + head_offset;
+                    axpy_simd(out_row, &qkv_buf[v_base..v_base + hd], s);
                 }
             }
         }
 
-        // Output projection
-        let mut proj_output = vec![0.0f32; seq_len * dim];
-        for t in 0..seq_len {
-            self.proj.forward(
-                &attn_output[t * dim..(t + 1) * dim],
-                &mut proj_output[t * dim..(t + 1) * dim],
-            );
-        }
-
-        proj_output
+        // Batched output projection
+        self.proj.forward_batch_alloc(&attn_output, seq_len)
     }
 }
 
@@ -332,17 +326,9 @@ pub fn compute_shift_mask(h: usize, w: usize, window_size: usize, shift_size: us
         }
     }
 
-    // Roll the region map (same shift as applied to features)
-    let mut rolled_map = vec![0usize; h * w];
-    for y in 0..h {
-        for x in 0..w {
-            let src_y = (y + shift_size) % h;
-            let src_x = (x + shift_size) % w;
-            rolled_map[y * w + x] = region_map[src_y * w + src_x];
-        }
-    }
-
-    // For each window, create attention mask
+    // `region_map` is already defined in the post-shift (rolled) coordinate frame
+    // matching official Swin `calculate_mask` (`h_splits = [0, h-ws, h-shift, h]`):
+    // rolling it again would double-shift every mask boundary.
     let mut masks = Vec::with_capacity(num_windows);
     for wy in 0..num_windows_h {
         for wx in 0..num_windows_w {
@@ -350,11 +336,11 @@ pub fn compute_shift_mask(h: usize, w: usize, window_size: usize, shift_size: us
             for qi_y in 0..ws {
                 for qi_x in 0..ws {
                     let qi = qi_y * ws + qi_x;
-                    let qi_region = rolled_map[(wy * ws + qi_y) * w + (wx * ws + qi_x)];
+                    let qi_region = region_map[(wy * ws + qi_y) * w + (wx * ws + qi_x)];
                     for ki_y in 0..ws {
                         for ki_x in 0..ws {
                             let ki = ki_y * ws + ki_x;
-                            let ki_region = rolled_map[(wy * ws + ki_y) * w + (wx * ws + ki_x)];
+                            let ki_region = region_map[(wy * ws + ki_y) * w + (wx * ws + ki_x)];
                             if qi_region != ki_region {
                                 mask[qi * ws2 + ki] = -100.0;
                             }
@@ -492,6 +478,17 @@ mod tests {
                 assert!(v == 0.0 || v == -100.0, "unexpected mask value: {v}");
             }
         }
+        // Top-left interior window (wy=0, wx=0) contains only contiguous non-wrapped
+        // tokens and must be completely unmasked (all 0.0).
+        assert!(
+            mask.masks[0].iter().all(|&v| v == 0.0),
+            "interior window 0 should have no masked entries"
+        );
+        // Bottom-right corner window straddles both wrapped seams and must contain -100.0.
+        assert!(
+            mask.masks[3].iter().any(|&v| v == -100.0),
+            "corner window 3 should mask across wrapped seams"
+        );
     }
 
     #[test]

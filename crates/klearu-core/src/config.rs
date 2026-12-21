@@ -78,6 +78,11 @@ pub struct LayerConfig {
 
 impl LayerConfig {
     pub fn hidden(input_dim: usize, num_neurons: usize) -> Self {
+        let top_k = if num_neurons == 0 {
+            0
+        } else {
+            (num_neurons / 10).max(1)
+        };
         Self {
             input_dim,
             num_neurons,
@@ -85,12 +90,17 @@ impl LayerConfig {
             lsh: LshConfig::default(),
             sampling: SamplingType::TopK,
             sampling_threshold: 2,
-            top_k: num_neurons / 10,
+            top_k,
             is_output: false,
         }
     }
 
     pub fn output(input_dim: usize, num_neurons: usize) -> Self {
+        let top_k = if num_neurons == 0 {
+            0
+        } else {
+            (num_neurons / 10).max(1)
+        };
         Self {
             input_dim,
             num_neurons,
@@ -98,7 +108,7 @@ impl LayerConfig {
             lsh: LshConfig::default(),
             sampling: SamplingType::TopK,
             sampling_threshold: 2,
-            top_k: num_neurons / 10,
+            top_k,
             is_output: true,
         }
     }
@@ -139,5 +149,20 @@ impl Default for SlideConfig {
             seed: 42,
             hogwild: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_layer_config_top_k_guarded_at_least_one() {
+        assert_eq!(LayerConfig::hidden(4, 8).top_k, 1);
+        assert_eq!(LayerConfig::output(8, 3).top_k, 1);
+        assert_eq!(LayerConfig::hidden(4, 1).top_k, 1);
+        assert_eq!(LayerConfig::hidden(4, 100).top_k, 10);
+        assert_eq!(LayerConfig::hidden(4, 0).top_k, 0);
+        assert_eq!(LayerConfig::output(4, 0).top_k, 0);
     }
 }

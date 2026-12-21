@@ -69,51 +69,45 @@
 
 use std::sync::Mutex;
 
+use rayon::prelude::*;
+
 use crate::error::Result;
 use crate::grad::Gradients;
 use crate::model::ImageTransformer;
 use crate::optim::AdamW;
 use crate::train::TrainBatch;
 
-/// Single-node data-parallel training. The model is replicated across
-/// `num_workers` worker threads (each thread keeps its own copy of the
-/// weights so it can run forward+backward in parallel). After each
-/// "global step":
-///   - Each worker computes its own gradient on its shard of the batch.
-///   - Gradients are averaged element-wise.
-///   - One worker's AdamW state applies the averaged gradient; the
-///     resulting params are broadcast back to all workers.
+/// Single-node data-parallel training across CPU cores via Rayon.
 ///
-/// This is the simplest form of distribution and the foundation that
-/// multi-node DP extends.
+/// Workers share read-only access to the authoritative `master_model` during
+/// parallel forward+backward (avoiding `N×` full-weight copies in RAM), each
+/// accumulating into its own `Gradients` buffer. After each global step:
+///   - Workers compute gradients on their batch shards in parallel via Rayon.
+///   - Gradients are reduced and averaged across all batches.
+///   - `master_optimizer` updates `master_model` once with the averaged gradient.
 pub struct DataParallelTrainer {
     pub num_workers: usize,
     pub workers: Vec<Mutex<WorkerState>>,
-    /// Authoritative model. After each global step its weights are
-    /// updated by AdamW; the new state is then synced to each worker.
+    /// Authoritative model, shared read-only across workers during forward/backward
+    /// and mutated once per global step by `master_optimizer`.
     pub master_model: Mutex<ImageTransformer>,
     pub master_optimizer: Mutex<AdamW>,
 }
 
 pub struct WorkerState {
-    pub model: ImageTransformer,
     pub grad: Gradients,
 }
 
 impl DataParallelTrainer {
-    /// `num_workers = 0` falls back to single-threaded (just calls the
-    /// usual `train_step`).
+    /// `num_workers = 0` runs single-threaded directly on `master_model` without
+    /// allocating per-worker gradient buffers upfront.
     pub fn new(
         master: ImageTransformer,
         optimizer: AdamW,
         num_workers: usize,
     ) -> Self {
         let workers: Vec<Mutex<WorkerState>> = (0..num_workers)
-            .map(|_| {
-                let model_copy = clone_model_weights(&master);
-                let grad = Gradients::zeros_for(&master);
-                Mutex::new(WorkerState { model: model_copy, grad })
-            })
+            .map(|_| Mutex::new(WorkerState { grad: Gradients::zeros_for(&master) }))
             .collect();
         Self {
             num_workers,
@@ -123,15 +117,11 @@ impl DataParallelTrainer {
         }
     }
 
-    /// One distributed training step on a batch of `num_workers`
-    /// `TrainBatch`es (one per worker). Returns the mean loss.
+    /// One data-parallel training step across `batches`, returning the mean loss.
     ///
-    /// Limitations: this is sequential within a single thread for now —
-    /// the workers' grads are computed one after another via `train_step`,
-    /// then averaged. The point is the gradient-averaging contract,
-    /// not the threading. Switching to actual parallel forward+backward
-    /// via Rayon requires marking ImageTransformer as Send + Sync;
-    /// straightforward but deferred so the design is clear first.
+    /// Shards `batches` across `min(num_workers, batches.len())` Rayon workers
+    /// running `forward_train` + `backward` concurrently against `&master_model`,
+    /// reduces and averages gradients across all batches, and applies one AdamW step.
     pub fn distributed_step(
         &self,
         batches: &[TrainBatch],
@@ -142,44 +132,67 @@ impl DataParallelTrainer {
                 got: "0".into(),
             });
         }
-        let n = batches.len().min(self.num_workers.max(1));
+        let total_batches = batches.len();
 
-        // Phase 1: per-worker gradient compute on its batch.
-        let mut total_loss = 0.0_f32;
-        for i in 0..n {
-            let batch = &batches[i % batches.len()];
-            // Acquire this worker.
-            let mut w = self.workers[i].lock().unwrap();
-            // Sync weights from master into this worker first.
+        // Single-threaded fallback when num_workers == 0 or only 1 batch.
+        if self.num_workers == 0 || total_batches == 1 {
+            let mut master = self.master_model.lock().unwrap();
+            let mut acc = Gradients::zeros_for(&master);
+            let mut total_loss = 0.0_f32;
+            for batch in batches {
+                let cache = crate::backward::forward_train(&master, &batch.token_ids)?;
+                total_loss += crate::backward::backward(
+                    &master, &cache, &batch.predict_at, &batch.targets, &mut acc)?;
+            }
+            scale_grads(&mut acc, 1.0 / total_batches as f32);
+            let mut opt = self.master_optimizer.lock().unwrap();
+            opt.step(&mut master, &acc);
+            return Ok(total_loss / total_batches as f32);
+        }
+
+        let active = total_batches.min(self.num_workers);
+
+        // Phase 1: genuine parallel forward + backward across Rayon workers,
+        // sharing `&*master` read-only (zero weight copies).
+        let total_loss: f32 = {
             let master = self.master_model.lock().unwrap();
-            copy_weights(&master, &mut w.model);
-            drop(master);
-            w.grad.zero_inplace();
-            // Split mutable + immutable borrows of `w` for the backward
-            // call signature. `w.model` is read; `w.grad` is mutated.
-            let WorkerState { ref model, ref mut grad } = *w;
-            let cache = crate::backward::forward_train(model, &batch.token_ids)?;
-            let loss = crate::backward::backward(
-                model, &cache, &batch.predict_at, &batch.targets, grad)?;
-            total_loss += loss;
-        }
-        let mean_loss = total_loss / n as f32;
+            let master_ref: &ImageTransformer = &master;
+            let losses: Result<Vec<f32>> = self.workers[..active]
+                .par_iter()
+                .enumerate()
+                .map(|(wi, w_mutex)| {
+                    let mut w = w_mutex.lock().unwrap();
+                    w.grad.zero_inplace();
+                    let mut worker_loss = 0.0_f32;
+                    for batch in batches.iter().skip(wi).step_by(active) {
+                        let cache = crate::backward::forward_train(master_ref, &batch.token_ids)?;
+                        worker_loss += crate::backward::backward(
+                            master_ref,
+                            &cache,
+                            &batch.predict_at,
+                            &batch.targets,
+                            &mut w.grad,
+                        )?;
+                    }
+                    Ok(worker_loss)
+                })
+                .collect();
+            losses?.into_iter().sum()
+        };
+        let mean_loss = total_loss / total_batches as f32;
 
-        // Phase 2: gradient all-reduce (average across workers).
-        // Done into a fresh accumulator we attach via the first worker's grad,
-        // then divide by n.
-        let mut acc = self.workers[0].lock().unwrap().grad.clone();
-        for i in 1..n {
-            let w = self.workers[i].lock().unwrap();
-            // Accumulate each field.
-            accumulate_grads(&mut acc, &w.grad);
+        // Phase 2: gradient all-reduce into worker 0's buffer, then average.
+        let mut w0 = self.workers[0].lock().unwrap();
+        for wi in 1..active {
+            let w = self.workers[wi].lock().unwrap();
+            accumulate_grads(&mut w0.grad, &w.grad);
         }
-        scale_grads(&mut acc, 1.0 / n as f32);
+        scale_grads(&mut w0.grad, 1.0 / total_batches as f32);
 
         // Phase 3: master optimizer step using the averaged gradient.
         let mut master = self.master_model.lock().unwrap();
         let mut opt = self.master_optimizer.lock().unwrap();
-        opt.step(&mut master, &acc);
+        opt.step(&mut master, &w0.grad);
         Ok(mean_loss)
     }
 
@@ -188,72 +201,83 @@ impl DataParallelTrainer {
     /// path while the trainer is otherwise running. Single-node DP is
     /// "single-machine many-thread", not "thread + main both training".
     pub fn assert_single_owner(&self) {
-        // Held to surface a future-proofing assertion if needed.
         let _ = self;
     }
 }
 
-/// Deep-copy a model's weight tensors (but not the structure itself —
-/// we re-create the structure via `from_config` and overwrite weights).
-fn clone_model_weights(src: &ImageTransformer) -> ImageTransformer {
-    let mut dst = ImageTransformer::from_config(src.config.clone());
-    copy_weights(src, &mut dst);
-    dst
+fn add_slice(dst: &mut [f32], src: &[f32]) {
+    if dst.len() >= 16_384 {
+        dst.par_chunks_mut(8192)
+            .zip(src.par_chunks(8192))
+            .for_each(|(dc, sc)| {
+                for (d, &s) in dc.iter_mut().zip(sc.iter()) {
+                    *d += s;
+                }
+            });
+    } else {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d += s;
+        }
+    }
 }
 
-fn copy_weights(src: &ImageTransformer, dst: &mut ImageTransformer) {
-    dst.conditioning = src.conditioning.clone();
-    dst.embed.copy_from_slice(&src.embed);
-    dst.pos_embed.copy_from_slice(&src.pos_embed);
-    for (s, d) in src.blocks.iter().zip(dst.blocks.iter_mut()) {
-        d.norm_attn.gamma.copy_from_slice(&s.norm_attn.gamma);
-        d.q_proj.weight.copy_from_slice(&s.q_proj.weight);
-        d.k_proj.weight.copy_from_slice(&s.k_proj.weight);
-        d.v_proj.weight.copy_from_slice(&s.v_proj.weight);
-        d.o_proj.weight.copy_from_slice(&s.o_proj.weight);
-        d.norm_mlp.gamma.copy_from_slice(&s.norm_mlp.gamma);
-        d.mlp_gate.weight.copy_from_slice(&s.mlp_gate.weight);
-        d.mlp_up.weight.copy_from_slice(&s.mlp_up.weight);
-        d.mlp_down.weight.copy_from_slice(&s.mlp_down.weight);
+fn scale_slice(dst: &mut [f32], k: f32) {
+    if dst.len() >= 16_384 {
+        dst.par_chunks_mut(8192).for_each(|dc| {
+            for d in dc.iter_mut() {
+                *d *= k;
+            }
+        });
+    } else {
+        for d in dst.iter_mut() {
+            *d *= k;
+        }
     }
-    dst.final_norm.gamma.copy_from_slice(&src.final_norm.gamma);
-    dst.lm_head.weight.copy_from_slice(&src.lm_head.weight);
 }
 
 fn accumulate_grads(dst: &mut Gradients, src: &Gradients) {
-    for (d, s) in dst.embed.iter_mut().zip(src.embed.iter()) { *d += s; }
-    for (d, s) in dst.pos_embed.iter_mut().zip(src.pos_embed.iter()) { *d += s; }
+    add_slice(&mut dst.embed, &src.embed);
+    add_slice(&mut dst.pos_embed, &src.pos_embed);
     for (db, sb) in dst.blocks.iter_mut().zip(src.blocks.iter()) {
-        for (d, s) in db.norm_attn_gamma.iter_mut().zip(sb.norm_attn_gamma.iter()) { *d += s; }
-        for (d, s) in db.q_proj_w.iter_mut().zip(sb.q_proj_w.iter()) { *d += s; }
-        for (d, s) in db.k_proj_w.iter_mut().zip(sb.k_proj_w.iter()) { *d += s; }
-        for (d, s) in db.v_proj_w.iter_mut().zip(sb.v_proj_w.iter()) { *d += s; }
-        for (d, s) in db.o_proj_w.iter_mut().zip(sb.o_proj_w.iter()) { *d += s; }
-        for (d, s) in db.norm_mlp_gamma.iter_mut().zip(sb.norm_mlp_gamma.iter()) { *d += s; }
-        for (d, s) in db.mlp_gate_w.iter_mut().zip(sb.mlp_gate_w.iter()) { *d += s; }
-        for (d, s) in db.mlp_up_w.iter_mut().zip(sb.mlp_up_w.iter()) { *d += s; }
-        for (d, s) in db.mlp_down_w.iter_mut().zip(sb.mlp_down_w.iter()) { *d += s; }
+        add_slice(&mut db.norm_attn_gamma, &sb.norm_attn_gamma);
+        add_slice(&mut db.q_proj_w, &sb.q_proj_w);
+        add_slice(&mut db.k_proj_w, &sb.k_proj_w);
+        add_slice(&mut db.v_proj_w, &sb.v_proj_w);
+        add_slice(&mut db.o_proj_w, &sb.o_proj_w);
+        if let (Some(d), Some(s)) = (db.o_proj_ldr_dg.as_mut(), sb.o_proj_ldr_dg.as_ref()) {
+            add_slice(d, s);
+        }
+        if let (Some(d), Some(s)) = (db.o_proj_ldr_dh.as_mut(), sb.o_proj_ldr_dh.as_ref()) {
+            add_slice(d, s);
+        }
+        if let (Some(d), Some(s)) = (db.cayley_du.as_mut(), sb.cayley_du.as_ref()) {
+            add_slice(d, s);
+        }
+        if let (Some(d), Some(s)) = (db.cayley_dv.as_mut(), sb.cayley_dv.as_ref()) {
+            add_slice(d, s);
+        }
+        add_slice(&mut db.norm_mlp_gamma, &sb.norm_mlp_gamma);
+        add_slice(&mut db.mlp_gate_w, &sb.mlp_gate_w);
+        add_slice(&mut db.mlp_up_w, &sb.mlp_up_w);
+        add_slice(&mut db.mlp_down_w, &sb.mlp_down_w);
+        if let (Some(de), Some(se)) = (db.etf_mlp.as_mut(), sb.etf_mlp.as_ref()) {
+            de.add_assign(se);
+        }
+        if let (Some(ds), Some(ss)) = (db.symplectic.as_mut(), sb.symplectic.as_ref()) {
+            for (dl, sl) in ds.iter_mut().zip(ss.iter()) {
+                add_slice(&mut dl.dw_v, &sl.dw_v);
+                add_slice(&mut dl.db_v, &sl.db_v);
+                add_slice(&mut dl.dw_t, &sl.dw_t);
+                add_slice(&mut dl.db_t, &sl.db_t);
+            }
+        }
     }
-    for (d, s) in dst.final_norm_gamma.iter_mut().zip(src.final_norm_gamma.iter()) { *d += s; }
-    for (d, s) in dst.lm_head_w.iter_mut().zip(src.lm_head_w.iter()) { *d += s; }
+    add_slice(&mut dst.final_norm_gamma, &src.final_norm_gamma);
+    add_slice(&mut dst.lm_head_w, &src.lm_head_w);
 }
 
 fn scale_grads(g: &mut Gradients, k: f32) {
-    for v in g.embed.iter_mut() { *v *= k; }
-    for v in g.pos_embed.iter_mut() { *v *= k; }
-    for b in g.blocks.iter_mut() {
-        for v in b.norm_attn_gamma.iter_mut() { *v *= k; }
-        for v in b.q_proj_w.iter_mut() { *v *= k; }
-        for v in b.k_proj_w.iter_mut() { *v *= k; }
-        for v in b.v_proj_w.iter_mut() { *v *= k; }
-        for v in b.o_proj_w.iter_mut() { *v *= k; }
-        for v in b.norm_mlp_gamma.iter_mut() { *v *= k; }
-        for v in b.mlp_gate_w.iter_mut() { *v *= k; }
-        for v in b.mlp_up_w.iter_mut() { *v *= k; }
-        for v in b.mlp_down_w.iter_mut() { *v *= k; }
-    }
-    for v in g.final_norm_gamma.iter_mut() { *v *= k; }
-    for v in g.lm_head_w.iter_mut() { *v *= k; }
+    g.for_each_buffer_mut(|buf| scale_slice(buf, k));
 }
 
 // ============================================================================
@@ -293,32 +317,14 @@ const GRAD_MAGIC: u32 = 0x4B4C474D;
 /// element order is fixed (so coordinator and workers agree).
 pub fn flatten_grad(g: &Gradients) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::with_capacity(grad_element_count(g));
-    out.extend_from_slice(&g.embed);
-    out.extend_from_slice(&g.pos_embed);
-    for b in g.blocks.iter() {
-        out.extend_from_slice(&b.norm_attn_gamma);
-        out.extend_from_slice(&b.q_proj_w);
-        out.extend_from_slice(&b.k_proj_w);
-        out.extend_from_slice(&b.v_proj_w);
-        out.extend_from_slice(&b.o_proj_w);
-        out.extend_from_slice(&b.norm_mlp_gamma);
-        out.extend_from_slice(&b.mlp_gate_w);
-        out.extend_from_slice(&b.mlp_up_w);
-        out.extend_from_slice(&b.mlp_down_w);
-    }
-    out.extend_from_slice(&g.final_norm_gamma);
-    out.extend_from_slice(&g.lm_head_w);
+    g.for_each_buffer(|buf| out.extend_from_slice(buf));
     out
 }
 
 /// Element count of a flattened gradient — useful for pre-sizing buffers.
 pub fn grad_element_count(g: &Gradients) -> usize {
-    let mut n = g.embed.len() + g.pos_embed.len() + g.final_norm_gamma.len() + g.lm_head_w.len();
-    for b in g.blocks.iter() {
-        n += b.norm_attn_gamma.len() + b.q_proj_w.len() + b.k_proj_w.len()
-           + b.v_proj_w.len() + b.o_proj_w.len() + b.norm_mlp_gamma.len()
-           + b.mlp_gate_w.len() + b.mlp_up_w.len() + b.mlp_down_w.len();
-    }
+    let mut n = 0usize;
+    g.for_each_buffer(|buf| n += buf.len());
     n
 }
 
@@ -332,26 +338,11 @@ pub fn unflatten_grad(g: &mut Gradients, flat: &[f32]) -> Result<()> {
         });
     }
     let mut off = 0usize;
-    let copy = |dst: &mut [f32], flat: &[f32], off: &mut usize| {
+    g.for_each_buffer_mut(|dst| {
         let n = dst.len();
-        dst.copy_from_slice(&flat[*off..*off + n]);
-        *off += n;
-    };
-    copy(&mut g.embed, flat, &mut off);
-    copy(&mut g.pos_embed, flat, &mut off);
-    for b in g.blocks.iter_mut() {
-        copy(&mut b.norm_attn_gamma, flat, &mut off);
-        copy(&mut b.q_proj_w, flat, &mut off);
-        copy(&mut b.k_proj_w, flat, &mut off);
-        copy(&mut b.v_proj_w, flat, &mut off);
-        copy(&mut b.o_proj_w, flat, &mut off);
-        copy(&mut b.norm_mlp_gamma, flat, &mut off);
-        copy(&mut b.mlp_gate_w, flat, &mut off);
-        copy(&mut b.mlp_up_w, flat, &mut off);
-        copy(&mut b.mlp_down_w, flat, &mut off);
-    }
-    copy(&mut g.final_norm_gamma, flat, &mut off);
-    copy(&mut g.lm_head_w, flat, &mut off);
+        dst.copy_from_slice(&flat[off..off + n]);
+        off += n;
+    });
     debug_assert_eq!(off, flat.len());
     Ok(())
 }
@@ -578,6 +569,8 @@ mod tests {
             bos_token: 100, sep_image_token: 101, eos_token: 102,
             rms_norm_eps: 1e-5, rope_theta: 10_000.0,
             stable_image_positions: false,
+            use_rope_2d: false,
+            ..ImageTransformerConfig::baseline_50m()
         }
     }
 
@@ -700,5 +693,45 @@ mod tests {
         }
         assert!(loss_end < loss_start * 0.7,
             "DP training should lower loss: start={loss_start}, end={loss_end}");
+    }
+
+    #[test]
+    fn dp_parallel_matches_single_worker_exactly_and_handles_zero_workers() {
+        let cfg = tiny_cfg();
+        let mut m_par = ImageTransformer::from_config(cfg.clone());
+        m_par.init_random(99);
+        let mut m_seq = ImageTransformer::from_config(cfg.clone());
+        m_seq.init_random(99);
+
+        let batches: Vec<TrainBatch> = (0..5)
+            .map(|i| {
+                assemble_batch(
+                    &cfg,
+                    &TrainExample {
+                        text_tokens: vec![(i + 1) as u32, (i + 3) as u32],
+                        image_tokens: vec![i as u32, (i + 1) as u32, (i + 2) as u32, (i + 3) as u32],
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let opt_par = AdamW::new(&m_par, AdamWConfig::default());
+        let opt_seq = AdamW::new(&m_seq, AdamWConfig::default());
+        let dp_par = DataParallelTrainer::new(m_par, opt_par, 3);
+        let dp_seq = DataParallelTrainer::new(m_seq, opt_seq, 0);
+
+        let loss_par = dp_par.distributed_step(&batches).unwrap();
+        let loss_seq = dp_seq.distributed_step(&batches).unwrap();
+        assert!((loss_par - loss_seq).abs() < 1e-6, "{loss_par} vs {loss_seq}");
+
+        let w_par = dp_par.master_model.lock().unwrap();
+        let w_seq = dp_seq.master_model.lock().unwrap();
+        for (a, b) in w_par.embed.iter().zip(&w_seq.embed) {
+            assert!((a - b).abs() < 1e-6, "embed mismatch: {a} vs {b}");
+        }
+        for (a, b) in w_par.lm_head.weight.iter().zip(&w_seq.lm_head.weight) {
+            assert!((a - b).abs() < 1e-6, "lm_head mismatch: {a} vs {b}");
+        }
     }
 }

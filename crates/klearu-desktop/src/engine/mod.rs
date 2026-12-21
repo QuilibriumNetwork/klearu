@@ -10,6 +10,7 @@ pub mod clip;
 pub mod diffusion;
 pub mod jobs;
 pub mod llm;
+pub mod model_scan;
 pub mod vision;
 
 pub use clip::ClipEngine;

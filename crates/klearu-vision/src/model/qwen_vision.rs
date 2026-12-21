@@ -71,16 +71,11 @@ impl PatchMerger {
             }
         }
 
-        // fc1 → GELU → fc2
-        let mut fc1_buf = vec![0.0f32; merged_dim];
+        // Batched fc1 → GELU → fc2 via BLAS SGEMM
+        let mut fc1_out = self.fc1.forward_batch_alloc(&merged, num_merged);
+        gelu_inplace(&mut fc1_out);
         let mut output = vec![0.0f32; num_merged * out_dim];
-
-        for t in 0..num_merged {
-            let token = &merged[t * merged_dim..(t + 1) * merged_dim];
-            self.fc1.forward(token, &mut fc1_buf);
-            gelu_inplace(&mut fc1_buf);
-            self.fc2.forward(&fc1_buf, &mut output[t * out_dim..(t + 1) * out_dim]);
-        }
+        self.fc2.forward_batch(&fc1_out, num_merged, &mut output);
 
         output
     }

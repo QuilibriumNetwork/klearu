@@ -49,16 +49,6 @@ impl TemporalTransformerBlock {
         let total = n_seq * num_frames * d;
         assert_eq!(x.len(), total);
 
-        fn blk_nan(name: &str, data: &[f32]) {
-            let nan = data.iter().filter(|v| v.is_nan()).count();
-            let inf = data.iter().filter(|v| v.is_infinite()).count();
-            if nan + inf > 0 {
-                let mut mx = 0.0f32;
-                for &v in data { if v.is_finite() { mx = mx.max(v.abs()); } }
-                eprintln!("[BLOCK TRACE] {name}: NaN={nan} Inf={inf}/{} max_abs={mx:.4}", data.len());
-            }
-        }
-
         // Apply learned positional embedding before attention.
         if let Some(pe) = &self.pos_embed {
             let max_f = self.pos_embed_max_frames;
@@ -71,7 +61,6 @@ impl TemporalTransformerBlock {
                     }
                 }
             }
-            blk_nan("after_pos_embed", x);
         }
 
         // Norm1 + attn1 (temporal self-attention) + residual.
@@ -80,16 +69,13 @@ impl TemporalTransformerBlock {
             let off = i * d;
             self.norm1.forward_inplace(&mut normed[off..off + d]);
         }
-        blk_nan("after_norm1", &normed);
         let mut attn_out = vec![0.0f32; total];
         self.attn1.forward(
             &normed, &normed,
             n_seq, num_frames, num_frames,
             false, &mut attn_out,
         );
-        blk_nan("after_attn1", &attn_out);
         for i in 0..total { x[i] += attn_out[i]; }
-        blk_nan("after_attn1_residual", x);
 
         // Norm2 + attn2 (second self-attention) + residual.
         let mut normed2 = x.to_vec();
@@ -97,14 +83,12 @@ impl TemporalTransformerBlock {
             let off = i * d;
             self.norm2.forward_inplace(&mut normed2[off..off + d]);
         }
-        blk_nan("after_norm2", &normed2);
         let mut attn2_out = vec![0.0f32; total];
         self.attn2.forward(
             &normed2, &normed2,
             n_seq, num_frames, num_frames,
             false, &mut attn2_out,
         );
-        blk_nan("after_attn2", &attn2_out);
         for i in 0..total { x[i] += attn2_out[i]; }
 
         // Norm3 + GEGLU feedforward + residual.
@@ -118,7 +102,6 @@ impl TemporalTransformerBlock {
         let tokens = n_seq * num_frames;
         let mut projected = vec![0.0f32; tokens * half * 2];
         self.ff_net_0.forward_batch(x, &mut projected);
-        blk_nan("after_ff_net_0", &projected);
         // GEGLU split: val * GELU(gate)
         let mut gated = vec![0.0f32; tokens * half];
         for i in 0..tokens {
@@ -129,15 +112,12 @@ impl TemporalTransformerBlock {
                 gated[i * half + j] = val * gelu;
             }
         }
-        blk_nan("after_geglu", &gated);
         // Project back to inner_dim.
         let mut ff_out = vec![0.0f32; total];
         self.ff_net_2.forward_batch(&gated, &mut ff_out);
-        blk_nan("after_ff_net_2", &ff_out);
         for i in 0..total {
             x[i] = residual[i] + ff_out[i]; // residual
         }
-        blk_nan("after_ff_residual", x);
     }
 }
 
@@ -157,22 +137,20 @@ impl TemporalTransformerBlock {
             pos_embed_add_f16_gpu(x, &pe_buf, num_frames, self.pos_embed_max_frames, d);
         }
 
-        // norm1 + attn1 (self) + residual
+        // norm1 + attn1 (fused QKV self-attn) + residual
         let n1_g = weight_f16_buffer(&self.norm1.gamma);
         let n1_b = weight_f16_buffer(&self.norm1.beta);
         let x_norm = layer_norm_f16_gpu_out(x, &n1_g, &n1_b, d, self.norm1.eps);
-        let sa1 = self.attn1.forward_gpu(
-            &x_norm, &x_norm, n_seq, num_frames, num_frames, false);
+        let sa1 = self.attn1.forward_gpu_self(&x_norm, n_seq, num_frames);
         drop(x_norm);
         eadd_f16_gpu(x, &sa1);
         drop(sa1);
 
-        // norm2 + attn2 (self) + residual
+        // norm2 + attn2 (fused QKV self-attn) + residual
         let n2_g = weight_f16_buffer(&self.norm2.gamma);
         let n2_b = weight_f16_buffer(&self.norm2.beta);
         let x_norm2 = layer_norm_f16_gpu_out(x, &n2_g, &n2_b, d, self.norm2.eps);
-        let sa2 = self.attn2.forward_gpu(
-            &x_norm2, &x_norm2, n_seq, num_frames, num_frames, false);
+        let sa2 = self.attn2.forward_gpu_self(&x_norm2, n_seq, num_frames);
         drop(x_norm2);
         eadd_f16_gpu(x, &sa2);
         drop(sa2);
@@ -209,6 +187,10 @@ fn fast_erf(x: f32) -> f32 {
 /// GroupNorm → proj_in → N blocks → proj_out, with sinusoidal pos-embed.
 pub struct TemporalTransformer {
     pub norm: GroupNorm,
+    /// True when the motion adapter loaded explicit `norm.weight`/`norm.bias`
+    /// (AnimateDiff v1.5). False for adapters without an outer GroupNorm (SDXL
+    /// beta), keeping CPU and GPU paths identical in both cases.
+    pub has_norm: bool,
     pub proj_in: Linear,
     pub blocks: Vec<TemporalTransformerBlock>,
     pub proj_out: Linear,
@@ -243,15 +225,9 @@ impl TemporalTransformer {
         for i in 0..inner_dim.min(channels) {
             proj_out.weight[i * inner_dim + i] = 1.0;
         }
-        // Verify identity init.
-        let pi_diag: f32 = (0..channels.min(inner_dim)).map(|i| proj_in.weight[i * channels + i]).sum();
-        let po_diag: f32 = (0..inner_dim.min(channels)).map(|i| proj_out.weight[i * inner_dim + i]).sum();
-        let pi_sum: f64 = proj_in.weight.iter().map(|v| *v as f64).sum();
-        let po_sum: f64 = proj_out.weight.iter().map(|v| *v as f64).sum();
-        eprintln!("[TEMPORAL INIT] c={channels} d={inner_dim} proj_in: diag_sum={pi_diag} total_sum={pi_sum:.1} len={}, proj_out: diag_sum={po_diag} total_sum={po_sum:.1} len={}",
-            proj_in.weight.len(), proj_out.weight.len());
         Self {
             norm: GroupNorm::new(32, channels, 1e-6),
+            has_norm: false,
             proj_in,
             blocks,
             proj_out,
@@ -277,27 +253,20 @@ impl TemporalTransformer {
         let bf = batch * num_frames;
         assert_eq!(x.len(), bf * c * h * w);
 
-        fn nan_stats(name: &str, data: &[f32]) {
-            let nan = data.iter().filter(|v| v.is_nan()).count();
-            let inf = data.iter().filter(|v| v.is_infinite()).count();
-            if nan + inf > 0 {
-                let mut mn = f32::INFINITY;
-                let mut mx = f32::NEG_INFINITY;
-                for &v in data { if v.is_finite() { mn = mn.min(v); mx = mx.max(v); } }
-                eprintln!("[TEMPORAL TRACE] {name}: NaN={nan} Inf={inf} / {} | finite range=[{mn:.4}, {mx:.4}]",
-                    data.len());
+        // Apply outer GroupNorm only when the motion adapter loaded norm weights
+        // (matching `forward_gpu`).
+        let normed_buf;
+        let src: &[f32] = if self.has_norm {
+            let mut n = x.to_vec();
+            for s in 0..bf {
+                let off = s * c * h * w;
+                self.norm.forward_inplace(&mut n[off..off + c * h * w], c, h, w);
             }
-        }
-
-        nan_stats("input", x);
-
-        // GroupNorm per sample.
-        let mut normed = x.to_vec();
-        for s in 0..bf {
-            let off = s * c * h * w;
-            self.norm.forward_inplace(&mut normed[off..off + c * h * w], c, h, w);
-        }
-        nan_stats("after_groupnorm", &normed);
+            normed_buf = n;
+            &normed_buf
+        } else {
+            x
+        };
 
         // Reshape [bf, c, h, w] → [b*h*w, f, c].
         let bhw = batch * h * w;
@@ -310,7 +279,7 @@ impl TemporalTransformer {
                         let sp = b * h * w + hi * w + wi;
                         for ci in 0..c {
                             temporal[sp * num_frames * c + f * c + ci] =
-                                normed[src_s * c * h * w + ci * h * w + hi * w + wi];
+                                src[src_s * c * h * w + ci * h * w + hi * w + wi];
                         }
                     }
                 }
@@ -321,18 +290,15 @@ impl TemporalTransformer {
         let tokens = bhw * num_frames;
         let mut proj = vec![0.0f32; tokens * d];
         self.proj_in.forward_batch(&temporal, &mut proj);
-        nan_stats("after_proj_in", &proj);
 
         // Temporal transformer blocks.
-        for (bi, block) in self.blocks.iter().enumerate() {
+        for block in &self.blocks {
             block.forward(&mut proj, bhw, num_frames);
-            nan_stats(&format!("after_block_{bi}"), &proj);
         }
 
         // proj_out: [bhw * f, d] → [bhw * f, c].
         let mut proj_back = vec![0.0f32; tokens * c];
         self.proj_out.forward_batch(&proj, &mut proj_back);
-        nan_stats("after_proj_out", &proj_back);
 
         // Reshape [b*h*w, f, c] → [bf, c, h, w] and add to x (residual).
         for b in 0..batch {
@@ -364,11 +330,23 @@ impl TemporalTransformer {
     ) {
         use crate::metal_backend::*;
         let c = self.channels;
+        let bf = batch * num_frames;
 
-        // Reshape [B*F, C, H, W] → [B*H*W, F, C] directly — no outer
-        // GroupNorm (the adapter doesn't include norm weights, and the
-        // reference AnimateDiff impl feeds features directly to temporal).
-        let temporal = temporal_reshape_to_f16_gpu(x, batch, num_frames, c, h, w);
+        // Apply outer GroupNorm iff the adapter loaded norm weights (exact parity
+        // with CPU `forward`).
+        let normed_opt = if self.has_norm {
+            let mut normed = x.clone_data();
+            let ng = weight_f16_buffer(&self.norm.gamma);
+            let nb = weight_f16_buffer(&self.norm.beta);
+            groupnorm_f16_gpu(&mut normed, &ng, &nb, bf, c, h, w, self.norm.num_groups, self.norm.eps);
+            Some(normed)
+        } else {
+            None
+        };
+        let src = normed_opt.as_ref().unwrap_or(x);
+
+        let temporal = temporal_reshape_to_f16_gpu(src, batch, num_frames, c, h, w);
+        drop(normed_opt);
 
         let mut proj = self.proj_in.forward_gpu(&temporal);
         drop(temporal);

@@ -36,34 +36,37 @@ impl ConvNextBlock {
         let mut conv_out = vec![0.0f32; dim * spatial];
         self.dwconv.forward(input, h, w, &mut conv_out);
 
-        // Permute to [H*W, C], apply norm + MLP, permute back
-        let mut fc1_buf = vec![0.0f32; 4 * dim];
-        let mut fc2_buf = vec![0.0f32; dim];
-
+        // Transpose [C, H*W] -> [H*W, C] and apply LayerNorm per spatial position
+        let mut tokens = vec![0.0f32; spatial * dim];
+        for c in 0..dim {
+            let src = &conv_out[c * spatial..(c + 1) * spatial];
+            for p in 0..spatial {
+                tokens[p * dim + c] = src[p];
+            }
+        }
         for p in 0..spatial {
-            // Gather channel values for this spatial position
-            let mut token = vec![0.0f32; dim];
-            for c in 0..dim {
-                token[c] = conv_out[c * spatial + p];
+            self.norm.forward(&mut tokens[p * dim..(p + 1) * dim]);
+        }
+
+        // Batched fc1 -> GELU -> optional spatial GRN (V2) -> batched fc2
+        let mut hidden_buf = self.fc1.forward_batch_alloc(&tokens, spatial);
+        gelu_inplace(&mut hidden_buf);
+        if let Some(ref grn) = self.grn {
+            grn.forward_batch(&mut hidden_buf, spatial);
+        }
+        let mut out_tokens = self.fc2.forward_batch_alloc(&hidden_buf, spatial);
+
+        if let Some(ref ls) = self.layer_scale {
+            for p in 0..spatial {
+                ls.forward(&mut out_tokens[p * dim..(p + 1) * dim]);
             }
+        }
 
-            self.norm.forward(&mut token);
-            self.fc1.forward(&token, &mut fc1_buf);
-            gelu_inplace(&mut fc1_buf);
-
-            if let Some(ref grn) = self.grn {
-                grn.forward(&mut fc1_buf);
-            }
-
-            self.fc2.forward(&fc1_buf, &mut fc2_buf);
-
-            if let Some(ref ls) = self.layer_scale {
-                ls.forward(&mut fc2_buf);
-            }
-
-            // Residual and scatter back
-            for c in 0..dim {
-                input[c * spatial + p] += fc2_buf[c];
+        // Residual scatter-add [H*W, C] -> [C, H*W]
+        for c in 0..dim {
+            let dst = &mut input[c * spatial..(c + 1) * spatial];
+            for p in 0..spatial {
+                dst[p] += out_tokens[p * dim + c];
             }
         }
     }

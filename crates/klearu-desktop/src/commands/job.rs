@@ -10,6 +10,7 @@ use tauri::State;
 use tokio::process::Command;
 
 use crate::engine::jobs::{parse_distill, parse_img_train, tail_log};
+pub use crate::engine::jobs::{ImgTrainArgs, TrainImageArgs};
 use std::sync::Arc;
 use crate::error::{DesktopError, Result};
 use crate::memory::JobRow;
@@ -55,55 +56,34 @@ pub fn job_log_tail(
 
 // ---- launch: img_train ----------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-pub struct ImgTrainArgs {
-    pub manifest: String,
-    pub out: String,
-    pub steps: u64,
-    #[serde(default = "default_lr")]
-    pub lr: f32,
-    #[serde(default = "default_log_every")]
-    pub log_every: u64,
-    #[serde(default)]
-    pub seed: Option<u64>,
-    #[serde(default)]
-    pub resume: Option<String>,
-    #[serde(default)]
-    pub bpe: Option<String>,
-    /// Path to the `img_train` binary. Falls back to `target/{release,debug}/img_train`.
-    #[serde(default)]
-    pub binary_path: Option<String>,
-    /// Optional user-supplied label for the jobs list.
-    #[serde(default)]
-    pub label: Option<String>,
-}
-fn default_lr() -> f32 { 3e-4 }
-fn default_log_every() -> u64 { 100 }
-
-#[tauri::command]
-pub async fn job_train_image(
-    workspace: State<'_, Arc<Workspace>>,
-    args: ImgTrainArgs,
-) -> Result<i64> {
+/// Shared implementation of `job_train_image` used by both Tauri IPC and the
+/// embedded LAN server.
+pub async fn spawn_train_image(workspace: &Workspace, args: TrainImageArgs) -> Result<i64> {
     workspace.require_not_incognito("image training (writes checkpoint + logs to disk)")?;
     let binary = resolve_binary(args.binary_path.as_deref(), "img_train", "KLEARU_IMG_TRAIN")?;
-    let mut cmd = Command::new(&binary);
-    cmd.arg("--manifest").arg(&args.manifest);
-    cmd.arg("--out").arg(&args.out);
-    cmd.arg("--steps").arg(args.steps.to_string());
-    cmd.arg("--lr").arg(args.lr.to_string());
-    cmd.arg("--log-every").arg(args.log_every.to_string());
-    if let Some(s) = args.seed { cmd.arg("--seed").arg(s.to_string()); }
-    if let Some(r) = args.resume.as_deref() { cmd.arg("--resume").arg(r); }
-    if let Some(b) = args.bpe.as_deref() { cmd.arg("--bpe").arg(b); }
+    let cmd = args.build_command(&binary);
 
     let memory = workspace.memory.clone();
     let data_dir = workspace.data_dir();
-    let label = args.label.unwrap_or_else(|| format!("img_train · {} steps", args.steps));
+    let label = args
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("img_train · {} steps", args.steps));
     workspace
         .jobs
         .spawn(memory, data_dir, "train_image", &label, cmd, parse_img_train)
         .await
+}
+
+#[tauri::command]
+pub async fn job_train_image(
+    workspace: State<'_, Arc<Workspace>>,
+    args: TrainImageArgs,
+) -> Result<i64> {
+    spawn_train_image(&workspace, args).await
 }
 
 // ---- launch: distill (Python subprocess) ----------------------------------

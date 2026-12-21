@@ -86,6 +86,9 @@ pub fn run(context: tauri::Context) {
             #[cfg(target_os = "macos")]
             commands::image::wan_video_generate,
             commands::image::image_abort,
+            commands::image::image_checkpoint_info,
+            commands::image::image_scan_folder,
+            commands::image::image_classify_paths,
             commands::image::image_list,
             commands::image::image_delete,
             commands::settings::settings_get,

@@ -77,6 +77,35 @@ impl WanVaeConfig {
         Ok(serde_json::from_str(s)?)
     }
 
+    /// Canonical Qwen-Image VAE hyperparameters (used by Krea 2 when loading a
+    /// standalone single-file `.safetensors`/`.gguf` VAE or an all-in-one
+    /// bundled checkpoint without a companion `config.json`).
+    pub fn qwen_image() -> Self {
+        Self {
+            base_dim: 96,
+            decoder_base_dim: None,
+            z_dim: 16,
+            dim_mult: vec![1, 2, 4, 4],
+            num_res_blocks: 2,
+            attn_scales: Vec::new(),
+            temperal_downsample: vec![false, true, true],
+            dropout: 0.0,
+            in_channels: 3,
+            out_channels: 0,
+            patch_size: 1,
+            is_residual: false,
+            clip_output: false,
+            latents_mean: vec![
+                -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+                0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+            ],
+            latents_std: vec![
+                2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+                3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.916,
+            ],
+        }
+    }
+
     /// Decoder first-stage width, defaulting to the encoder's.
     pub fn decoder_dim(&self) -> usize {
         self.decoder_base_dim.unwrap_or(self.base_dim)

@@ -1,11 +1,12 @@
 use super::{Bucket, NeuronId};
 use serde::{Deserialize, Serialize};
 
-/// Fixed-capacity FIFO bucket.
+/// Fixed-capacity FIFO bucket with lazy allocation and deduplication.
 ///
-/// When the bucket is full, the oldest entry is evicted (removed from index 0).
-/// This is O(capacity) per eviction but capacity is small (typically 128), so
-/// the constant overhead is negligible compared to hashing costs.
+/// Storage grows lazily from an empty `Vec::new()` up to `capacity` so unused
+/// buckets incur zero heap allocations. Re-inserting an already-present
+/// `NeuronId` is a no-op (preventing duplicates from evicting valid neurons).
+/// Removal preserves strict FIFO ordering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FifoBucket {
     data: Vec<NeuronId>,
@@ -13,18 +14,29 @@ pub struct FifoBucket {
 }
 
 impl FifoBucket {
-    /// Create a new FIFO bucket with the given capacity.
+    /// Create a new lazily-allocated FIFO bucket with the given capacity.
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "bucket capacity must be positive");
         Self {
-            data: Vec::with_capacity(capacity),
+            data: Vec::new(),
             capacity,
         }
+    }
+
+    /// Maximum capacity of this bucket.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 }
 
 impl Bucket for FifoBucket {
     fn insert(&mut self, id: NeuronId) {
+        // Deduplicate: never store the same NeuronId twice or let a duplicate
+        // evict an existing valid neuron.
+        if self.data.contains(&id) {
+            return;
+        }
         if self.data.len() >= self.capacity {
             // Evict the oldest entry (front of the Vec).
             self.data.remove(0);
@@ -34,7 +46,9 @@ impl Bucket for FifoBucket {
 
     fn remove(&mut self, id: NeuronId) -> bool {
         if let Some(pos) = self.data.iter().position(|&x| x == id) {
-            self.data.swap_remove(pos);
+            // Preserve FIFO insertion order (unlike swap_remove, which moves
+            // the newest element to `pos` and corrupts eviction order).
+            self.data.remove(pos);
             true
         } else {
             false
@@ -59,10 +73,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_new_bucket() {
-        let b = FifoBucket::new(4);
+    fn test_new_bucket_is_lazily_allocated() {
+        let b = FifoBucket::new(128);
         assert!(b.is_empty());
         assert_eq!(b.len(), 0);
+        assert_eq!(b.data.capacity(), 0, "empty bucket must not eagerly allocate");
     }
 
     #[test]
@@ -82,6 +97,19 @@ mod tests {
     }
 
     #[test]
+    fn test_insert_deduplicates_without_eviction() {
+        let mut b = FifoBucket::new(3);
+        b.insert(10);
+        b.insert(20);
+        b.insert(30);
+        // Re-inserting an existing ID must NOT duplicate it or evict 10.
+        b.insert(20);
+        b.insert(30);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.contents(), &[10, 20, 30]);
+    }
+
+    #[test]
     fn test_insert_evicts_oldest_when_full() {
         let mut b = FifoBucket::new(3);
         b.insert(10);
@@ -89,11 +117,9 @@ mod tests {
         b.insert(30);
         assert_eq!(b.contents(), &[10, 20, 30]);
 
-        // Inserting a 4th should evict 10 (oldest).
         b.insert(40);
         assert_eq!(b.len(), 3);
-        assert!(!b.contents().contains(&10));
-        assert!(b.contents().contains(&40));
+        assert_eq!(b.contents(), &[20, 30, 40]);
     }
 
     #[test]
@@ -101,16 +127,30 @@ mod tests {
         let mut b = FifoBucket::new(2);
         b.insert(1);
         b.insert(2);
-        // Full: [1, 2]
 
-        b.insert(3); // evict 1 -> [2, 3]
+        b.insert(3);
         assert_eq!(b.contents(), &[2, 3]);
 
-        b.insert(4); // evict 2 -> [3, 4]
+        b.insert(4);
         assert_eq!(b.contents(), &[3, 4]);
 
-        b.insert(5); // evict 3 -> [4, 5]
+        b.insert(5);
         assert_eq!(b.contents(), &[4, 5]);
+    }
+
+    #[test]
+    fn test_remove_preserves_fifo_order() {
+        let mut b = FifoBucket::new(3);
+        b.insert(1);
+        b.insert(2);
+        b.insert(3);
+        // Removing front element (1) must keep [2, 3] in FIFO order so 2 is evicted next, not 3!
+        assert!(b.remove(1));
+        assert_eq!(b.contents(), &[2, 3]);
+
+        b.insert(4); // [2, 3, 4]
+        b.insert(5); // evicts 2 -> [3, 4, 5]
+        assert_eq!(b.contents(), &[3, 4, 5]);
     }
 
     #[test]
@@ -121,7 +161,7 @@ mod tests {
         b.insert(3);
         assert!(b.remove(2));
         assert_eq!(b.len(), 2);
-        assert!(!b.contents().contains(&2));
+        assert_eq!(b.contents(), &[1, 3]);
     }
 
     #[test]

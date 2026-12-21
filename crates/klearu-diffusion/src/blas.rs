@@ -92,24 +92,33 @@ mod matrixmultiply_backend {
 // combined; in that case Metal wins for sgemm_row_major and Accelerate is
 // available as a fallback (callers can opt in via crate::blas::sgemm_*
 // directly if they want CPU-side matmul on a Metal-enabled build).
+#[cfg(all(feature = "metal", feature = "accelerate"))]
+fn force_mps_fp16_sync() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("KLEARU_FORCE_MPS_FP16_SYNC").is_some()
+            && std::env::var_os("KLEARU_DISABLE_MPS_FP16").is_none()
+    })
+}
+
 #[cfg(all(feature = "metal", not(feature = "accelerate")))]
 pub fn sgemm_row_major(
     m: usize, n: usize, k: usize,
     alpha: f32,
-    a: &[f32], _lda: usize,
-    b: &[f32], _ldb: usize,
+    a: &[f32], lda: usize,
+    b: &[f32], ldb: usize,
     beta: f32,
-    c: &mut [f32], _ldc: usize,
+    c: &mut [f32], ldc: usize,
 ) {
-    // Metal kernel only supports alpha=1, beta=0 (the only pattern our pipeline uses).
-    if alpha != 1.0 || beta != 0.0 {
-        // Fall back to matrixmultiply for non-default scaling.
+    // Metal kernel only supports alpha=1, beta=0 and packed row-major strides.
+    if alpha != 1.0 || beta != 0.0 || lda != k || ldb != n || ldc != n {
+        // Fall back to matrixmultiply for non-default scaling or non-packed strides.
         unsafe {
             matrixmultiply::sgemm(
                 m, k, n, alpha,
-                a.as_ptr(), _lda as isize, 1,
-                b.as_ptr(), _ldb as isize, 1,
-                beta, c.as_mut_ptr(), _ldc as isize, 1,
+                a.as_ptr(), lda as isize, 1,
+                b.as_ptr(), ldb as isize, 1,
+                beta, c.as_mut_ptr(), ldc as isize, 1,
             );
         }
         return;
@@ -136,8 +145,7 @@ pub fn sgemm_row_major(
     // (which take pre-uploaded GPU buffers, not f32 slices), so they aren't
     // affected by this. Set `KLEARU_FORCE_MPS_FP16_SYNC=1` to opt back into
     // the sync MPS path for benchmarking.
-    if std::env::var_os("KLEARU_FORCE_MPS_FP16_SYNC").is_some()
-        && std::env::var_os("KLEARU_DISABLE_MPS_FP16").is_none()
+    if force_mps_fp16_sync()
         && alpha == 1.0 && beta == 0.0 && (m * n * k) >= (1 << 28)
         && lda == k && ldb == n && ldc == n
     {
@@ -163,10 +171,7 @@ pub fn sgemm_a_btrans(
     // (GPU-buffer interface) and isn't affected. Set
     // `KLEARU_FORCE_MPS_FP16_SYNC=1` to re-enable the sync MPS path.
     #[cfg(all(feature = "metal", feature = "accelerate"))]
-    if std::env::var_os("KLEARU_FORCE_MPS_FP16_SYNC").is_some()
-        && std::env::var_os("KLEARU_DISABLE_MPS_FP16").is_none()
-        && (m * n * k) >= (1 << 28)
-    {
+    if force_mps_fp16_sync() && (m * n * k) >= (1 << 28) {
         crate::metal_backend::sgemm_metal_f16_a_btrans(m, n, k, a, b, c);
         return;
     }
@@ -212,6 +217,64 @@ pub fn sgemm_a_btrans(
                 a.as_ptr(), k as c_int,
                 b.as_ptr(), k as c_int,
                 0.0,
+                c.as_mut_ptr(), n as c_int,
+            );
+        }
+    }
+}
+
+/// `C[m, n] = alpha * A^T[m, k] * B[k, n] + beta * C[m, n]`.
+///
+/// Physical `a` is `[k, m]` row-major (stride `lda = m`), physical `b` is
+/// `[k, n]` row-major (stride `ldb = n`), and `c` is `[m, n]` row-major.
+/// Avoids materialising `A^T` for backward weight-gradient matmuls (`grad_y^T @ x`).
+pub fn sgemm_atrans_b(
+    m: usize, n: usize, k: usize,
+    alpha: f32,
+    a: &[f32],
+    b: &[f32],
+    beta: f32,
+    c: &mut [f32],
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    #[cfg(not(feature = "accelerate"))]
+    unsafe {
+        matrixmultiply::sgemm(
+            m, k, n,
+            alpha,
+            a.as_ptr(), 1, m as isize,        // A^T: physical [k, m] viewed as [m, k]
+            b.as_ptr(), n as isize, 1,        // B row-major [k, n]
+            beta,
+            c.as_mut_ptr(), n as isize, 1,    // C row-major [m, n]
+        );
+    }
+    #[cfg(feature = "accelerate")]
+    {
+        use std::os::raw::c_int;
+        const ROW_MAJOR: c_int = 101;
+        const NO_TRANS: c_int = 111;
+        const TRANS: c_int = 112;
+        extern "C" {
+            fn cblas_sgemm(
+                order: c_int, transa: c_int, transb: c_int,
+                m: c_int, n: c_int, k: c_int,
+                alpha: f32,
+                a: *const f32, lda: c_int,
+                b: *const f32, ldb: c_int,
+                beta: f32,
+                c: *mut f32, ldc: c_int,
+            );
+        }
+        unsafe {
+            cblas_sgemm(
+                ROW_MAJOR, TRANS, NO_TRANS,
+                m as c_int, n as c_int, k as c_int,
+                alpha,
+                a.as_ptr(), m as c_int,
+                b.as_ptr(), n as c_int,
+                beta,
                 c.as_mut_ptr(), n as c_int,
             );
         }
