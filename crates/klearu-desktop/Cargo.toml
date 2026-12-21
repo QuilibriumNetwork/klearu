@@ -10,6 +10,11 @@ repository.workspace = true
 name = "klearu_desktop"
 path = "src/lib.rs"
 
+[features]
+default = []
+cuda = ["klearu-llm/cuda", "klearu-diffusion/cuda", "klearu-vision/cuda"]
+hip = ["klearu-llm/hip", "klearu-diffusion/hip", "klearu-vision/hip"]
+
 [dependencies]
 tauri = { workspace = true }
 tauri-plugin-dialog = { workspace = true }

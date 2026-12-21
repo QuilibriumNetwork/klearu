@@ -51,6 +51,7 @@ const SETTING_KEYS = [
   'image.amg_denoise',
   'image.deepcache',
   'image.tome_ratio',
+  'image.gpu_backend',
 ] as const;
 
 type SettingKey = typeof SETTING_KEYS[number];
@@ -82,6 +83,7 @@ interface ImageSettings {
   'image.amg_denoise'?: string;
   'image.deepcache'?: string;
   'image.tome_ratio'?: string;
+  'image.gpu_backend'?: string;
 }
 
 export default function ImagePanel({ onUseAsInput }: { onUseAsInput?: (img: StoredImage) => void } = {}) {
@@ -360,6 +362,7 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
   const amgDenoiseVal = settings['image.amg_denoise'] || 'none';
   const deepcacheVal = settings['image.deepcache'] || '0';
   const tomeRatioVal = settings['image.tome_ratio'] || '';
+  const gpuBackendVal = settings['image.gpu_backend'] || 'auto';
   const hasExoticAccel =
     (weightQuantVal !== 'bf16' && weightQuantVal !== 'none')
     || (wyRankVal !== '0' && wyRankVal !== '')
@@ -367,7 +370,8 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
     || (exoticAttnVal !== 'none' && exoticAttnVal !== '')
     || (amgDenoiseVal !== 'none' && amgDenoiseVal !== '')
     || (deepcacheVal !== '0' && deepcacheVal !== '')
-    || tomeRatioVal !== '';
+    || tomeRatioVal !== ''
+    || (gpuBackendVal !== 'auto' && gpuBackendVal !== '');
 
   const missingCount = useMemo(
     () => (checkpointInfo?.slots ?? []).filter((s) => s.state === 'missing' || s.state === 'invalid').length,
@@ -867,6 +871,20 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
           <div className="space-y-2 pl-2 border-l border-gray-800">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">GPU backend</label>
+                <select
+                  value={gpuBackendVal}
+                  onChange={(e) => onSet('image.gpu_backend', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="auto">Auto</option>
+                  <option value="metal">Metal (Apple)</option>
+                  <option value="cuda">CUDA (NVIDIA)</option>
+                  <option value="hip">HIP (AMD ROCm)</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
                 <label className="text-xs text-gray-300 w-36 shrink-0">Weight quantization</label>
                 <select
                   value={weightQuantVal}
@@ -991,7 +1009,7 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
               </div>
             </div>
             <div className="text-[11px] text-gray-500">
-              Weight, WY, and text-encoder quantization reload cached weights on next generate; attention, AMG, DeepCache, and ToMe apply immediately.
+              GPU backend, weight, WY, and text-encoder quantization reload cached weights on next generate; attention, AMG, DeepCache, and ToMe apply immediately.
             </div>
           </div>
         )}

@@ -119,6 +119,10 @@ pub struct DiffusionConfig {
     /// Token Merging (ToMeSD) ratio (`image.tome_ratio`: e.g. `0.25`, `0.5`).
     #[serde(default)]
     pub tome_ratio: Option<f32>,
+    /// GPU compute backend (`image.gpu_backend`):
+    /// `None` / `"auto"` | `"metal"` | `"cuda"` | `"hip"` | `"cpu"`.
+    #[serde(default)]
+    pub gpu_backend: Option<String>,
 }
 
 /// Process-wide tracker for `KLEARU_*` environment variables mutated by
@@ -179,6 +183,7 @@ impl DiffusionConfig {
             tome_ratio: get("image.tome_ratio")
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|&r| r.is_finite() && r > 0.0),
+            gpu_backend: get("image.gpu_backend"),
         }
     }
 
@@ -201,7 +206,14 @@ impl DiffusionConfig {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty() && !matches!(s.as_str(), "none" | "off"))
             .unwrap_or_else(|| "none".to_string());
-        format!("wq={wq}|wy={}|teq={teq}", self.wy_rank)
+        let gpu = self
+            .gpu_backend
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "auto" | "default"))
+            .map(|s| if s == "rocm" { "hip".to_string() } else { s })
+            .unwrap_or_else(|| "auto".to_string());
+        format!("wq={wq}|wy={}|teq={teq}|gpu={gpu}", self.wy_rank)
     }
 
     /// Apply this config's exotic linear-algebra & acceleration knobs to the
@@ -356,6 +368,23 @@ impl DiffusionConfig {
             set_env(&mut owned, "KLEARU_TOME_RATIO", &s);
         } else {
             clear_env(&mut owned, "KLEARU_TOME_RATIO", false);
+        }
+
+        // 8. GPU compute backend (`KLEARU_GPU_BACKEND`)
+        match self.gpu_backend.as_deref() {
+            Some(raw) => {
+                let t = raw.trim().to_ascii_lowercase();
+                if t.is_empty() || matches!(t.as_str(), "auto" | "default") {
+                    clear_env(&mut owned, "KLEARU_GPU_BACKEND", true);
+                } else {
+                    let norm = match t.as_str() {
+                        "rocm" => "hip",
+                        other => other,
+                    };
+                    set_env(&mut owned, "KLEARU_GPU_BACKEND", norm);
+                }
+            }
+            None => clear_env(&mut owned, "KLEARU_GPU_BACKEND", false),
         }
     }
 }
@@ -2297,6 +2326,7 @@ mod tests {
             "KLEARU_AMG_DENOISE",
             "KLEARU_SD_DEEPCACHE",
             "KLEARU_TOME_RATIO",
+            "KLEARU_GPU_BACKEND",
         ];
         let saved: Vec<(&str, Option<String>)> = env_keys
             .iter()
@@ -2314,6 +2344,7 @@ mod tests {
         store.settings_set("image.amg_denoise", "3:0.15").unwrap();
         store.settings_set("image.deepcache", "2").unwrap();
         store.settings_set("image.tome_ratio", "0.25").unwrap();
+        store.settings_set("image.gpu_backend", "cuda").unwrap();
 
         let cfg = DiffusionConfig::from_memory(&store);
         assert_eq!(cfg.weight_quant.as_deref(), Some("leech2.5"));
@@ -2324,6 +2355,7 @@ mod tests {
         assert_eq!(cfg.amg_denoise.as_deref(), Some("3:0.15"));
         assert_eq!(cfg.deepcache_interval, 2);
         assert!((cfg.tome_ratio.unwrap() - 0.25).abs() < 1e-6);
+        assert_eq!(cfg.gpu_backend.as_deref(), Some("cuda"));
 
         // Resident cache signature changes when load-time quant/WY/text-encoder changes,
         // but remains identical when runtime-only knobs change.
@@ -2350,6 +2382,10 @@ mod tests {
         cfg_te_change.text_encoder_quant = Some("e8-3".into());
         assert_ne!(sig1, sd_resident_signature(ck, tok, None, &cfg_te_change));
 
+        let mut cfg_gpu_change = cfg.clone();
+        cfg_gpu_change.gpu_backend = Some("hip".into());
+        assert_ne!(sig1, sd_resident_signature(ck, tok, None, &cfg_gpu_change));
+
         // Applying runtime env sets every configured KLEARU_* variable.
         cfg.apply_runtime_env();
         assert_eq!(std::env::var("KLEARU_WEIGHT_QUANT").ok().as_deref(), Some("leech2.5"));
@@ -2362,17 +2398,20 @@ mod tests {
         assert_eq!(std::env::var("KLEARU_AMG_DENOISE").ok().as_deref(), Some("3:0.15"));
         assert_eq!(std::env::var("KLEARU_SD_DEEPCACHE").ok().as_deref(), Some("2"));
         assert_eq!(std::env::var("KLEARU_TOME_RATIO").ok().as_deref(), Some("0.25"));
+        assert_eq!(std::env::var("KLEARU_GPU_BACKEND").ok().as_deref(), Some("cuda"));
 
-        // Switching to HSS + E8 text encoder swaps mutually exclusive env vars.
+        // Switching to HSS + E8 text encoder + ROCm/HIP swaps env vars cleanly.
         let mut cfg_hss = cfg.clone();
         cfg_hss.exotic_attn = Some("hss".into());
         cfg_hss.exotic_attn_param = None;
         cfg_hss.text_encoder_quant = Some("e8-3".into());
+        cfg_hss.gpu_backend = Some("rocm".into());
         cfg_hss.apply_runtime_env();
         assert_eq!(std::env::var("KLEARU_HSS_ATTN").ok().as_deref(), Some("1"));
         assert!(std::env::var("KLEARU_EXOTIC_ATTN").is_err());
         assert_eq!(std::env::var("KLEARU_TEXT_ENCODER_E8").ok().as_deref(), Some("3"));
         assert!(std::env::var("KLEARU_TEXT_ENCODER_LEECH").is_err());
+        assert_eq!(std::env::var("KLEARU_GPU_BACKEND").ok().as_deref(), Some("hip"));
 
         // Resetting everything clears Desktop-owned env vars cleanly.
         DiffusionConfig::default().apply_runtime_env();

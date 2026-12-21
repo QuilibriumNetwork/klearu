@@ -1028,4 +1028,171 @@ mod tests {
             }
         }
     }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt() + 1e-12)
+    }
+
+    #[test]
+    fn test_gpu_exotic_etf_cayley_ldr_matches_cpu() {
+        use crate::model::ExoticMlpType;
+
+        for use_rope_2d in [false, true] {
+            let mut cfg = ImageTransformerConfig::pilot();
+            cfg.vocab_text = 64;
+            cfg.vocab_image = 32;
+            cfg.hidden_size = 128; // power-of-2 in 4..=512 (native GPU ETF + LDR FFT)
+            cfg.num_layers = 2;
+            cfg.num_heads = 2; // head_dim = 64 (native FlashAttention kernel)
+            cfg.mlp_intermediate = 256;
+            cfg.max_text_len = 8;
+            cfg.image_grid_h = 2;
+            cfg.image_grid_w = 3;
+            cfg.bos_token = 64;
+            cfg.sep_image_token = 65;
+            cfg.eos_token = 66;
+            cfg.stable_image_positions = use_rope_2d;
+            cfg.use_rope_2d = use_rope_2d;
+            cfg.mlp_type = ExoticMlpType::ZeroWeightEtf {
+                num_bases: 4,
+                top_k: 64,
+            };
+            cfg.cayley_rotor_rank = 8;
+            cfg.ldr_proj_rank = 4;
+
+            let mut cpu = ImageTransformer::from_config(cfg);
+            cpu.init_random(777);
+            let gpu = GpuImageTransformer::from_model(&cpu);
+
+            // Confirm native GPU exotic paths are active (no CPU fallbacks).
+            for blk in &gpu.blocks {
+                assert!(matches!(blk.o_proj, GpuOProj::Ldr(ref l) if l.cpu_fallback.is_none()));
+                assert!(blk.cayley_rotor.is_some());
+                assert!(matches!(blk.mlp, GpuMlp::Etf(ref e) if e.cpu_fallback.is_none()));
+            }
+
+            let seq = vec![64, 3, 5, 65, 67, 70, 72, 68, 69];
+            let cpu_logits = cpu.forward(&seq).unwrap();
+            let gpu_logits = gpu.forward(&seq).unwrap();
+            assert_eq!(cpu_logits.len(), gpu_logits.len());
+            let cos = cosine_sim(&cpu_logits, &gpu_logits);
+            let max_err = cpu_logits
+                .iter()
+                .zip(&gpu_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                cos > 0.995 && max_err < 5e-2,
+                "GPU vs CPU ETF+Cayley+LDR forward (rope={use_rope_2d}): cos={cos:.6}, max_err={max_err:.5}"
+            );
+
+            // Prefill + multi-step KV-cached GpuDecodeSession vs CPU DecodeSession.
+            let mut cpu_sess = cpu.decode_session();
+            let mut gpu_sess = gpu.decode_session();
+            let c0 = cpu_sess.forward(&seq[..4]).unwrap();
+            let g0 = gpu_sess.forward(&seq[..4]).unwrap();
+            let err0 = c0.iter().zip(&g0).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let cos0 = cosine_sim(&c0, &g0);
+            assert!(
+                cos0 > 0.995 && err0 < 5e-2,
+                "ETF+Cayley+LDR prefill (rope={use_rope_2d}): cos={cos0:.6}, max_err={err0:.5}"
+            );
+
+            for (step, &tok) in seq[4..].iter().enumerate() {
+                let ci = cpu_sess.forward(&[tok]).unwrap();
+                let gi = gpu_sess.forward(&[tok]).unwrap();
+                let err = ci.iter().zip(&gi).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                let cos_i = cosine_sim(&ci, &gi);
+                assert!(
+                    cos_i > 0.995 && err < 5e-2,
+                    "ETF+Cayley+LDR decode step {step} (rope={use_rope_2d}): cos={cos_i:.6}, max_err={err:.5}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_gpu_exotic_symplectic_tropical_wy_matches_cpu() {
+        use crate::model::ExoticMlpType;
+
+        let mut cfg = ImageTransformerConfig::pilot();
+        cfg.vocab_text = 64;
+        cfg.vocab_image = 32;
+        cfg.hidden_size = 128;
+        cfg.num_layers = 2;
+        cfg.num_heads = 2; // head_dim = 64
+        cfg.mlp_intermediate = 64;
+        cfg.max_text_len = 8;
+        cfg.image_grid_h = 3;
+        cfg.image_grid_w = 3;
+        cfg.bos_token = 64;
+        cfg.sep_image_token = 65;
+        cfg.eos_token = 66;
+        cfg.stable_image_positions = true;
+        cfg.use_rope_2d = true;
+        cfg.mlp_type = ExoticMlpType::Symplectic {
+            num_layers: 3,
+            dt: 0.25,
+        };
+        cfg.tropical_attn_topk = 6;
+
+        let mut cpu = ImageTransformer::from_config(cfg);
+        cpu.init_random(919);
+        // Inject a strong column outlier to exercise Compact WY preconditioning on GPU.
+        for r in 0..cpu.config.hidden_size {
+            cpu.blocks[0].q_proj.weight[r * cpu.config.hidden_size + 5] += 3.0;
+        }
+        cpu.apply_wy_preconditioning(8);
+        let gpu = GpuImageTransformer::from_model(&cpu);
+
+        for blk in &gpu.blocks {
+            assert!(blk.attn_wy.is_some());
+            assert!(matches!(blk.mlp, GpuMlp::Symplectic(ref s) if s.len() == 3));
+        }
+
+        // Sequence length 13 > tropical_attn_topk (6) exercises tropical GPU routing!
+        let seq = vec![64, 3, 5, 65, 67, 68, 69, 70, 71, 72, 73, 74, 75];
+        let cpu_logits = cpu.forward(&seq).unwrap();
+        let gpu_logits = gpu.forward(&seq).unwrap();
+        assert_eq!(cpu_logits.len(), gpu_logits.len());
+        let cos = cosine_sim(&cpu_logits, &gpu_logits);
+        let max_err = cpu_logits
+            .iter()
+            .zip(&gpu_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            cos > 0.99 && max_err < 1e-1,
+            "GPU vs CPU Symplectic+Tropical+WY forward: cos={cos:.6}, max_err={max_err:.5}"
+        );
+
+        // Prefill (len=4 <= 6, FlashAttention) + autoregressive steps crossing into Tropical (>6).
+        let mut cpu_sess = cpu.decode_session();
+        let mut gpu_sess = gpu.decode_session();
+        let c0 = cpu_sess.forward(&seq[..4]).unwrap();
+        let g0 = gpu_sess.forward(&seq[..4]).unwrap();
+        let err0 = c0.iter().zip(&g0).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        let cos0 = cosine_sim(&c0, &g0);
+        assert!(
+            cos0 > 0.995 && err0 < 5e-2,
+            "Symplectic+Tropical+WY prefill: cos={cos0:.6}, max_err={err0:.5}"
+        );
+
+        for (step, &tok) in seq[4..].iter().enumerate() {
+            let ci = cpu_sess.forward(&[tok]).unwrap();
+            let gi = gpu_sess.forward(&[tok]).unwrap();
+            let err = ci.iter().zip(&gi).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            let cos_i = cosine_sim(&ci, &gi);
+            assert!(
+                cos_i > 0.99 && err < 1e-1,
+                "Symplectic+Tropical+WY decode step {step}: cos={cos_i:.6}, max_err={err:.5}"
+            );
+        }
+    }
 }

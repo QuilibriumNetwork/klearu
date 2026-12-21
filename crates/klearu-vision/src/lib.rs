@@ -9,6 +9,9 @@ pub mod weight;
 #[cfg(feature = "sparse")]
 pub mod sparse;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub mod gpu;
+
 pub use config::{DaViTConfig, ViTConfig, QwenVisionConfig, ConvNextConfig, SwinConfig, HieraConfig};
 pub use error::{VisionError, Result};
 pub use model::DaViTModel;

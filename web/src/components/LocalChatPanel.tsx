@@ -119,6 +119,7 @@ interface LlmAccelSettings {
   bilinearPath: string;
   tropicalKv: boolean;
   tropicalTopk: string;
+  gpuBackend: string;
 }
 
 const DEFAULT_LLM_ACCEL: LlmAccelSettings = {
@@ -128,7 +129,10 @@ const DEFAULT_LLM_ACCEL: LlmAccelSettings = {
   bilinearPath: '',
   tropicalKv: false,
   tropicalTopk: '',
+  gpuBackend: 'auto',
 };
+
+type LlmStatusWithDevice = LlmStatus & { device_label?: string | null };
 
 function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload, loading, err }: {
   status: LlmStatus | null;
@@ -149,13 +153,14 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload
   useEffect(() => {
     (async () => {
       try {
-        const [qm, qa, wy, bl, tkv, tpk] = await Promise.all([
+        const [qm, qa, wy, bl, tkv, tpk, gb] = await Promise.all([
           settingsGet('llm.quant_mode'),
           settingsGet('llm.quant_all'),
           settingsGet('llm.wy_rank'),
           settingsGet('llm.bilinear_path'),
           settingsGet('llm.tropical_kv'),
           settingsGet('llm.tropical_topk'),
+          settingsGet('llm.gpu_backend'),
         ]);
         setAccel({
           quantMode: qm && qm.trim() ? qm.trim() : 'none',
@@ -164,6 +169,7 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload
           bilinearPath: bl ?? '',
           tropicalKv: tkv === 'true' || tkv === '1',
           tropicalTopk: tpk && tpk !== '0' ? tpk : '',
+          gpuBackend: gb && gb.trim() ? gb.trim() : 'auto',
         });
       } catch {}
     })();
@@ -197,11 +203,13 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload
     accel.quantMode !== 'none'
     || accel.wyRank !== '0'
     || accel.bilinearPath.trim().length > 0
-    || accel.tropicalKv;
+    || accel.tropicalKv
+    || accel.gpuBackend !== 'auto';
 
   const wyRank = status?.wy_rank ?? 0;
   const bilinearLayers = status?.bilinear_layers ?? 0;
   const quantLabel = status?.quant_label ?? null;
+  const deviceLabel = (status as LlmStatusWithDevice | null)?.device_label ?? null;
   const showSeparateWyChip = wyRank > 0 && !(quantLabel && quantLabel.includes('WY'));
 
   return (
@@ -222,8 +230,19 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload
             <br />
             <span className="text-gray-500">hidden={status!.hidden_size}, layers={status!.num_layers}</span>
           </div>
-          {(quantLabel || showSeparateWyChip || status!.tropical_kv || bilinearLayers > 0) && (
+          {(deviceLabel || quantLabel || showSeparateWyChip || status!.tropical_kv || bilinearLayers > 0) && (
             <div className="flex flex-wrap gap-1">
+              {deviceLabel && (
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                    deviceLabel === 'CPU'
+                      ? 'border-gray-700 bg-gray-800 text-gray-300'
+                      : 'border-sky-800 bg-sky-950/50 text-sky-200'
+                  }`}
+                >
+                  {deviceLabel}
+                </span>
+              )}
               {quantLabel && (
                 <span className="text-[10px] px-1.5 py-0.5 rounded border border-emerald-800 bg-emerald-950/50 text-emerald-200">
                   {quantLabel}
@@ -283,6 +302,22 @@ function EnginePanel({ status, loadPath, setLoadPath, onLoad, onReload, onUnload
 
         {showAccel && (
           <div className="mt-2 space-y-2 text-[11px]">
+            <div className="space-y-0.5">
+              <label className="text-[10px] uppercase tracking-wide text-gray-500 block">
+                GPU backend
+              </label>
+              <select
+                value={accel.gpuBackend}
+                onChange={(e) => saveSetting('llm.gpu_backend', e.target.value, { gpuBackend: e.target.value })}
+                className="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+              >
+                <option value="auto">Auto</option>
+                <option value="cpu">CPU</option>
+                <option value="cuda">CUDA (NVIDIA)</option>
+                <option value="hip">HIP (AMD ROCm)</option>
+              </select>
+            </div>
+
             <div className="space-y-0.5">
               <label className="text-[10px] uppercase tracking-wide text-gray-500 block">
                 Weight quantization

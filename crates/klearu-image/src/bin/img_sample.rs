@@ -29,6 +29,40 @@ use klearu_image::sample::{sample_image_tokens, SampleConfig};
 use klearu_image::tokenizer::{SdVaeQuantizedTokenizer, ImageTokenizer, VqTokenizerConfig};
 use tokenizers::Tokenizer;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Cpu,
+    Metal,
+    Cuda,
+    Hip,
+    Auto,
+}
+
+impl Backend {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "cpu" => Ok(Self::Cpu),
+            "metal" => Ok(Self::Metal),
+            "cuda" => Ok(Self::Cuda),
+            "hip" | "rocm" => Ok(Self::Hip),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "unknown backend {other:?} (expected cpu|metal|cuda|hip|auto)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Metal => "metal",
+            Self::Cuda => "cuda",
+            Self::Hip => "hip",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 struct Args {
     checkpoint: PathBuf,
     vae: Option<PathBuf>,
@@ -40,7 +74,7 @@ struct Args {
     top_k: usize,
     top_p: f32,
     cfg_scale: f32,
-    gpu: bool,
+    backend: Backend,
     wy_rank: Option<usize>,
     tropical_topk: Option<usize>,
     seed: u64,
@@ -61,7 +95,7 @@ fn parse_args() -> Result<Args, String> {
         top_k: 64,
         top_p: 0.95,
         cfg_scale: 1.0,
-        gpu: false,
+        backend: Backend::Cpu,
         wy_rank: None,
         tropical_topk: None,
         seed: 42,
@@ -87,7 +121,8 @@ fn parse_args() -> Result<Args, String> {
             "--top-k" => args.top_k = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--top-p" => args.top_p = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
             "--cfg-scale" => args.cfg_scale = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
-            "--gpu" => args.gpu = true,
+            "--backend" => args.backend = Backend::parse(&next(&mut i)?)?,
+            "--gpu" => args.backend = Backend::Auto,
             "--wy-rank" => args.wy_rank = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--tropical-topk" => args.tropical_topk = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--seed" => args.seed = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
@@ -136,7 +171,8 @@ fn print_help() {
     eprintln!("  --top-k N            Restrict to top-K codewords per step (default 64)");
     eprintln!("  --top-p F            Nucleus threshold (default 0.95)");
     eprintln!("  --cfg-scale F        Classifier-free guidance scale (default 1.0 = off)");
-    eprintln!("  --gpu                Use GPU-resident Metal decoder (requires --features metal)");
+    eprintln!("  --backend B          Execution backend: cpu|metal|cuda|hip|auto (default cpu)");
+    eprintln!("  --gpu                Alias for --backend auto (Metal on macOS, else CUDA/HIP, else CPU)");
     eprintln!("  --wy-rank N          Apply/override Compact WY outlier preconditioner rank on load");
     eprintln!("  --tropical-topk N    Override tropical (max,+) attention candidate top-k at sampling");
     eprintln!("  --seed N             RNG seed (default 42)");
@@ -153,8 +189,8 @@ fn main() -> ExitCode {
     if let Some(p) = &args.codebook { eprintln!("[img_sample] codebook:   {}", p.display()); }
     if let Some(p) = &args.tokens_out { eprintln!("[img_sample] tokens-out:{}", p.display()); }
     eprintln!("[img_sample] prompt:     {:?}", args.prompt);
-    eprintln!("[img_sample] sampling:   T={}, top-k={}, top-p={}, cfg={}, gpu={}, seed={}",
-        args.temperature, args.top_k, args.top_p, args.cfg_scale, args.gpu, args.seed);
+    eprintln!("[img_sample] sampling:   T={}, top-k={}, top-p={}, cfg={}, backend={}, seed={}",
+        args.temperature, args.top_k, args.top_p, args.cfg_scale, args.backend.as_str(), args.seed);
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
@@ -204,20 +240,77 @@ fn run(args: Args) -> ImgResult<()> {
         seed: args.seed,
     };
     let t0 = std::time::Instant::now();
-    let tokens = if args.gpu {
-        #[cfg(feature = "metal")]
-        {
-            let gpu_model = klearu_image::gpu::GpuImageTransformer::from_model(&model);
-            gpu_model.sample_image_tokens(&text_tokens, &sc)?
+    let tokens = match args.backend {
+        Backend::Cpu => sample_image_tokens(&model, &text_tokens, &sc)?,
+        Backend::Metal => {
+            #[cfg(feature = "metal")]
+            {
+                eprintln!("[img_sample] backend:    Metal");
+                let gpu_model = klearu_image::gpu::GpuImageTransformer::from_model(&model);
+                gpu_model.sample_image_tokens(&text_tokens, &sc)?
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                return Err(klearu_image::ImageGenError::Unsupported(
+                    "--backend metal requires compiling klearu-image with --features metal".into(),
+                ));
+            }
         }
-        #[cfg(not(feature = "metal"))]
-        {
-            return Err(klearu_image::ImageGenError::Unsupported(
-                "--gpu requires compiling klearu-image with --features metal".into(),
-            ));
+        Backend::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                let dev = std::sync::Arc::new(
+                    klearu_accel::gpu::ComputeDevice::new_cuda(0).map_err(|e| {
+                        klearu_image::ImageGenError::Unsupported(format!("CUDA init failed: {e}"))
+                    })?,
+                );
+                eprintln!("[img_sample] backend:    CUDA ({})", dev.device_name());
+                let gpu_model =
+                    klearu_image::gpu_cuda_hip::CudaHipImageTransformer::from_model(dev, &model)
+                        .map_err(|e| {
+                            klearu_image::ImageGenError::Unsupported(format!(
+                                "CUDA model upload failed: {e}"
+                            ))
+                        })?;
+                gpu_model.sample_image_tokens(&text_tokens, &sc).map_err(|e| {
+                    klearu_image::ImageGenError::Unsupported(format!("CUDA sampling failed: {e}"))
+                })?
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                return Err(klearu_image::ImageGenError::Unsupported(
+                    "--backend cuda requires compiling klearu-image with --features cuda".into(),
+                ));
+            }
         }
-    } else {
-        sample_image_tokens(&model, &text_tokens, &sc)?
+        Backend::Hip => {
+            #[cfg(feature = "hip")]
+            {
+                let dev = std::sync::Arc::new(
+                    klearu_accel::gpu::ComputeDevice::new_hip(0).map_err(|e| {
+                        klearu_image::ImageGenError::Unsupported(format!("HIP init failed: {e}"))
+                    })?,
+                );
+                eprintln!("[img_sample] backend:    HIP ({})", dev.device_name());
+                let gpu_model =
+                    klearu_image::gpu_cuda_hip::CudaHipImageTransformer::from_model(dev, &model)
+                        .map_err(|e| {
+                            klearu_image::ImageGenError::Unsupported(format!(
+                                "HIP model upload failed: {e}"
+                            ))
+                        })?;
+                gpu_model.sample_image_tokens(&text_tokens, &sc).map_err(|e| {
+                    klearu_image::ImageGenError::Unsupported(format!("HIP sampling failed: {e}"))
+                })?
+            }
+            #[cfg(not(feature = "hip"))]
+            {
+                return Err(klearu_image::ImageGenError::Unsupported(
+                    "--backend hip requires compiling klearu-image with --features hip".into(),
+                ));
+            }
+        }
+        Backend::Auto => sample_auto(&model, &text_tokens, &sc)?,
     };
     eprintln!("[img_sample]   ✓ {} tokens in {:.2}s",
         tokens.len(), t0.elapsed().as_secs_f32());
@@ -278,6 +371,54 @@ fn run(args: Args) -> ImgResult<()> {
             format!("save_png: {e}")))?;
     eprintln!("[img_sample] wrote {}", args.out.display());
     Ok(())
+}
+
+/// Auto-select the best compiled & available backend: Metal on macOS (when compiled),
+/// else CUDA/HIP (when compiled and driver is present), else CPU.
+fn sample_auto(
+    model: &klearu_image::model::ImageTransformer,
+    text_tokens: &[u32],
+    sc: &SampleConfig,
+) -> ImgResult<Vec<u32>> {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    {
+        eprintln!("[img_sample] backend:    Metal (auto)");
+        let gpu_model = klearu_image::gpu::GpuImageTransformer::from_model(model);
+        gpu_model.sample_image_tokens(text_tokens, sc)
+    }
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    {
+        #[cfg(any(feature = "cuda", feature = "hip"))]
+        {
+            match klearu_accel::gpu::ComputeDevice::auto_detect(0) {
+                Ok(dev) => {
+                    let dev = std::sync::Arc::new(dev);
+                    eprintln!(
+                        "[img_sample] backend:    {:?} ({})",
+                        dev.backend_kind(),
+                        dev.device_name()
+                    );
+                    let gpu_model =
+                        klearu_image::gpu_cuda_hip::CudaHipImageTransformer::from_model(dev, model)
+                            .map_err(|e| {
+                                klearu_image::ImageGenError::Unsupported(format!(
+                                    "GPU model upload failed: {e}"
+                                ))
+                            })?;
+                    return gpu_model.sample_image_tokens(text_tokens, sc).map_err(|e| {
+                        klearu_image::ImageGenError::Unsupported(format!(
+                            "GPU sampling failed: {e}"
+                        ))
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[img_sample] GPU auto-detect unavailable ({e}); falling back to CPU");
+                }
+            }
+        }
+        eprintln!("[img_sample] backend:    CPU (auto)");
+        sample_image_tokens(model, text_tokens, sc)
+    }
 }
 
 /// SD 1.5 VAE shape — matches `klearu_diffusion::config::VAEConfig`'s SD 1.5

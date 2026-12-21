@@ -24,7 +24,7 @@ type CuDevice = c_int;
 type CuDevicePtr = u64;
 type CuContext = *mut c_void;
 type CuModule = *mut c_void;
-type CuFunction = *mut c_void;
+pub(crate) type CuFunction = *mut c_void;
 type CuStream = *mut c_void;
 type NvrtcResult = c_int;
 type NvrtcProgram = *mut c_void;
@@ -572,6 +572,180 @@ impl CudaContext {
         let dst = self.alloc(src.len_bytes)?;
         self.copy_d2d(&dst, 0, src, 0, src.len_bytes)?;
         Ok(dst)
+    }
+}
+
+// ============================================================================
+// Reusable RAII NVRTC-Compiled Module (`CudaModule`)
+// ============================================================================
+
+/// RAII handle to an NVRTC-compiled CUDA module (`CUmodule`) shared by exotic and NN launchers.
+pub(crate) struct CudaModule {
+    ctx: Arc<CudaContext>,
+    module: CuModule,
+}
+
+unsafe impl Send for CudaModule {}
+unsafe impl Sync for CudaModule {}
+
+impl Drop for CudaModule {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                let _ = (self.ctx.inner.api.cu_ctx_set_current)(self.ctx.inner.ctx);
+                let _ = (self.ctx.inner.api.cu_module_unload)(self.module);
+            }
+            self.module = ptr::null_mut();
+        }
+    }
+}
+
+impl CudaModule {
+    /// JIT-compile a single-translation-unit CUDA source string via NVRTC and load its PTX.
+    pub(crate) fn compile_nvrtc(
+        ctx: Arc<CudaContext>,
+        full_src: &str,
+        unit_name: &str,
+    ) -> Result<Self, GpuError> {
+        let nvrtc = NvrtcApi::load()?;
+        let c_src = CString::new(full_src).map_err(|_| {
+            GpuError::CompileError("CUDA source unexpectedly contained NUL byte".into())
+        })?;
+        let c_name = CString::new(unit_name).map_err(|_| {
+            GpuError::InvalidArgument("CUDA unit name contained NUL byte".into())
+        })?;
+
+        let mut prog: NvrtcProgram = ptr::null_mut();
+        let res = unsafe {
+            (nvrtc.create_program)(
+                &mut prog,
+                c_src.as_ptr(),
+                c_name.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if res != NVRTC_SUCCESS {
+            return Err(GpuError::DriverError {
+                op: "nvrtcCreateProgram",
+                code: res,
+            });
+        }
+        let guard = NvrtcProgramGuard { api: &nvrtc, prog };
+
+        let (major, minor) = ctx.compute_capability();
+        let arch_str = match std::env::var("KLEARU_CUDA_ARCH") {
+            Ok(v) if !v.trim().is_empty() => format!("--gpu-architecture={}", v.trim()),
+            _ => format!("--gpu-architecture=compute_{major}{minor}"),
+        };
+        let opt_std = CString::new("-std=c++17").unwrap();
+        let opt_arch = CString::new(arch_str).map_err(|_| {
+            GpuError::InvalidArgument("KLEARU_CUDA_ARCH contained NUL byte".into())
+        })?;
+        let opts = [opt_std.as_ptr(), opt_arch.as_ptr()];
+
+        let compile_res = unsafe {
+            (nvrtc.compile_program)(guard.prog, opts.len() as c_int, opts.as_ptr())
+        };
+        if compile_res != NVRTC_SUCCESS {
+            let mut log_size: usize = 0;
+            let _ = unsafe { (nvrtc.get_program_log_size)(guard.prog, &mut log_size) };
+            let mut log_buf = vec![0u8; log_size.max(1)];
+            if log_size > 0 {
+                let _ = unsafe {
+                    (nvrtc.get_program_log)(guard.prog, log_buf.as_mut_ptr() as *mut c_char)
+                };
+            }
+            let log_str = String::from_utf8_lossy(&log_buf)
+                .trim_end_matches('\0')
+                .to_string();
+            return Err(GpuError::CompileError(format!(
+                "nvrtcCompileProgram({unit_name}) failed (code {compile_res}): {log_str}"
+            )));
+        }
+
+        let mut ptx_size: usize = 0;
+        let ptx_sz_res = unsafe { (nvrtc.get_ptx_size)(guard.prog, &mut ptx_size) };
+        if ptx_sz_res != NVRTC_SUCCESS {
+            return Err(GpuError::DriverError {
+                op: "nvrtcGetPTXSize",
+                code: ptx_sz_res,
+            });
+        }
+        let mut ptx = vec![0u8; ptx_size.saturating_add(1)];
+        let ptx_res = unsafe { (nvrtc.get_ptx)(guard.prog, ptx.as_mut_ptr() as *mut c_char) };
+        if ptx_res != NVRTC_SUCCESS {
+            return Err(GpuError::DriverError {
+                op: "nvrtcGetPTX",
+                code: ptx_res,
+            });
+        }
+        if let Some(last) = ptx.last_mut() {
+            *last = 0;
+        }
+
+        ctx.inner.ensure_current()?;
+        let mut module: CuModule = ptr::null_mut();
+        check_cu(
+            unsafe {
+                (ctx.inner.api.cu_module_load_data_ex)(
+                    &mut module,
+                    ptx.as_ptr() as *const c_void,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            "cuModuleLoadDataEx",
+        )?;
+
+        Ok(Self { ctx, module })
+    }
+
+    #[inline]
+    pub(crate) fn ctx(&self) -> &Arc<CudaContext> {
+        &self.ctx
+    }
+
+    pub(crate) fn get_function(&self, name: &str) -> Result<CuFunction, GpuError> {
+        let cname = CString::new(name).map_err(|_| {
+            GpuError::SymbolNotFound(format!("invalid NUL in CUDA kernel name: {name}"))
+        })?;
+        self.ctx.inner.ensure_current()?;
+        let mut func: CuFunction = ptr::null_mut();
+        check_cu(
+            unsafe { (self.ctx.inner.api.cu_module_get_function)(&mut func, self.module, cname.as_ptr()) },
+            "cuModuleGetFunction",
+        )?;
+        Ok(func)
+    }
+
+    #[inline]
+    pub(crate) unsafe fn launch(
+        &self,
+        func: CuFunction,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        params: &mut [*mut c_void],
+    ) -> Result<(), GpuError> {
+        self.ctx.inner.ensure_current()?;
+        check_cu(
+            (self.ctx.inner.api.cu_launch_kernel)(
+                func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                0,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ),
+            "cuLaunchKernel",
+        )
     }
 }
 

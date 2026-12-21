@@ -5,6 +5,9 @@
 //! `accelerate` enables Apple BLAS for CPU training and inference contractions.
 //! `metal` enables GPU-resident Metal bf16 inference (`gpu::GpuImageTransformer`,
 //! `gpu::GpuDecodeSession`) and GPU VAE encode/decode in `tokenizer`.
+//! `cuda` and `hip` enable unified NVIDIA CUDA and AMD ROCm HIP bf16 inference
+//! (`gpu_cuda_hip::CudaHipImageTransformer`, `gpu_cuda_hip::CudaHipDecodeSession`,
+//! `gpu_cuda_hip::CudaHipFlowTransformer`).
 //!
 //! Sparse attention and MoE are separate experimental paths, not CLI defaults.
 //! CPU trainability and image quality require measurement, not sparsity claims.
@@ -21,6 +24,8 @@ pub mod exotic_arch;
 pub mod flow;
 #[cfg(feature = "metal")]
 pub mod gpu;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub mod gpu_cuda_hip;
 pub mod grad;
 pub mod model;
 pub mod moe;

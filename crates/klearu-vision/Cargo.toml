@@ -11,6 +11,10 @@ autobins = false
 default = []
 sparse = ["dep:klearu-dejavu"]
 cli = ["dep:image"]
+# NVIDIA CUDA Driver API + NVRTC backend (runtime dynamic load, zero build-time SDK).
+cuda = ["klearu-accel/cuda"]
+# AMD ROCm HIP Runtime + HIPRTC backend (runtime dynamic load, CDNA Wave64 + RDNA Wave32).
+hip = ["klearu-accel/hip"]
 
 [dependencies]
 klearu-core = { workspace = true }

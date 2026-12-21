@@ -12,8 +12,14 @@ use klearu_llm::bilinear::BilinearCheckpoint;
 use klearu_llm::cats_teal::RuntimeSparsityConfig;
 use klearu_llm::generate::chat_template::{ChatMessage, ChatTemplate, Role};
 use klearu_llm::generate::pipeline::{detect_eos_tokens, GenerateConfig, Pipeline};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::generate::sampler::sample;
 use klearu_llm::generate::sampler::SamplerConfig;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::gpu::{GpuLlmBackend, GpuLlmKvCache, GpuLlmModel};
 use klearu_llm::model::attention::KvSparsityConfig;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::tokenizer::Tokenizer;
 use klearu_llm::{E8Bits, LeechBits};
 use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
@@ -23,6 +29,34 @@ use crate::memory::MemoryStore;
 
 fn default_quant_mode() -> String {
     "none".to_string()
+}
+
+fn default_gpu_backend() -> String {
+    "auto".to_string()
+}
+
+fn normalize_gpu_backend(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "cpu" {
+        return "cpu".to_string();
+    }
+    if s == "cuda" {
+        return "cuda".to_string();
+    }
+    if let Some(ord) = s.strip_prefix("cuda:") {
+        if let Ok(n) = ord.parse::<i32>() {
+            return format!("cuda:{n}");
+        }
+    }
+    if s == "hip" || s == "rocm" {
+        return "hip".to_string();
+    }
+    if let Some(ord) = s.strip_prefix("hip:").or_else(|| s.strip_prefix("rocm:")) {
+        if let Ok(n) = ord.parse::<i32>() {
+            return format!("hip:{n}");
+        }
+    }
+    "auto".to_string()
 }
 
 fn parse_bool(raw: &str) -> bool {
@@ -69,6 +103,10 @@ pub struct LlmAccelConfig {
     /// Explicit middle-window token count (`0` = default block budget, `> 0` = explicit count).
     #[serde(default)]
     pub tropical_topk: usize,
+    /// Compute device preference (`llm.gpu_backend`):
+    /// `"auto"` (default) | `"cpu"` | `"cuda"` | `"hip"`.
+    #[serde(default = "default_gpu_backend")]
+    pub gpu_backend: String,
 }
 
 impl Default for LlmAccelConfig {
@@ -80,6 +118,7 @@ impl Default for LlmAccelConfig {
             bilinear_path: None,
             tropical_kv: false,
             tropical_topk: 0,
+            gpu_backend: default_gpu_backend(),
         }
     }
 }
@@ -130,6 +169,9 @@ impl LlmAccelConfig {
         let kv = KvSparsityConfig::from_env();
         cfg.tropical_kv = kv.tropical_candidates;
         cfg.tropical_topk = kv.tropical_top_k;
+        if let Ok(raw) = std::env::var("KLEARU_LLM_DEVICE") {
+            cfg.gpu_backend = normalize_gpu_backend(&raw);
+        }
         cfg
     }
 
@@ -161,6 +203,9 @@ impl LlmAccelConfig {
         }
         if let Some(raw) = raw_get("llm.tropical_topk") {
             cfg.tropical_topk = raw.trim().parse::<usize>().unwrap_or(0);
+        }
+        if let Some(raw) = raw_get("llm.gpu_backend") {
+            cfg.gpu_backend = normalize_gpu_backend(&raw);
         }
         cfg
     }
@@ -198,6 +243,8 @@ pub struct LlmLoadStatus {
     pub tropical_kv: bool,
     #[serde(default)]
     pub bilinear_layers: usize,
+    #[serde(default)]
+    pub device_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,8 +297,18 @@ impl WireMessage {
     }
 }
 
+enum LoadedPipeline {
+    Cpu(Pipeline),
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    Gpu {
+        model: GpuLlmModel,
+        kv: GpuLlmKvCache,
+        tokenizer: Tokenizer,
+    },
+}
+
 struct Loaded {
-    pipeline: Pipeline,
+    pipeline: LoadedPipeline,
     template: ChatTemplate,
     eos: Vec<u32>,
     model_dir: PathBuf,
@@ -261,6 +318,7 @@ struct Loaded {
     wy_rank: usize,
     tropical_kv: bool,
     bilinear_layers: usize,
+    device_label: String,
 }
 
 #[derive(Default)]
@@ -285,6 +343,7 @@ impl LlmEngine {
                 wy_rank: l.wy_rank,
                 tropical_kv: l.tropical_kv,
                 bilinear_layers: l.bilinear_layers,
+                device_label: Some(l.device_label.clone()),
             },
             None => LlmLoadStatus {
                 loaded: false,
@@ -295,6 +354,7 @@ impl LlmEngine {
                 wy_rank: 0,
                 tropical_kv: false,
                 bilinear_layers: 0,
+                device_label: None,
             },
         }
     }
@@ -451,8 +511,91 @@ impl LlmEngine {
         let hidden_size = pipeline.model.config.hidden_size;
         let num_layers = pipeline.model.config.num_layers;
         let quant_label = cfg.quant_label();
+
+        let gpu_pref = normalize_gpu_backend(&cfg.gpu_backend);
+        let (loaded_pipeline, device_label) = {
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            {
+                if gpu_pref != "cpu" {
+                    if let Some(backend) = GpuLlmBackend::parse(&gpu_pref) {
+                        match backend.open() {
+                            Ok(dev) => {
+                                match GpuLlmModel::from_model(Arc::clone(&dev), &pipeline.model) {
+                                    Ok(gpu_model) => {
+                                        let kv_max_seq = std::env::var("KLEARU_LLM_GPU_MAX_SEQ")
+                                            .ok()
+                                            .and_then(|s| s.trim().parse::<usize>().ok())
+                                            .filter(|&n| n > 0)
+                                            .unwrap_or_else(|| gpu_model.rope_max_seq().min(4096));
+                                        match gpu_model.new_kv_cache(kv_max_seq) {
+                                            Ok(kv) => {
+                                                let kind_label = match format!("{:?}", dev.backend_kind()).as_str() {
+                                                    "Cuda" => "CUDA",
+                                                    "Hip" => "HIP",
+                                                    "Metal" => "Metal",
+                                                    _ => "GPU",
+                                                };
+                                                tracing::info!(
+                                                    backend = kind_label,
+                                                    device = dev.device_name(),
+                                                    ordinal = dev.device_ordinal(),
+                                                    vram_mb = gpu_model.vram_weight_bytes() / (1024 * 1024),
+                                                    kv_max_seq = kv.max_seq(),
+                                                    "loaded LLM onto GPU"
+                                                );
+                                                let Pipeline { model: _drop_cpu, tokenizer } = pipeline;
+                                                drop(_drop_cpu);
+                                                (
+                                                    LoadedPipeline::Gpu {
+                                                        model: gpu_model,
+                                                        kv,
+                                                        tokenizer,
+                                                    },
+                                                    kind_label.to_string(),
+                                                )
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(error = %e, "GPU KV cache allocation failed; falling back to CPU");
+                                                (LoadedPipeline::Cpu(pipeline), "CPU".to_string())
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "GPU LLM weight upload failed; falling back to CPU");
+                                        (LoadedPipeline::Cpu(pipeline), "CPU".to_string())
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if gpu_pref == "auto" {
+                                    tracing::debug!(error = %e, "no CUDA/HIP GPU detected for LLM; using CPU");
+                                } else {
+                                    tracing::warn!(backend = %gpu_pref, error = %e, "requested LLM GPU backend unavailable; falling back to CPU");
+                                }
+                                (LoadedPipeline::Cpu(pipeline), "CPU".to_string())
+                            }
+                        }
+                    } else {
+                        (LoadedPipeline::Cpu(pipeline), "CPU".to_string())
+                    }
+                } else {
+                    (LoadedPipeline::Cpu(pipeline), "CPU".to_string())
+                }
+            }
+            #[cfg(not(any(feature = "cuda", feature = "hip")))]
+            {
+                if !matches!(gpu_pref.as_str(), "auto" | "cpu") {
+                    tracing::warn!(
+                        backend = %gpu_pref,
+                        "LLM GPU backend requested, but klearu-desktop was built without `cuda`/`hip` features; using CPU"
+                    );
+                }
+                (LoadedPipeline::Cpu(pipeline), "CPU".to_string())
+            }
+        };
+
         let loaded = Loaded {
-            pipeline,
+            pipeline: loaded_pipeline,
             template,
             eos,
             model_dir: model_dir.to_path_buf(),
@@ -462,6 +605,7 @@ impl LlmEngine {
             wy_rank,
             tropical_kv: tropical_kv_active,
             bilinear_layers,
+            device_label,
         };
         self.loaded = Some(loaded);
         Ok(self.status())
@@ -520,21 +664,92 @@ impl LlmEngine {
         };
         let effective_alpha = if steering_vec.len() == loaded.hidden_size { alpha } else { 0.0 };
 
-        loaded
-            .pipeline
-            .generate_streaming_steered(
-                &prompt,
-                &config,
-                &mut rng,
-                vec_ref,
-                effective_alpha,
-                |tok| {
-                    on_token(tok);
-                    !abort.load(Ordering::SeqCst)
-                },
-                |hidden| on_response_hidden(hidden),
-            )
-            .map_err(|e| DesktopError::engine(format!("generate: {e}")))
+        match &mut loaded.pipeline {
+            LoadedPipeline::Cpu(pipeline) => pipeline
+                .generate_streaming_steered(
+                    &prompt,
+                    &config,
+                    &mut rng,
+                    vec_ref,
+                    effective_alpha,
+                    |tok| {
+                        on_token(tok);
+                        !abort.load(Ordering::SeqCst)
+                    },
+                    |hidden| on_response_hidden(hidden),
+                )
+                .map_err(|e| DesktopError::engine(format!("generate: {e}"))),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            LoadedPipeline::Gpu {
+                model,
+                kv,
+                tokenizer,
+            } => {
+                let input_ids = tokenizer
+                    .encode(&prompt)
+                    .map_err(|e| DesktopError::engine(format!("tokenize: {e}")))?;
+                kv.reset();
+
+                let mut all_ids: Vec<u32> = input_ids.to_vec();
+                let mut generated = Vec::new();
+
+                let mut hidden = if input_ids.is_empty() {
+                    model
+                        .decode_token_hidden(0, kv)
+                        .map_err(|e| DesktopError::engine(format!("gpu decode: {e}")))?
+                } else {
+                    model
+                        .forward_tokens_hidden(&input_ids, kv)
+                        .map_err(|e| DesktopError::engine(format!("gpu prefill: {e}")))?
+                };
+                let mut last_hidden = hidden.clone();
+                if effective_alpha != 0.0 {
+                    for (h, &v) in hidden.iter_mut().zip(vec_ref.iter()) {
+                        *h += effective_alpha * v;
+                    }
+                }
+                let mut logits = model
+                    .apply_lm_head(&hidden)
+                    .map_err(|e| DesktopError::engine(format!("gpu lm_head: {e}")))?;
+
+                for step in 0..config.max_new_tokens {
+                    let next_token = sample(&mut logits, &config.sampler, &all_ids, &mut rng);
+                    if config.eos_token_ids.contains(&next_token) {
+                        break;
+                    }
+                    all_ids.push(next_token);
+                    generated.push(next_token);
+
+                    let tok_text = tokenizer
+                        .decode(&[next_token])
+                        .map_err(|e| DesktopError::engine(format!("detokenize: {e}")))?;
+                    on_token(&tok_text);
+                    if abort.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    if step + 1 < config.max_new_tokens {
+                        hidden = model
+                            .decode_token_hidden(next_token, kv)
+                            .map_err(|e| DesktopError::engine(format!("gpu decode: {e}")))?;
+                        last_hidden = hidden.clone();
+                        if effective_alpha != 0.0 {
+                            for (h, &v) in hidden.iter_mut().zip(vec_ref.iter()) {
+                                *h += effective_alpha * v;
+                            }
+                        }
+                        logits = model
+                            .apply_lm_head(&hidden)
+                            .map_err(|e| DesktopError::engine(format!("gpu lm_head: {e}")))?;
+                    }
+                }
+
+                on_response_hidden(&last_hidden);
+                tokenizer
+                    .decode(&generated)
+                    .map_err(|e| DesktopError::engine(format!("detokenize: {e}")))
+            }
+        }
     }
 }
 
@@ -565,6 +780,7 @@ mod tests {
             "KLEARU_LLM_KV_SPARSE",
             "KLEARU_LLM_KV_TROPICAL",
             "KLEARU_LLM_TROPICAL_TOPK",
+            "KLEARU_LLM_DEVICE",
         ];
         let saved: Vec<(&str, Option<String>)> = env_keys
             .iter()
@@ -581,12 +797,14 @@ mod tests {
         std::env::set_var("KLEARU_LLM_E8_ALL", "1");
         std::env::set_var("KLEARU_LLM_WY_RANK", "8");
         std::env::set_var("KLEARU_LLM_TROPICAL_TOPK", "96");
+        std::env::set_var("KLEARU_LLM_DEVICE", "cuda");
         let cfg_env = LlmAccelConfig::from_memory(&store);
         assert_eq!(cfg_env.quant_mode, "e8_3");
         assert!(cfg_env.quant_all);
         assert_eq!(cfg_env.wy_rank, 8);
         assert!(cfg_env.tropical_kv);
         assert_eq!(cfg_env.tropical_topk, 96);
+        assert_eq!(cfg_env.gpu_backend, "cuda");
         assert_eq!(cfg_env.quant_label().as_deref(), Some("E8 3b (All) + WY-8"));
 
         // 2. SQLite settings override env defaults.
@@ -596,6 +814,7 @@ mod tests {
         store.settings_set("llm.bilinear_path", "/tmp/model.kbl1").unwrap();
         store.settings_set("llm.tropical_kv", "true").unwrap();
         store.settings_set("llm.tropical_topk", "128").unwrap();
+        store.settings_set("llm.gpu_backend", "hip").unwrap();
 
         let cfg_db = LlmAccelConfig::from_memory(&store);
         assert_eq!(cfg_db.quant_mode, "leech_2_5");
@@ -604,6 +823,7 @@ mod tests {
         assert_eq!(cfg_db.bilinear_path.as_deref(), Some("/tmp/model.kbl1"));
         assert!(cfg_db.tropical_kv);
         assert_eq!(cfg_db.tropical_topk, 128);
+        assert_eq!(cfg_db.gpu_backend, "hip");
         assert_eq!(cfg_db.quant_label().as_deref(), Some("Leech 2.5b (MLP) + WY-16"));
 
         // 3. Explicit "none" + standalone WY-32 label + clearing bilinear path.
@@ -611,12 +831,14 @@ mod tests {
         store.settings_set("llm.wy_rank", "32").unwrap();
         store.settings_set("llm.bilinear_path", "").unwrap();
         store.settings_set("llm.tropical_kv", "false").unwrap();
+        store.settings_set("llm.gpu_backend", "auto").unwrap();
 
         let cfg_wy = LlmAccelConfig::from_memory(&store);
         assert_eq!(cfg_wy.quant_mode, "none");
         assert_eq!(cfg_wy.wy_rank, 32);
         assert_eq!(cfg_wy.bilinear_path, None);
         assert!(!cfg_wy.tropical_kv);
+        assert_eq!(cfg_wy.gpu_backend, "auto");
         assert_eq!(cfg_wy.quant_label().as_deref(), Some("BF16 + WY-32 (MLP)"));
 
         // 4. Backward-compatible LlmLoadStatus serde defaults.
@@ -628,6 +850,7 @@ mod tests {
         assert_eq!(legacy.wy_rank, 0);
         assert!(!legacy.tropical_kv);
         assert_eq!(legacy.bilinear_layers, 0);
+        assert_eq!(legacy.device_label, None);
 
         for (k, v) in saved {
             match v {

@@ -18,8 +18,13 @@ pub mod sparse;
 #[cfg(feature = "vision")]
 pub mod vlm;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub mod gpu;
+
 pub use config::LlmConfig;
 pub use error::{LlmError, Result};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub use gpu::{GpuLayerKvCache, GpuLlmBackend, GpuLlmKvCache, GpuLlmModel, GpuLlmWeight, GpuWy};
 pub use klearu_accel::e8::{E8Bits, HadamardMode};
 pub use klearu_accel::leech::LeechBits;
 pub use klearu_accel::wy::{peak_coherence, CompactWy};

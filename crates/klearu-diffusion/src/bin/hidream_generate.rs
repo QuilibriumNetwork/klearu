@@ -6,10 +6,44 @@
 //!   3. Sample noise, run the CFG denoise loop (Dev: 28-step flash, guidance 0)
 //!   4. Unpatchify → save PNG
 //!
-//! Requires `--features metal` (8B on CPU is impractical).
+//! Supports `--features metal` (Apple Silicon) as well as CUDA/HIP backend
+//! detection when built with `--features cli,cuda` or `--features cli,hip`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+fn compiled_gpu_backends() -> Vec<&'static str> {
+    let mut v = Vec::new();
+    #[cfg(feature = "metal")]
+    v.push("metal");
+    #[cfg(feature = "cuda")]
+    v.push("cuda");
+    #[cfg(feature = "hip")]
+    v.push("hip");
+    v
+}
+
+fn print_gpu_backend_status(requested: Option<&str>) {
+    let req = requested.unwrap_or("auto");
+    let compiled = compiled_gpu_backends();
+    let compiled_str = if compiled.is_empty() {
+        "cpu-only".to_string()
+    } else {
+        compiled.join(", ")
+    };
+    println!("[hidream] gpu backend requested={req} (compiled: {compiled_str})");
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    if !matches!(req.trim().to_ascii_lowercase().as_str(), "cpu" | "metal") {
+        match klearu_diffusion::cuda_hip_backend::CudaHipDiffusionBackend::auto_detect(0) {
+            Ok(be) => println!(
+                "[hidream] detected {:?} GPU: {}",
+                be.backend_kind(),
+                be.device_name()
+            ),
+            Err(e) => println!("[hidream] CUDA/HIP probe: {e}"),
+        }
+    }
+}
 
 #[cfg(feature = "metal")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -19,6 +53,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     args.apply_env();
+    print_gpu_backend_status(args.gpu_backend.as_deref());
     println!("[hidream] model: {}", args.model_path.display());
 
     // Load the model + tokenizer via the same runner the desktop app uses.
@@ -78,6 +113,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(dead_code)]
 struct Args {
     model_path: PathBuf,
     prompt: String,
@@ -101,6 +137,7 @@ struct Args {
     exotic_attn: Option<String>,
     amg_denoise: Option<String>,
     toca_keep: Option<String>,
+    gpu_backend: Option<String>,
 }
 
 impl Args {
@@ -133,6 +170,7 @@ impl Args {
         eprintln!("  --exotic-attn SPEC      Sub-quadratic attention (none|maxvol[:r]|fmm[:leaf]|hss)");
         eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>])");
         eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95]");
+        eprintln!("  --gpu-backend BACKEND   GPU compute backend (auto|metal|cuda|hip|cpu)");
     }
 
     fn apply_env(&self) {
@@ -157,6 +195,13 @@ impl Args {
         }
         if let Some(ref v) = self.amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
         if let Some(ref v) = self.toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+        if let Some(ref v) = self.gpu_backend {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" | "auto" => std::env::remove_var("KLEARU_GPU_BACKEND"),
+                "rocm" => std::env::set_var("KLEARU_GPU_BACKEND", "hip"),
+                other => std::env::set_var("KLEARU_GPU_BACKEND", other),
+            }
+        }
     }
 
     fn parse() -> Self {
@@ -183,6 +228,7 @@ impl Args {
             exotic_attn: None,
             amg_denoise: None,
             toca_keep: None,
+            gpu_backend: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
@@ -210,6 +256,7 @@ impl Args {
                 "--exotic-attn" => a.exotic_attn = Some(val()),
                 "--amg-denoise" => a.amg_denoise = Some(val()),
                 "--toca-keep" => a.toca_keep = Some(val()),
+                "--gpu-backend" => a.gpu_backend = Some(val()),
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -223,7 +270,22 @@ impl Args {
 
 #[cfg(not(feature = "metal"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    Err("hidream_generate requires --features metal (8B inference on CPU is impractical)".into())
+    let args = Args::parse();
+    args.apply_env();
+    print_gpu_backend_status(args.gpu_backend.as_deref());
+    let compiled = compiled_gpu_backends();
+    if compiled.is_empty() {
+        return Err(
+            "hidream_generate built without GPU features (enable --features cli,metal, --features cli,cuda, or --features cli,hip)"
+                .into(),
+        );
+    }
+    Err(format!(
+        "hidream_generate full 8B pipeline currently executes on Metal; compiled GPU backends: [{}]. \
+         CUDA/HIP compute layers are available via klearu_diffusion::cuda_hip_backend",
+        compiled.join(", ")
+    )
+    .into())
 }
 
 fn main() -> ExitCode {

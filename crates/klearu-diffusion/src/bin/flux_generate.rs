@@ -98,6 +98,7 @@ struct Args {
     exotic_attn: Option<String>,
     amg_denoise: Option<String>,
     toca_keep: Option<String>,
+    gpu_backend: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -126,6 +127,7 @@ fn parse_args() -> Result<Args, String> {
         exotic_attn: None,
         amg_denoise: None,
         toca_keep: None,
+        gpu_backend: None,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(a) = iter.next() {
@@ -163,6 +165,7 @@ fn parse_args() -> Result<Args, String> {
             "--exotic-attn" => args.exotic_attn = Some(iter.next().ok_or("--exotic-attn spec")?),
             "--amg-denoise" => args.amg_denoise = Some(iter.next().ok_or("--amg-denoise levels[:blend]")?),
             "--toca-keep" => args.toca_keep = Some(iter.next().ok_or("--toca-keep ratio")?),
+            "--gpu-backend" => args.gpu_backend = Some(iter.next().ok_or("--gpu-backend auto|metal|cuda|hip|cpu")?),
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -238,6 +241,7 @@ fn print_help() {
     eprintln!("  --exotic-attn SPEC      Sub-quadratic joint attention (none|maxvol[:r]|fmm[:leaf]|hss).");
     eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>]).");
     eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95].");
+    eprintln!("  --gpu-backend BACKEND   GPU compute backend (auto|metal|cuda|hip|cpu).");
 }
 
 /// Reference tensors loaded from a `--ref` safetensors file (produced by
@@ -410,6 +414,13 @@ fn run(args: Args) -> Result<(), String> {
     }
     if let Some(ref v) = args.amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
     if let Some(ref v) = args.toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+    if let Some(ref v) = args.gpu_backend {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => std::env::remove_var("KLEARU_GPU_BACKEND"),
+            "rocm" => std::env::set_var("KLEARU_GPU_BACKEND", "hip"),
+            other => std::env::set_var("KLEARU_GPU_BACKEND", other),
+        }
+    }
 
     // ===== Open components (branch on single-file vs multi-file) =====
     // Each branch produces (variant, transformer_comp, vae_comp, clip_comp, t5_comp).

@@ -35,6 +35,40 @@ use klearu_image::error::{ImageGenError, Result as ImgResult};
 use klearu_image::flow::checkpoint::{load_flow_model, FlowDataset};
 use klearu_image::flow::sample::{sample_flow_latents, FlowSampleConfig, OdeSolver};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Cpu,
+    Metal,
+    Cuda,
+    Hip,
+    Auto,
+}
+
+impl Backend {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "cpu" => Ok(Self::Cpu),
+            "metal" => Ok(Self::Metal),
+            "cuda" => Ok(Self::Cuda),
+            "hip" | "rocm" => Ok(Self::Hip),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "unknown backend {other:?} (expected cpu|metal|cuda|hip|auto)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Metal => "metal",
+            Self::Cuda => "cuda",
+            Self::Hip => "hip",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 struct Args {
     checkpoint: PathBuf,
     use_ema: bool,
@@ -49,6 +83,7 @@ struct Args {
     cfg_scale: f32,
     time_shift: f32,
     solver: OdeSolver,
+    backend: Backend,
     wy_rank: Option<usize>,
     tropical_topk: Option<usize>,
     seed: u64,
@@ -72,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
         cfg_scale: 4.0,
         time_shift: 1.0,
         solver: OdeSolver::Heun,
+        backend: Backend::Cpu,
         wy_rank: None,
         tropical_topk: None,
         seed: 42,
@@ -108,6 +144,8 @@ fn parse_args() -> Result<Args, String> {
                     other => return Err(format!("unknown solver {other:?} (expected euler|heun)")),
                 };
             }
+            "--backend" => a.backend = Backend::parse(&next(&mut i)?)?,
+            "--gpu" => a.backend = Backend::Auto,
             "--wy-rank" => a.wy_rank = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--tropical-topk" => a.tropical_topk = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
             "--seed" => a.seed = next(&mut i)?.parse().map_err(|e| format!("{e}"))?,
@@ -134,7 +172,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn print_help() {
-    eprintln!("flow_sample — sample images/latents from FlowImageTransformer on CPU");
+    eprintln!("flow_sample — sample images/latents from FlowImageTransformer (CPU / CUDA / HIP)");
     eprintln!();
     eprintln!("  --checkpoint FILE       trained flow checkpoint .safetensors (required)");
     eprintln!("  --use-ema / --no-ema    prefer EMA shadow weights when present (default: --use-ema)");
@@ -149,6 +187,8 @@ fn print_help() {
     eprintln!("  --cfg-scale F           classifier-free guidance scale (default: 4.0)");
     eprintln!("  --time-shift F          SD3/Flux time shift (default: 1.0)");
     eprintln!("  --solver euler|heun     ODE solver (default: heun)");
+    eprintln!("  --backend B             execution backend: cpu|metal|cuda|hip|auto (default: cpu)");
+    eprintln!("  --gpu                   alias for --backend auto");
     eprintln!("  --wy-rank N             apply/override Compact WY preconditioner rank on load");
     eprintln!("  --tropical-topk N       override tropical (max,+) attention candidate top-k");
     eprintln!("  --seed N                initial Gaussian noise seed (default: 42)");
@@ -316,8 +356,9 @@ fn run(args: Args) -> ImgResult<()> {
     };
 
     eprintln!(
-        "[flow_sample] sampling ({:?}, steps={}, cfg={:.2}, shift={:.2}, seed={}, ref={}) …",
+        "[flow_sample] sampling ({:?}, backend={}, steps={}, cfg={:.2}, shift={:.2}, seed={}, ref={}) …",
         sample_cfg.solver,
+        args.backend.as_str(),
         sample_cfg.steps,
         sample_cfg.cfg_scale,
         sample_cfg.time_shift,
@@ -325,13 +366,14 @@ fn run(args: Args) -> ImgResult<()> {
         ref_latent.is_some(),
     );
     let t0 = Instant::now();
-    let latent = sample_flow_latents(
+    let latent = sample_flow_with_backend(
         &model,
         &text_cond,
         &pooled_cond,
         l_text,
         ref_latent.as_deref(),
         &sample_cfg,
+        args.backend,
     )?;
     eprintln!("[flow_sample]   ✓ sampled latent in {:.2}s", t0.elapsed().as_secs_f32());
 
@@ -384,6 +426,95 @@ fn run(args: Args) -> ImgResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+fn run_flow_cuda_hip(
+    dev: klearu_accel::gpu::ComputeDevice,
+    model: &klearu_image::flow::model::FlowImageTransformer,
+    text_cond: &[f32],
+    pooled_cond: &[f32],
+    ref_latent: Option<&[f32]>,
+    sample_cfg: &FlowSampleConfig,
+) -> ImgResult<Vec<f32>> {
+    let dev = std::sync::Arc::new(dev);
+    eprintln!(
+        "[flow_sample] backend: {:?} ({})",
+        dev.backend_kind(),
+        dev.device_name()
+    );
+    let gpu_model =
+        klearu_image::gpu_cuda_hip::CudaHipFlowTransformer::from_model(dev, model).map_err(
+            |e| ImageGenError::Unsupported(format!("CUDA/HIP flow model upload failed: {e}")),
+        )?;
+    gpu_model
+        .sample_flow_latents_gpu(text_cond, pooled_cond, ref_latent, sample_cfg)
+        .map_err(|e| ImageGenError::Unsupported(format!("CUDA/HIP flow sampling failed: {e}")))
+}
+
+fn sample_flow_with_backend(
+    model: &klearu_image::flow::model::FlowImageTransformer,
+    text_cond: &[f32],
+    pooled_cond: &[f32],
+    l_text: usize,
+    ref_latent: Option<&[f32]>,
+    sample_cfg: &FlowSampleConfig,
+    backend: Backend,
+) -> ImgResult<Vec<f32>> {
+    match backend {
+        Backend::Cpu => sample_flow_latents(model, text_cond, pooled_cond, l_text, ref_latent, sample_cfg),
+        Backend::Metal => {
+            eprintln!("[flow_sample] Metal FlowImageTransformer runner unavailable; falling back to CPU");
+            sample_flow_latents(model, text_cond, pooled_cond, l_text, ref_latent, sample_cfg)
+        }
+        Backend::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                match klearu_accel::gpu::ComputeDevice::new_cuda(0) {
+                    Ok(dev) => {
+                        return run_flow_cuda_hip(dev, model, text_cond, pooled_cond, ref_latent, sample_cfg);
+                    }
+                    Err(e) => {
+                        eprintln!("[flow_sample] CUDA unavailable ({e}); falling back to CPU");
+                    }
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            eprintln!("[flow_sample] CUDA feature not enabled; falling back to CPU");
+            sample_flow_latents(model, text_cond, pooled_cond, l_text, ref_latent, sample_cfg)
+        }
+        Backend::Hip => {
+            #[cfg(feature = "hip")]
+            {
+                match klearu_accel::gpu::ComputeDevice::new_hip(0) {
+                    Ok(dev) => {
+                        return run_flow_cuda_hip(dev, model, text_cond, pooled_cond, ref_latent, sample_cfg);
+                    }
+                    Err(e) => {
+                        eprintln!("[flow_sample] HIP unavailable ({e}); falling back to CPU");
+                    }
+                }
+            }
+            #[cfg(not(feature = "hip"))]
+            eprintln!("[flow_sample] HIP feature not enabled; falling back to CPU");
+            sample_flow_latents(model, text_cond, pooled_cond, l_text, ref_latent, sample_cfg)
+        }
+        Backend::Auto => {
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            {
+                match klearu_accel::gpu::ComputeDevice::auto_detect(0) {
+                    Ok(dev) => {
+                        return run_flow_cuda_hip(dev, model, text_cond, pooled_cond, ref_latent, sample_cfg);
+                    }
+                    Err(e) => {
+                        eprintln!("[flow_sample] GPU auto-detect unavailable ({e}); falling back to CPU");
+                    }
+                }
+            }
+            eprintln!("[flow_sample] backend: CPU (auto)");
+            sample_flow_latents(model, text_cond, pooled_cond, l_text, ref_latent, sample_cfg)
+        }
+    }
 }
 
 fn main() -> ExitCode {

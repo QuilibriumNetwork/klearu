@@ -12,6 +12,8 @@ native-io = ["dep:klearu-core", "dep:safetensors", "dep:tokenizers", "dep:memmap
 sparse = ["dep:klearu-dejavu"]
 vision = ["dep:klearu-vision"]
 parallel = ["dep:rayon"]
+cuda = ["klearu-accel/cuda"]
+hip = ["klearu-accel/hip"]
 
 [dependencies]
 klearu-core = { workspace = true, optional = true }

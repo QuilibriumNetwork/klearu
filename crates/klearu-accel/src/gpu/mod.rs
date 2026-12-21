@@ -13,6 +13,22 @@ pub mod cuda;
 #[cfg(feature = "hip")]
 pub mod hip;
 
+pub mod nn;
+
+pub use nn::{
+    conv2d_output_hw, cuda_nn_full_source, hip_nn_full_source, AttentionMaskMode,
+    CUDA_NN_KERNELS_CU, HIP_NN_KERNELS_HIP, NN_KERNEL_NAMES,
+};
+
+#[cfg(feature = "cuda")]
+pub use nn::CudaNnKernels;
+
+#[cfg(feature = "hip")]
+pub use nn::HipNnKernels;
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub use nn::{ComputeBuffer, ComputeDevice};
+
 use half::bf16;
 use thiserror::Error;
 

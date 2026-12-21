@@ -1,18 +1,31 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use std::sync::Arc;
+
 use rand::SeedableRng;
 
 use klearu_accel::e8::E8Bits;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_accel::gpu::GpuBackendKind;
 use klearu_accel::leech::LeechBits;
 use klearu_llm::bilinear::BilinearCheckpoint;
 use klearu_llm::cats_teal::{CatsTealCalibration, RuntimeSparsityConfig};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::config::LlmConfig;
 use klearu_llm::generate::chat_template::{ChatMessage, ChatTemplate};
 use klearu_llm::generate::pipeline::{detect_eos_tokens, GenerateConfig, Pipeline};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::generate::sampler::sample;
 use klearu_llm::generate::sampler::SamplerConfig;
 #[cfg(feature = "sparse")]
 use klearu_llm::generate::sparse_pipeline::SparsePipeline;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::gpu::{GpuLlmBackend, GpuLlmKvCache, GpuLlmModel};
 use klearu_llm::model::attention::KvSparsityConfig;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use klearu_llm::tokenizer::Tokenizer;
 
 // --- Per-user steering-vector support (frozen-body continual learning) ---
 //
@@ -672,6 +685,213 @@ macro_rules! run_chat_loop {
     }};
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+struct GpuChatModel {
+    gpu: GpuLlmModel,
+    kv: GpuLlmKvCache,
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+impl GpuChatModel {
+    fn config(&self) -> &LlmConfig {
+        self.gpu.config()
+    }
+
+    fn reset_kv_caches(&mut self) {
+        self.kv.reset();
+    }
+
+    fn forward_prefill_hidden(&mut self, token_ids: &[u32]) -> Vec<f32> {
+        if token_ids.is_empty() {
+            return vec![0.0f32; self.gpu.config().hidden_size];
+        }
+        match self.gpu.forward_tokens_hidden(token_ids, &mut self.kv) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("(GPU prefill hidden error: {e})");
+                vec![0.0f32; self.gpu.config().hidden_size]
+            }
+        }
+    }
+
+    fn apply_lm_head(&self, hidden: &[f32]) -> Vec<f32> {
+        match self.gpu.apply_lm_head(hidden) {
+            Ok(logits) => logits,
+            Err(e) => {
+                eprintln!("(GPU lm_head error: {e})");
+                vec![0.0f32; self.gpu.config().vocab_size]
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+struct GpuChatPipeline {
+    model: GpuChatModel,
+    tokenizer: Tokenizer,
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+impl GpuChatPipeline {
+    fn generate_streaming(
+        &mut self,
+        prompt: &str,
+        config: &GenerateConfig,
+        rng: &mut impl rand::Rng,
+        mut on_token: impl FnMut(&str) -> bool,
+    ) -> std::result::Result<String, String> {
+        let input_ids = self
+            .tokenizer
+            .encode(prompt)
+            .map_err(|e| e.to_string())?;
+        self.model.reset_kv_caches();
+
+        let mut all_ids: Vec<u32> = input_ids.to_vec();
+        let mut generated = Vec::new();
+
+        let mut logits = if input_ids.is_empty() {
+            self.model
+                .gpu
+                .decode_token(0, &mut self.model.kv)
+                .map_err(|e| e.to_string())?
+        } else {
+            self.model
+                .gpu
+                .forward_tokens(&input_ids, &mut self.model.kv)
+                .map_err(|e| e.to_string())?
+        };
+
+        for step in 0..config.max_new_tokens {
+            let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
+            if config.eos_token_ids.contains(&next_token) {
+                break;
+            }
+            all_ids.push(next_token);
+            generated.push(next_token);
+
+            let token_text = self
+                .tokenizer
+                .decode(&[next_token])
+                .map_err(|e| e.to_string())?;
+            if !on_token(&token_text) {
+                break;
+            }
+
+            if step + 1 < config.max_new_tokens {
+                logits = self
+                    .model
+                    .gpu
+                    .decode_token(next_token, &mut self.model.kv)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        self.tokenizer
+            .decode(&generated)
+            .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_steered(
+        &mut self,
+        prompt: &str,
+        config: &GenerateConfig,
+        rng: &mut impl rand::Rng,
+        steering_vec: &[f32],
+        alpha: f32,
+        mut on_token: impl FnMut(&str) -> bool,
+        mut on_response_hidden: impl FnMut(&[f32]),
+    ) -> std::result::Result<String, String> {
+        let input_ids = self
+            .tokenizer
+            .encode(prompt)
+            .map_err(|e| e.to_string())?;
+        self.model.reset_kv_caches();
+
+        let mut all_ids: Vec<u32> = input_ids.to_vec();
+        let mut generated = Vec::new();
+
+        let mut hidden = if input_ids.is_empty() {
+            self.model
+                .gpu
+                .decode_token_hidden(0, &mut self.model.kv)
+                .map_err(|e| e.to_string())?
+        } else {
+            self.model
+                .gpu
+                .forward_tokens_hidden(&input_ids, &mut self.model.kv)
+                .map_err(|e| e.to_string())?
+        };
+        let mut last_hidden = hidden.clone();
+        if alpha != 0.0 {
+            for (h, &v) in hidden.iter_mut().zip(steering_vec.iter()) {
+                *h += alpha * v;
+            }
+        }
+        let mut logits = self
+            .model
+            .gpu
+            .apply_lm_head(&hidden)
+            .map_err(|e| e.to_string())?;
+
+        for step in 0..config.max_new_tokens {
+            let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
+            if config.eos_token_ids.contains(&next_token) {
+                break;
+            }
+            all_ids.push(next_token);
+            generated.push(next_token);
+
+            let token_text = self
+                .tokenizer
+                .decode(&[next_token])
+                .map_err(|e| e.to_string())?;
+            if !on_token(&token_text) {
+                break;
+            }
+
+            if step + 1 < config.max_new_tokens {
+                hidden = self
+                    .model
+                    .gpu
+                    .decode_token_hidden(next_token, &mut self.model.kv)
+                    .map_err(|e| e.to_string())?;
+                last_hidden = hidden.clone();
+                if alpha != 0.0 {
+                    for (h, &v) in hidden.iter_mut().zip(steering_vec.iter()) {
+                        *h += alpha * v;
+                    }
+                }
+                logits = self
+                    .model
+                    .gpu
+                    .apply_lm_head(&hidden)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        on_response_hidden(&last_hidden);
+        self.tokenizer
+            .decode(&generated)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn is_valid_device_spec(spec: &str) -> bool {
+    let s = spec.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "cpu" | "auto" | "cuda" | "hip" | "rocm") {
+        return true;
+    }
+    if let Some(ord) = s
+        .strip_prefix("cuda:")
+        .or_else(|| s.strip_prefix("hip:"))
+        .or_else(|| s.strip_prefix("rocm:"))
+    {
+        return ord.parse::<i32>().is_ok();
+    }
+    false
+}
+
 fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
     if *i >= args.len() {
@@ -685,7 +905,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: {} <model_dir> [--temp <f32>] [--top-k <n>] [--top-p <f32>] [--max-tokens <n>] [--rep-penalty <f32>] [--template <name>] [--system <msg>] [--e8-bits <2|3>] [--e8-all] [--leech-bits <1.5|2.5>] [--leech-all] [--wy-rank <k>] [--bilinear <path.kbl1>] [--cats-keep <f32>] [--cats-cal <path>] [--teal-keep <f32>] [--kv-sparse] [--tropical-kv] [--tropical-topk <k>] [--sparse] [--head-keep <f32>] [--neuron-keep <f32>] [--user <dir>] [--alpha <f32>] [--library <dir>] [--calibration <name>] [--profiles <path>] [--cache <path>] [--cache-threshold <f32>]",
+            "Usage: {} <model_dir> [--device <cpu|auto|cuda|hip>] [--temp <f32>] [--top-k <n>] [--top-p <f32>] [--max-tokens <n>] [--rep-penalty <f32>] [--template <name>] [--system <msg>] [--e8-bits <2|3>] [--e8-all] [--leech-bits <1.5|2.5>] [--leech-all] [--wy-rank <k>] [--bilinear <path.kbl1>] [--cats-keep <f32>] [--cats-cal <path>] [--teal-keep <f32>] [--kv-sparse] [--tropical-kv] [--tropical-topk <k>] [--sparse] [--head-keep <f32>] [--neuron-keep <f32>] [--user <dir>] [--alpha <f32>] [--library <dir>] [--calibration <name>] [--profiles <path>] [--cache <path>] [--cache-threshold <f32>]",
             args[0]
         );
         eprintln!();
@@ -696,6 +916,11 @@ fn main() {
     let model_dir = PathBuf::from(&args[1]);
 
     // Parse CLI args
+    let mut device_spec = std::env::var("KLEARU_LLM_DEVICE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cpu".to_string());
     let mut temperature = 0.7f32;
     let mut top_k = 40usize;
     let mut top_p = 0.9f32;
@@ -746,6 +971,11 @@ fn main() {
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
+            "--device" => {
+                device_spec = next_arg(&args, &mut i, "--device")
+                    .trim()
+                    .to_ascii_lowercase();
+            }
             "--temp" | "--temperature" => {
                 temperature = next_arg(&args, &mut i, "--temp").parse().expect("Invalid temperature");
             }
@@ -860,6 +1090,13 @@ fn main() {
         i += 1;
     }
 
+    if !is_valid_device_spec(&device_spec) {
+        eprintln!(
+            "Invalid --device '{device_spec}' (expected cpu, auto, cuda, cuda:<id>, hip, hip:<id>)"
+        );
+        std::process::exit(1);
+    }
+
     if let Some(ref cal_path) = cats_cal_path {
         let cal = CatsTealCalibration::load(cal_path).unwrap_or_else(|e| {
             eprintln!("Failed to load CATS/TEAL calibration {}: {e}", cal_path.display());
@@ -921,6 +1158,11 @@ fn main() {
 
         #[cfg(feature = "sparse")]
         {
+            if device_spec != "cpu" {
+                eprintln!(
+                    "Note: --sparse DejaVu pipeline runs on CPU; ignoring --device {device_spec}."
+                );
+            }
             eprintln!(
                 "Loading sparse model from {} (head_keep={head_keep_ratio}, neuron_keep={neuron_keep_ratio})...",
                 model_dir.display()
@@ -1067,6 +1309,83 @@ fn main() {
                 d.display(), v.norm(), s.n_pos, s.n_neg);
             (vp, sp, v, s, alpha)
         });
+
+        if device_spec != "cpu" {
+            #[cfg(not(any(feature = "cuda", feature = "hip")))]
+            {
+                eprintln!(
+                    "Note: --device {device_spec} requested, but klearu-llm was compiled without `cuda`/`hip` features; falling back to CPU."
+                );
+            }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            {
+                if let Some(backend) = GpuLlmBackend::parse(&device_spec) {
+                    match backend.open() {
+                        Ok(dev) => match GpuLlmModel::from_model(Arc::clone(&dev), &pipeline.model)
+                        {
+                            Ok(gpu_model) => {
+                                let kv_max_seq = std::env::var("KLEARU_LLM_GPU_MAX_SEQ")
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<usize>().ok())
+                                    .filter(|&n| n > 0)
+                                    .unwrap_or_else(|| gpu_model.rope_max_seq().min(4096));
+                                match gpu_model.new_kv_cache(kv_max_seq) {
+                                    Ok(kv) => {
+                                        let kind = match dev.backend_kind() {
+                                            GpuBackendKind::Cuda => "CUDA",
+                                            GpuBackendKind::Hip => "HIP",
+                                            GpuBackendKind::Metal => "Metal",
+                                        };
+                                        eprintln!(
+                                            "Running LLM on {kind} device: {} (ordinal {}, {:.1} MB weights, KV cache max_seq={})",
+                                            dev.device_name(),
+                                            dev.device_ordinal(),
+                                            gpu_model.vram_weight_bytes() as f64 / (1024.0 * 1024.0),
+                                            kv.max_seq(),
+                                        );
+                                        let Pipeline { model: _drop_cpu, tokenizer } = pipeline;
+                                        drop(_drop_cpu);
+                                        let mut gpu_pipeline = GpuChatPipeline {
+                                            model: GpuChatModel { gpu: gpu_model, kv },
+                                            tokenizer,
+                                        };
+                                        run_chat_loop!(
+                                            gpu_pipeline,
+                                            template,
+                                            config,
+                                            system_msg,
+                                            user_state,
+                                            library,
+                                            calibration_name,
+                                            profiles_path,
+                                            cache_path,
+                                            cache_threshold
+                                        );
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "GPU KV cache allocation failed ({e}); falling back to CPU."
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "GPU model upload unavailable ({e}); falling back to CPU."
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!(
+                                "GPU device '{device_spec}' unavailable ({e}); falling back to CPU."
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         run_chat_loop!(pipeline, template, config, system_msg, user_state, library, calibration_name, profiles_path, cache_path, cache_threshold);
     }
 }

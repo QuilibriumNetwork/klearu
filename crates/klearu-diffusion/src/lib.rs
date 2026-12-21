@@ -31,6 +31,8 @@ pub mod factorize;
 pub mod hidream;
 pub mod hss_attention;
 pub mod krea2;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub mod cuda_hip_backend;
 #[cfg(feature = "metal")]
 pub mod metal_backend;
 pub mod error;

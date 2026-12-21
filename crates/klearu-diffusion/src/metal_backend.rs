@@ -7934,9 +7934,9 @@ kernel void tropical_lift_bf16_to_f32(
     float pos_v = FLOOR;
     float neg_v = FLOOR;
     if (v > EPS) {
-        pos_v = clamp(log(v), LOG_MIN, LOG_MAX);
+        pos_v = clamp(precise::log(v), LOG_MIN, LOG_MAX);
     } else if (v < -EPS) {
-        neg_v = clamp(log(-v), LOG_MIN, LOG_MAX);
+        neg_v = clamp(precise::log(-v), LOG_MIN, LOG_MAX);
     }
 
     const ulong out_base = ulong(row) * (2u * d);
@@ -17178,38 +17178,47 @@ pub fn maxvol_aca_attention_f16_gpu(
         return GpuTensor::new_like(q, vec![0, q_dim]);
     }
 
+    use rayon::prelude::*;
+
     let d = head_dim;
     let heads_per_kv = num_heads / num_kv_heads;
     let scale_f32 = 1.0f32 / (d as f32).sqrt();
     let r_target = config.rank.max(1).min(seq_len);
 
-    // Pre-slice KV heads on GPU and keep CPU copies of K for lightweight O(N r d) ACA discovery.
+    let was_in_batch = CURRENT_CMD.with(|c| c.borrow().is_some());
+
+    // Pre-slice all Q and KV heads in one GPU batch.
+    begin_batch();
     let mut k_gpu_heads = Vec::with_capacity(num_kv_heads);
     let mut v_gpu_heads = Vec::with_capacity(num_kv_heads);
-    let mut k_cpu_heads = Vec::with_capacity(num_kv_heads);
     for kvh in 0..num_kv_heads {
-        let kh = slice_cols_f16_gpu(k, seq_len, kv_dim, kvh * d, d);
-        let vh = slice_cols_f16_gpu(v, seq_len, kv_dim, kvh * d, d);
-        k_cpu_heads.push(kh.download_to_f32());
-        k_gpu_heads.push(kh);
-        v_gpu_heads.push(vh);
+        k_gpu_heads.push(slice_cols_f16_gpu(k, seq_len, kv_dim, kvh * d, d));
+        v_gpu_heads.push(slice_cols_f16_gpu(v, seq_len, kv_dim, kvh * d, d));
+    }
+    let mut q_gpu_heads = Vec::with_capacity(num_heads);
+    for hi in 0..num_heads {
+        q_gpu_heads.push(slice_cols_f16_gpu(q, seq_len, q_dim, hi * d, d));
     }
 
     let out_hl = GpuTensor::new_like(q, vec![1, num_heads, seq_len, d]);
 
-    for hi in 0..num_heads {
-        let kvh = hi / heads_per_kv;
-        let qh_gpu = slice_cols_f16_gpu(q, seq_len, q_dim, hi * d, d);
-        let kh_gpu = &k_gpu_heads[kvh];
-        let vh_gpu = &v_gpu_heads[kvh];
-
-        if r_target >= seq_len {
-            // Exact GPU attention when rank covers full sequence.
-            let scores = GpuTensor::new_like(q, vec![seq_len, seq_len]);
-            sgemm_f16_a_btrans_buf(&scores.buffer, &qh_gpu.buffer, &kh_gpu.buffer, seq_len, seq_len, d);
-            let probs = GpuTensor::new_like(q, vec![seq_len, seq_len]);
-            let rmax = acquire_buffer(seq_len * 4);
-            let rsum = acquire_buffer(seq_len * 4);
+    if r_target >= seq_len {
+        // Exact GPU attention when rank covers full sequence (all heads in one batch).
+        let scores = GpuTensor::new_like(q, vec![seq_len, seq_len]);
+        let probs = GpuTensor::new_like(q, vec![seq_len, seq_len]);
+        let oh = GpuTensor::new_like(q, vec![seq_len, d]);
+        let rmax = acquire_buffer(seq_len * 4);
+        let rsum = acquire_buffer(seq_len * 4);
+        for hi in 0..num_heads {
+            let kvh = hi / heads_per_kv;
+            sgemm_f16_a_btrans_buf(
+                &scores.buffer,
+                &q_gpu_heads[hi].buffer,
+                &k_gpu_heads[kvh].buffer,
+                seq_len,
+                seq_len,
+                d,
+            );
             dispatch_row_exp_shift_bf16(
                 &scores.buffer,
                 None,
@@ -17221,182 +17230,298 @@ pub fn maxvol_aca_attention_f16_gpu(
                 scale_f32,
                 true,
             );
-            let oh = GpuTensor::new_like(q, vec![seq_len, d]);
-            sgemm_f16_buf(&oh.buffer, &probs.buffer, &vh_gpu.buffer, seq_len, d, seq_len);
+            sgemm_f16_buf(
+                &oh.buffer,
+                &probs.buffer,
+                &v_gpu_heads[kvh].buffer,
+                seq_len,
+                d,
+                seq_len,
+            );
             blit_copy_f16(&oh.buffer, 0, &out_hl.buffer, hi * seq_len * d, seq_len * d);
-            release_buffer(rmax);
-            release_buffer(rsum);
-            continue;
+        }
+        release_buffer(rmax);
+        release_buffer(rsum);
+    } else {
+        // Step 1: Download Q/K heads (1 single flush!) and run ACA pivot discovery in parallel across heads.
+        let k_cpu_heads: Vec<Vec<f32>> =
+            k_gpu_heads.iter().map(|kh| kh.download_to_f32()).collect();
+        let q_cpu_heads: Vec<Vec<f32>> =
+            q_gpu_heads.iter().map(|qh| qh.download_to_f32()).collect();
+
+        let aca_pivots: Vec<(Vec<usize>, Vec<usize>)> = (0..num_heads)
+            .into_par_iter()
+            .map(|hi| {
+                let kvh = hi / heads_per_kv;
+                aca_discover_pivots(
+                    &q_cpu_heads[hi],
+                    &k_cpu_heads[kvh],
+                    seq_len,
+                    d,
+                    scale_f32,
+                    r_target,
+                    config.aca_tol as f64,
+                )
+            })
+            .collect();
+
+        // Step 2a: All heads' K_J gather + S_C = Q_h K_J^T + C_norm in ONE Metal batch!
+        begin_batch();
+        let mut step2_gpu = Vec::with_capacity(num_heads);
+        let mut step2_holds = Vec::with_capacity(num_heads);
+        for hi in 0..num_heads {
+            let kvh = hi / heads_per_kv;
+            let r = aca_pivots[hi].0.len();
+            let col_piv_u32: Vec<u32> = aca_pivots[hi].1.iter().map(|&j| j as u32).collect();
+            let col_piv_buf = upload_u32_slice(&col_piv_u32);
+            let k_piv_gpu = GpuTensor::new_like(q, vec![r, d]);
+            dispatch_gather_rows_bf16(&k_gpu_heads[kvh].buffer, &col_piv_buf, &k_piv_gpu.buffer, r, d);
+
+            let s_c_gpu = GpuTensor::new_like(q, vec![seq_len, r]);
+            sgemm_f16_a_btrans_buf(
+                &s_c_gpu.buffer,
+                &q_gpu_heads[hi].buffer,
+                &k_piv_gpu.buffer,
+                seq_len,
+                r,
+                d,
+            );
+
+            let c_norm_gpu = GpuTensor::new_like(q, vec![seq_len, r]);
+            let row_max_c_buf = acquire_buffer(seq_len * 4);
+            let row_sum_c_buf = acquire_buffer(seq_len * 4);
+            dispatch_row_exp_shift_bf16(
+                &s_c_gpu.buffer,
+                None,
+                &c_norm_gpu.buffer,
+                &row_max_c_buf,
+                &row_sum_c_buf,
+                seq_len,
+                r,
+                scale_f32,
+                false,
+            );
+            step2_gpu.push((c_norm_gpu, row_max_c_buf, row_sum_c_buf));
+            step2_holds.push((col_piv_buf, k_piv_gpu, s_c_gpu));
         }
 
-        // Step 1: Lightweight ACA pivot discovery on CPU
-        let qh_cpu = qh_gpu.download_to_f32();
-        let (mut row_pivots, col_pivots) = aca_discover_pivots(
-            &qh_cpu,
-            &k_cpu_heads[kvh],
-            seq_len,
-            d,
-            scale_f32,
-            r_target,
-            config.aca_tol as f64,
-        );
-        let r = row_pivots.len();
+        // Download Step 2 results (1 flush total across all heads) and run MaxVol refinement in parallel.
+        let mut step2_cpu = Vec::with_capacity(num_heads);
+        for (c_norm_gpu, row_max_c_buf, row_sum_c_buf) in step2_gpu {
+            let c_norm_f32 = c_norm_gpu.download_to_f32();
+            let row_max_c_f32 =
+                GpuTensor::from_buffer(row_max_c_buf.clone(), vec![seq_len], GpuDtype::F32)
+                    .download_to_f32();
+            release_buffer(row_max_c_buf);
+            release_buffer(row_sum_c_buf);
+            step2_cpu.push((c_norm_f32, row_max_c_f32));
+        }
+        drop(step2_holds);
 
-        // Step 2: Gather K_J [r, d] on GPU, compute S_C = Q_h K_J^T and C_norm on GPU
-        let col_piv_u32: Vec<u32> = col_pivots.iter().map(|&j| j as u32).collect();
-        let col_piv_buf = upload_u32_slice(&col_piv_u32);
-        let k_piv_gpu = GpuTensor::new_like(q, vec![r, d]);
-        dispatch_gather_rows_bf16(&kh_gpu.buffer, &col_piv_buf, &k_piv_gpu.buffer, r, d);
+        let refined: Vec<(Vec<usize>, Vec<f64>, Vec<f32>)> = step2_cpu
+            .into_par_iter()
+            .zip(aca_pivots.into_par_iter())
+            .map(|((c_norm_f32, row_max_c_f32), (mut row_pivots, _col_pivots))| {
+                let r = row_pivots.len();
+                let c_f64: Vec<f64> = c_norm_f32.iter().map(|&v| v as f64).collect();
+                let _ = maxvol_refine(
+                    &c_f64,
+                    seq_len,
+                    r,
+                    &mut row_pivots,
+                    config.maxvol_iters,
+                    config.maxvol_tol as f64,
+                );
+                (row_pivots, c_f64, row_max_c_f32)
+            })
+            .collect();
 
-        let s_c_gpu = GpuTensor::new_like(q, vec![seq_len, r]);
-        sgemm_f16_a_btrans_buf(&s_c_gpu.buffer, &qh_gpu.buffer, &k_piv_gpu.buffer, seq_len, r, d);
+        // Step 3: All heads' Q_I gather + S_R = Q_I K_h^T + R_mat + RV = R_mat @ V_h in ONE Metal batch!
+        begin_batch();
+        let mut step3_gpu = Vec::with_capacity(num_heads);
+        let mut step3_holds = Vec::with_capacity(num_heads);
+        for hi in 0..num_heads {
+            let kvh = hi / heads_per_kv;
+            let row_pivots = &refined[hi].0;
+            let r = row_pivots.len();
+            let row_piv_u32: Vec<u32> = row_pivots.iter().map(|&i| i as u32).collect();
+            let row_piv_buf = upload_u32_slice(&row_piv_u32);
+            let q_piv_gpu = GpuTensor::new_like(q, vec![r, d]);
+            dispatch_gather_rows_bf16(&q_gpu_heads[hi].buffer, &row_piv_buf, &q_piv_gpu.buffer, r, d);
 
-        let c_norm_gpu = GpuTensor::new_like(q, vec![seq_len, r]);
-        let row_max_c_buf = acquire_buffer(seq_len * 4);
-        let row_sum_c_buf = acquire_buffer(seq_len * 4);
-        dispatch_row_exp_shift_bf16(
-            &s_c_gpu.buffer,
-            None,
-            &c_norm_gpu.buffer,
-            &row_max_c_buf,
-            &row_sum_c_buf,
-            seq_len,
-            r,
-            scale_f32,
-            false,
-        );
+            let s_r_gpu = GpuTensor::new_like(q, vec![r, seq_len]);
+            sgemm_f16_a_btrans_buf(
+                &s_r_gpu.buffer,
+                &q_piv_gpu.buffer,
+                &k_gpu_heads[kvh].buffer,
+                r,
+                seq_len,
+                d,
+            );
 
-        let c_norm_f32 = c_norm_gpu.download_to_f32();
-        let row_max_c_f32 = GpuTensor::from_buffer(row_max_c_buf.clone(), vec![seq_len], GpuDtype::F32)
-            .download_to_f32();
-        release_buffer(row_max_c_buf);
-        release_buffer(row_sum_c_buf);
+            let r_mat_gpu = GpuTensor::new_like(q, vec![r, seq_len]);
+            let m_r_buf = acquire_buffer(r * 4);
+            let r_ones_buf = acquire_buffer(r * 4);
+            dispatch_row_exp_shift_bf16(
+                &s_r_gpu.buffer,
+                None,
+                &r_mat_gpu.buffer,
+                &m_r_buf,
+                &r_ones_buf,
+                r,
+                seq_len,
+                scale_f32,
+                false,
+            );
 
-        let c_f64: Vec<f64> = c_norm_f32.iter().map(|&v| v as f64).collect();
-        let _ = maxvol_refine(
-            &c_f64,
-            seq_len,
-            r,
-            &mut row_pivots,
-            config.maxvol_iters,
-            config.maxvol_tol as f64,
-        );
-
-        // Step 3: Gather Q_I [r, d] on GPU, compute S_R = Q_I K_h^T, R_mat, and RV = R_mat @ V_h on GPU
-        let row_piv_u32: Vec<u32> = row_pivots.iter().map(|&i| i as u32).collect();
-        let row_piv_buf = upload_u32_slice(&row_piv_u32);
-        let q_piv_gpu = GpuTensor::new_like(q, vec![r, d]);
-        dispatch_gather_rows_bf16(&qh_gpu.buffer, &row_piv_buf, &q_piv_gpu.buffer, r, d);
-
-        let s_r_gpu = GpuTensor::new_like(q, vec![r, seq_len]);
-        sgemm_f16_a_btrans_buf(&s_r_gpu.buffer, &q_piv_gpu.buffer, &kh_gpu.buffer, r, seq_len, d);
-
-        let r_mat_gpu = GpuTensor::new_like(q, vec![r, seq_len]);
-        let m_r_buf = acquire_buffer(r * 4);
-        let r_ones_buf = acquire_buffer(r * 4);
-        dispatch_row_exp_shift_bf16(
-            &s_r_gpu.buffer,
-            None,
-            &r_mat_gpu.buffer,
-            &m_r_buf,
-            &r_ones_buf,
-            r,
-            seq_len,
-            scale_f32,
-            false,
-        );
-
-        let rv_gpu = GpuTensor::new_like(q, vec![r, d]);
-        sgemm_f16_buf(&rv_gpu.buffer, &r_mat_gpu.buffer, &vh_gpu.buffer, r, d, seq_len);
-
-        let rv_f32 = rv_gpu.download_to_f32();
-        let m_r_f32 =
-            GpuTensor::from_buffer(m_r_buf.clone(), vec![r], GpuDtype::F32).download_to_f32();
-        let r_ones_f32 =
-            GpuTensor::from_buffer(r_ones_buf.clone(), vec![r], GpuDtype::F32).download_to_f32();
-        release_buffer(m_r_buf);
-        release_buffer(r_ones_buf);
-
-        // Step 4: Tiny r x r core LU solve on CPU + final O_h = Alpha [seq, r] @ P [r, d] on GPU
-        let mut p_f32 = vec![0.0f32; r * d];
-        let mut w_mat = vec![0.0f64; r * r];
-        let mut pivot_weight = vec![0.0f64; r];
-        for b in 0..r {
-            let r_sum = r_ones_f32[b] as f64;
-            let inv_r = if r_sum > 1e-12 { (1.0 / r_sum) as f32 } else { 0.0 };
-            for di in 0..d {
-                p_f32[b * d + di] = rv_f32[b * d + di] * inv_r;
-            }
-            let piv_row = row_pivots[b];
-            let scale_rhs = ((m_r_f32[b] as f64) - (row_max_c_f32[piv_row] as f64))
-                .clamp(-20.0, 20.0)
-                .exp();
-            pivot_weight[b] = r_sum * scale_rhs;
-            w_mat[b * r..(b + 1) * r].copy_from_slice(&c_f64[piv_row * r..(piv_row + 1) * r]);
+            let rv_gpu = GpuTensor::new_like(q, vec![r, d]);
+            sgemm_f16_buf(
+                &rv_gpu.buffer,
+                &r_mat_gpu.buffer,
+                &v_gpu_heads[kvh].buffer,
+                r,
+                d,
+                seq_len,
+            );
+            step3_gpu.push((rv_gpu, m_r_buf, r_ones_buf, r));
+            step3_holds.push((row_piv_buf, q_piv_gpu, s_r_gpu, r_mat_gpu));
         }
 
-        let mut wt_mat = vec![0.0f64; r * r];
-        for a_i in 0..r {
-            for b_i in 0..r {
-                wt_mat[a_i * r + b_i] = w_mat[b_i * r + a_i];
-            }
+        let mut step3_cpu = Vec::with_capacity(num_heads);
+        for (rv_gpu, m_r_buf, r_ones_buf, r) in step3_gpu {
+            let rv_f32 = rv_gpu.download_to_f32();
+            let m_r_f32 =
+                GpuTensor::from_buffer(m_r_buf.clone(), vec![r], GpuDtype::F32).download_to_f32();
+            let r_ones_f32 =
+                GpuTensor::from_buffer(r_ones_buf.clone(), vec![r], GpuDtype::F32)
+                    .download_to_f32();
+            release_buffer(m_r_buf);
+            release_buffer(r_ones_buf);
+            step3_cpu.push((rv_f32, m_r_f32, r_ones_f32));
         }
-        let mut ct_f64 = vec![0.0f64; r * seq_len];
-        for i in 0..seq_len {
-            for a_i in 0..r {
-                ct_f64[a_i * seq_len + i] = c_f64[i * r + a_i];
-            }
-        }
-        let bt_f64 = solve_core_matrix_f64(&wt_mat, r, &ct_f64, seq_len, config.ridge as f64);
+        drop(step3_holds);
 
-        let mut alpha_f32 = vec![0.0f32; seq_len * r];
-        for i in 0..seq_len {
-            let mut sum_signed = 0.0f64;
-            let mut sum_abs = 0.0f64;
-            let mut sum_pos = 0.0f64;
-            let mut all_finite = true;
-            for b in 0..r {
-                let w_ib = bt_f64[b * seq_len + i] * pivot_weight[b];
-                if !w_ib.is_finite() {
-                    all_finite = false;
-                    break;
-                }
-                sum_signed += w_ib;
-                sum_abs += w_ib.abs();
-                if w_ib > 0.0 {
-                    sum_pos += w_ib;
-                }
-            }
-            let dst = &mut alpha_f32[i * r..(i + 1) * r];
-            if all_finite && sum_signed > 0.02 * sum_abs && sum_signed > 1e-12 {
-                let inv = 1.0 / sum_signed;
+        // Step 4a: Tiny r x r core LU solve + Alpha weights in parallel across all heads!
+        let ridge = config.ridge as f64;
+        let step4_cpu: Vec<(usize, Vec<f32>, Vec<f32>)> = refined
+            .into_par_iter()
+            .zip(step3_cpu.into_par_iter())
+            .map(|((row_pivots, c_f64, row_max_c_f32), (rv_f32, m_r_f32, r_ones_f32))| {
+                let r = row_pivots.len();
+                let mut p_f32 = vec![0.0f32; r * d];
+                let mut w_mat = vec![0.0f64; r * r];
+                let mut pivot_weight = vec![0.0f64; r];
                 for b in 0..r {
-                    dst[b] = (bt_f64[b * seq_len + i] * pivot_weight[b] * inv) as f32;
+                    let r_sum = r_ones_f32[b] as f64;
+                    let inv_r = if r_sum > 1e-12 { (1.0 / r_sum) as f32 } else { 0.0 };
+                    for di in 0..d {
+                        p_f32[b * d + di] = rv_f32[b * d + di] * inv_r;
+                    }
+                    let piv_row = row_pivots[b];
+                    let scale_rhs = ((m_r_f32[b] as f64) - (row_max_c_f32[piv_row] as f64))
+                        .clamp(-20.0, 20.0)
+                        .exp();
+                    pivot_weight[b] = r_sum * scale_rhs;
+                    w_mat[b * r..(b + 1) * r]
+                        .copy_from_slice(&c_f64[piv_row * r..(piv_row + 1) * r]);
                 }
-            } else if all_finite && sum_pos > 1e-12 {
-                let inv = 1.0 / sum_pos;
-                for b in 0..r {
-                    let w_ib = bt_f64[b * seq_len + i] * pivot_weight[b];
-                    dst[b] = if w_ib > 0.0 { (w_ib * inv) as f32 } else { 0.0 };
-                }
-            } else {
-                let c_row = &c_f64[i * r..(i + 1) * r];
-                let inv_c = 1.0 / c_row.iter().sum::<f64>().max(1e-12);
-                for b in 0..r {
-                    dst[b] = (c_row[b] * inv_c) as f32;
-                }
-            }
-        }
 
-        let alpha_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![seq_len, r], &alpha_f32);
-        let p_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![r, d], &p_f32);
+                let mut wt_mat = vec![0.0f64; r * r];
+                for a_i in 0..r {
+                    for b_i in 0..r {
+                        wt_mat[a_i * r + b_i] = w_mat[b_i * r + a_i];
+                    }
+                }
+                let mut ct_f64 = vec![0.0f64; r * seq_len];
+                for i in 0..seq_len {
+                    for a_i in 0..r {
+                        ct_f64[a_i * seq_len + i] = c_f64[i * r + a_i];
+                    }
+                }
+                let bt_f64 = solve_core_matrix_f64(&wt_mat, r, &ct_f64, seq_len, ridge);
+
+                let mut alpha_f32 = vec![0.0f32; seq_len * r];
+                for i in 0..seq_len {
+                    let mut sum_signed = 0.0f64;
+                    let mut sum_abs = 0.0f64;
+                    let mut sum_pos = 0.0f64;
+                    let mut all_finite = true;
+                    for b in 0..r {
+                        let w_ib = bt_f64[b * seq_len + i] * pivot_weight[b];
+                        if !w_ib.is_finite() {
+                            all_finite = false;
+                            break;
+                        }
+                        sum_signed += w_ib;
+                        sum_abs += w_ib.abs();
+                        if w_ib > 0.0 {
+                            sum_pos += w_ib;
+                        }
+                    }
+                    let dst = &mut alpha_f32[i * r..(i + 1) * r];
+                    if all_finite && sum_signed > 0.02 * sum_abs && sum_signed > 1e-12 {
+                        let inv = 1.0 / sum_signed;
+                        for b in 0..r {
+                            dst[b] = (bt_f64[b * seq_len + i] * pivot_weight[b] * inv) as f32;
+                        }
+                    } else if all_finite && sum_pos > 1e-12 {
+                        let inv = 1.0 / sum_pos;
+                        for b in 0..r {
+                            let w_ib = bt_f64[b * seq_len + i] * pivot_weight[b];
+                            dst[b] = if w_ib > 0.0 { (w_ib * inv) as f32 } else { 0.0 };
+                        }
+                    } else {
+                        let c_row = &c_f64[i * r..(i + 1) * r];
+                        let inv_c = 1.0 / c_row.iter().sum::<f64>().max(1e-12);
+                        for b in 0..r {
+                            dst[b] = (c_row[b] * inv_c) as f32;
+                        }
+                    }
+                }
+                (r, alpha_f32, p_f32)
+            })
+            .collect();
+
+        // Step 4b: All heads' final O_h = Alpha [seq, r] @ P [r, d] in ONE Metal batch!
+        begin_batch();
         let oh_gpu = GpuTensor::new_like(q, vec![seq_len, d]);
-        sgemm_f16_buf(&oh_gpu.buffer, &alpha_gpu.buffer, &p_gpu.buffer, seq_len, d, r);
-        blit_copy_f16(&oh_gpu.buffer, 0, &out_hl.buffer, hi * seq_len * d, seq_len * d);
+        let mut step4_holds = Vec::with_capacity(num_heads);
+        for (hi, (r, alpha_f32, p_f32)) in step4_cpu.into_iter().enumerate() {
+            let alpha_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![seq_len, r], &alpha_f32);
+            let p_gpu = GpuTensor::upload_f32_as_f16_fresh(vec![r, d], &p_f32);
+            sgemm_f16_buf(&oh_gpu.buffer, &alpha_gpu.buffer, &p_gpu.buffer, seq_len, d, r);
+            blit_copy_f16(&oh_gpu.buffer, 0, &out_hl.buffer, hi * seq_len * d, seq_len * d);
+            step4_holds.push((alpha_gpu, p_gpu));
+        }
+        let out = permute_hl_to_lh_f16_gpu(&out_hl, 1, seq_len, num_heads, d)
+            .reshape(vec![seq_len, q_dim]);
+        if !was_in_batch {
+            end_compute_encoder();
+            CURRENT_CMD.with(|c| {
+                if let Some(cmd) = c.borrow_mut().take() {
+                    note_commit(&cmd);
+                    cmd.commit();
+                    PENDING_CMDS.with(|p| p.borrow_mut().push(cmd));
+                }
+            });
+        }
+        drop(step4_holds);
+        return out;
     }
 
-    permute_hl_to_lh_f16_gpu(&out_hl, 1, seq_len, num_heads, d)
-        .reshape(vec![seq_len, q_dim])
+    let out = permute_hl_to_lh_f16_gpu(&out_hl, 1, seq_len, num_heads, d)
+        .reshape(vec![seq_len, q_dim]);
+    if !was_in_batch {
+        end_compute_encoder();
+        CURRENT_CMD.with(|c| {
+            if let Some(cmd) = c.borrow_mut().take() {
+                note_commit(&cmd);
+                cmd.commit();
+                PENDING_CMDS.with(|p| p.borrow_mut().push(cmd));
+            }
+        });
+    }
+    out
 }
 
 /// GPU-accelerated multi-level 2D/3D Greengard-Rokhlin FMM self-attention
@@ -17425,75 +17550,87 @@ pub fn fmm_attention_f16_gpu(
         return GpuTensor::new_like(q, vec![0, q_dim]);
     }
 
+    use rayon::prelude::*;
+
     let heads_per_kv = num_heads / num_kv_heads;
     let scale_f32 = 1.0f32 / (d as f32).sqrt();
     let num_nodes = plan.num_nodes();
 
-    // Build P2M + M2M hierarchical multipole tables per KV head and upload onto GPU.
+    let was_in_batch = CURRENT_CMD.with(|c| c.borrow().is_some());
+
+    // Slice all KV heads in one GPU batch before downloading once to build P2M + M2M tables in parallel.
+    begin_batch();
     let mut k_gpu_heads = Vec::with_capacity(num_kv_heads);
     let mut v_gpu_heads = Vec::with_capacity(num_kv_heads);
-    let mut k_node_gpu_heads = Vec::with_capacity(num_kv_heads);
-    let mut v_node_gpu_heads = Vec::with_capacity(num_kv_heads);
-
     for kvh in 0..num_kv_heads {
-        let kh_gpu = slice_cols_f16_gpu(k, seq, kv_dim, kvh * d, d);
-        let vh_gpu = slice_cols_f16_gpu(v, seq, kv_dim, kvh * d, d);
-        let kh = kh_gpu.download_to_f32();
-        let vh = vh_gpu.download_to_f32();
+        k_gpu_heads.push(slice_cols_f16_gpu(k, seq, kv_dim, kvh * d, d));
+        v_gpu_heads.push(slice_cols_f16_gpu(v, seq, kv_dim, kvh * d, d));
+    }
 
-        let mut k_sum = vec![0.0f64; num_nodes * d];
-        let mut v_sum = vec![0.0f64; num_nodes * d];
-        let mut k_node = vec![0.0f32; num_nodes * d];
-        let mut v_node = vec![0.0f32; num_nodes * d];
+    let kv_cpu_heads: Vec<(Vec<f32>, Vec<f32>)> = (0..num_kv_heads)
+        .map(|kvh| (k_gpu_heads[kvh].download_to_f32(), v_gpu_heads[kvh].download_to_f32()))
+        .collect();
 
-        if plan.num_levels > 0 {
-            let leaf_level = plan.num_levels - 1;
-            let leaf_start = plan.level_offsets[leaf_level];
-            let leaf_end = plan.level_offsets[leaf_level + 1];
-            for nid in leaf_start..leaf_end {
-                let node = &plan.nodes[nid];
-                let ks = &mut k_sum[nid * d..(nid + 1) * d];
-                let vs = &mut v_sum[nid * d..(nid + 1) * d];
-                for &tok in &node.members {
-                    let kt = &kh[tok * d..(tok + 1) * d];
-                    let vt = &vh[tok * d..(tok + 1) * d];
-                    for di in 0..d {
-                        ks[di] += kt[di] as f64;
-                        vs[di] += vt[di] as f64;
-                    }
-                }
-                let inv_m = 1.0f64 / (node.mass as f64);
-                for di in 0..d {
-                    k_node[nid * d + di] = (ks[di] * inv_m) as f32;
-                    v_node[nid * d + di] = (vs[di] * inv_m) as f32;
-                }
-            }
-            for level in (0..leaf_level).rev() {
-                let start = plan.level_offsets[level];
-                let end = plan.level_offsets[level + 1];
-                for nid in start..end {
+    let node_tables: Vec<(Vec<f32>, Vec<f32>)> = kv_cpu_heads
+        .into_par_iter()
+        .map(|(kh, vh)| {
+            let mut k_sum = vec![0.0f64; num_nodes * d];
+            let mut v_sum = vec![0.0f64; num_nodes * d];
+            let mut k_node = vec![0.0f32; num_nodes * d];
+            let mut v_node = vec![0.0f32; num_nodes * d];
+
+            if plan.num_levels > 0 {
+                let leaf_level = plan.num_levels - 1;
+                let leaf_start = plan.level_offsets[leaf_level];
+                let leaf_end = plan.level_offsets[leaf_level + 1];
+                for nid in leaf_start..leaf_end {
                     let node = &plan.nodes[nid];
+                    let ks = &mut k_sum[nid * d..(nid + 1) * d];
+                    let vs = &mut v_sum[nid * d..(nid + 1) * d];
+                    for &tok in &node.members {
+                        let kt = &kh[tok * d..(tok + 1) * d];
+                        let vt = &vh[tok * d..(tok + 1) * d];
+                        for di in 0..d {
+                            ks[di] += kt[di] as f64;
+                            vs[di] += vt[di] as f64;
+                        }
+                    }
                     let inv_m = 1.0f64 / (node.mass as f64);
                     for di in 0..d {
-                        let mut sk = 0.0f64;
-                        let mut sv = 0.0f64;
-                        for &cid in &node.children {
-                            sk += k_sum[cid * d + di];
-                            sv += v_sum[cid * d + di];
+                        k_node[nid * d + di] = (ks[di] * inv_m) as f32;
+                        v_node[nid * d + di] = (vs[di] * inv_m) as f32;
+                    }
+                }
+                for level in (0..leaf_level).rev() {
+                    let start = plan.level_offsets[level];
+                    let end = plan.level_offsets[level + 1];
+                    for nid in start..end {
+                        let node = &plan.nodes[nid];
+                        let inv_m = 1.0f64 / (node.mass as f64);
+                        for di in 0..d {
+                            let mut sk = 0.0f64;
+                            let mut sv = 0.0f64;
+                            for &cid in &node.children {
+                                sk += k_sum[cid * d + di];
+                                sv += v_sum[cid * d + di];
+                            }
+                            k_sum[nid * d + di] = sk;
+                            v_sum[nid * d + di] = sv;
+                            k_node[nid * d + di] = (sk * inv_m) as f32;
+                            v_node[nid * d + di] = (sv * inv_m) as f32;
                         }
-                        k_sum[nid * d + di] = sk;
-                        v_sum[nid * d + di] = sv;
-                        k_node[nid * d + di] = (sk * inv_m) as f32;
-                        v_node[nid * d + di] = (sv * inv_m) as f32;
                     }
                 }
             }
-        }
+            (k_node, v_node)
+        })
+        .collect();
 
-        k_node_gpu_heads.push(GpuTensor::upload_f32_as_f16_fresh(vec![num_nodes, d], &k_node));
-        v_node_gpu_heads.push(GpuTensor::upload_f32_as_f16_fresh(vec![num_nodes, d], &v_node));
-        k_gpu_heads.push(kh_gpu);
-        v_gpu_heads.push(vh_gpu);
+    let mut k_node_gpu_heads = Vec::with_capacity(num_kv_heads);
+    let mut v_node_gpu_heads = Vec::with_capacity(num_kv_heads);
+    for (k_node, v_node) in &node_tables {
+        k_node_gpu_heads.push(GpuTensor::upload_f32_as_f16_fresh(vec![num_nodes, d], k_node));
+        v_node_gpu_heads.push(GpuTensor::upload_f32_as_f16_fresh(vec![num_nodes, d], v_node));
     }
 
     let text_len = plan.config.text_len;
@@ -17501,6 +17638,94 @@ pub fn fmm_attention_f16_gpu(
     let out_hl = GpuTensor::new_like(q, vec![1, num_heads, seq, d]);
     let neg_inf_init = vec![f32::NEG_INFINITY; seq];
     let zero_init = vec![0.0f32; seq];
+
+    // Pre-upload head-invariant FMM leaf index & log-mass buffers once across all heads,
+    // and track max leaf/near/far sizes so we allocate ONE reusable set of GPU scratch buffers!
+    struct UploadedFmmLeaf {
+        mq: usize,
+        q_idx_buf: Buffer,
+        near: Option<(usize, Buffer)>,
+        far: Option<(usize, Buffer, Buffer)>,
+    }
+    let mut uploaded_leaves = Vec::with_capacity(plan.leaf_plans.len());
+    let mut max_mq = 1usize;
+    let mut max_m_near = 1usize;
+    let mut max_m_far = 1usize;
+    for lp in &plan.leaf_plans {
+        let leaf_node = &plan.nodes[lp.leaf_node_id];
+        let mq = leaf_node.mass;
+        if mq == 0 {
+            continue;
+        }
+        max_mq = max_mq.max(mq);
+        let q_idx_u32: Vec<u32> = leaf_node.members.iter().map(|&t| t as u32).collect();
+        let q_idx_buf = upload_u32_slice(&q_idx_u32);
+
+        let mut near_idx: Vec<u32> = Vec::with_capacity(text_len + lp.near_tokens.len());
+        for t in 0..text_len {
+            near_idx.push((text_off + t) as u32);
+        }
+        for &tok in &lp.near_tokens {
+            near_idx.push(tok as u32);
+        }
+        let near = if !near_idx.is_empty() {
+            let m_near = near_idx.len();
+            max_m_near = max_m_near.max(m_near);
+            Some((m_near, upload_u32_slice(&near_idx)))
+        } else {
+            None
+        };
+
+        let far = if !lp.far_m2l_nodes.is_empty() {
+            let m_far = lp.far_m2l_nodes.len();
+            max_m_far = max_m_far.max(m_far);
+            let far_idx: Vec<u32> = lp.far_m2l_nodes.iter().map(|&nid| nid as u32).collect();
+            let far_bias: Vec<f32> = lp
+                .far_m2l_nodes
+                .iter()
+                .map(|&nid| plan.nodes[nid].log_mass)
+                .collect();
+            Some((m_far, upload_u32_slice(&far_idx), upload_f32_buffer(&far_bias)))
+        } else {
+            None
+        };
+
+        uploaded_leaves.push(UploadedFmmLeaf {
+            mq,
+            q_idx_buf,
+            near,
+            far,
+        });
+    }
+    let text_idx_buf = if text_len > 0 {
+        let text_idx: Vec<u32> = (0..text_len).map(|t| (text_off + t) as u32).collect();
+        Some(upload_u32_slice(&text_idx))
+    } else {
+        None
+    };
+
+    // Single reusable GPU scratch set across ALL heads and ALL leaves (eliminates thousands of allocs!).
+    let q_leaf = GpuTensor::new_like(q, vec![max_mq, d]);
+    let k_near = GpuTensor::new_like(q, vec![max_m_near, d]);
+    let v_near = GpuTensor::new_like(q, vec![max_m_near, d]);
+    let s_near = GpuTensor::new_like(q, vec![max_mq, max_m_near]);
+    let p_near = GpuTensor::new_like(q, vec![max_mq, max_m_near]);
+    let o_near = GpuTensor::new_like(q, vec![max_mq, d]);
+    let k_far = GpuTensor::new_like(q, vec![max_m_far, d]);
+    let v_far = GpuTensor::new_like(q, vec![max_m_far, d]);
+    let s_far = GpuTensor::new_like(q, vec![max_mq, max_m_far]);
+    let p_far = GpuTensor::new_like(q, vec![max_mq, max_m_far]);
+    let o_far = GpuTensor::new_like(q, vec![max_mq, d]);
+    let m_tmp = acquire_buffer(max_mq * 4);
+    let l_tmp = acquire_buffer(max_mq * 4);
+
+    // Execute ALL heads & ALL leaf near/far kernels inside batched Metal command buffers!
+    begin_batch();
+    let oh_gpu = GpuTensor::new_like(q, vec![seq, d]);
+    let m_init_buf = upload_f32_buffer(&neg_inf_init);
+    let l_init_buf = upload_f32_buffer(&zero_init);
+    let m_acc = acquire_buffer(seq * 4);
+    let l_acc = acquire_buffer(seq * 4);
 
     for hi in 0..num_heads {
         let kvh = hi / heads_per_kv;
@@ -17510,128 +17735,83 @@ pub fn fmm_attention_f16_gpu(
         let kn_gpu = &k_node_gpu_heads[kvh];
         let vn_gpu = &v_node_gpu_heads[kvh];
 
-        let oh_gpu = GpuTensor::new_like(q, vec![seq, d]);
         zero_buffer(&oh_gpu.buffer, seq * d * 2);
-        let m_acc = upload_f32_buffer(&neg_inf_init);
-        let l_acc = upload_f32_buffer(&zero_init);
+        with_cmd(|cmd| {
+            let blit = cmd.new_blit_command_encoder();
+            blit.copy_from_buffer(&m_init_buf, 0, &m_acc, 0, (seq * 4) as u64);
+            blit.copy_from_buffer(&l_init_buf, 0, &l_acc, 0, (seq * 4) as u64);
+            blit.end_encoding();
+        });
 
-        for lp in &plan.leaf_plans {
-            let leaf_node = &plan.nodes[lp.leaf_node_id];
-            let mq = leaf_node.mass;
-            if mq == 0 {
-                continue;
-            }
-            let q_idx_u32: Vec<u32> = leaf_node.members.iter().map(|&t| t as u32).collect();
-            let q_idx_buf = upload_u32_slice(&q_idx_u32);
-            let q_leaf = GpuTensor::new_like(q, vec![mq, d]);
-            dispatch_gather_rows_bf16(&qh_gpu.buffer, &q_idx_buf, &q_leaf.buffer, mq, d);
+        for ul in &uploaded_leaves {
+            let mq = ul.mq;
+            dispatch_gather_rows_bf16(&qh_gpu.buffer, &ul.q_idx_buf, &q_leaf.buffer, mq, d);
 
             // Near-field (+ pinned text tokens) exact attention
-            let mut near_idx: Vec<u32> = Vec::with_capacity(text_len + lp.near_tokens.len());
-            for t in 0..text_len {
-                near_idx.push((text_off + t) as u32);
-            }
-            for &tok in &lp.near_tokens {
-                near_idx.push(tok as u32);
-            }
-            let m_near = near_idx.len();
-            if m_near > 0 {
-                let near_idx_buf = upload_u32_slice(&near_idx);
-                let k_near = GpuTensor::new_like(q, vec![m_near, d]);
-                let v_near = GpuTensor::new_like(q, vec![m_near, d]);
-                dispatch_gather_rows_bf16(&kh_gpu.buffer, &near_idx_buf, &k_near.buffer, m_near, d);
-                dispatch_gather_rows_bf16(&vh_gpu.buffer, &near_idx_buf, &v_near.buffer, m_near, d);
-
-                let s_near = GpuTensor::new_like(q, vec![mq, m_near]);
+            if let Some((m_near, ref near_idx_buf)) = ul.near {
+                dispatch_gather_rows_bf16(&kh_gpu.buffer, near_idx_buf, &k_near.buffer, m_near, d);
+                dispatch_gather_rows_bf16(&vh_gpu.buffer, near_idx_buf, &v_near.buffer, m_near, d);
                 sgemm_f16_a_btrans_buf(&s_near.buffer, &q_leaf.buffer, &k_near.buffer, mq, m_near, d);
-                let p_near = GpuTensor::new_like(q, vec![mq, m_near]);
-                let m_n = acquire_buffer(mq * 4);
-                let l_n = acquire_buffer(mq * 4);
                 dispatch_row_exp_shift_bf16(
                     &s_near.buffer,
                     None,
                     &p_near.buffer,
-                    &m_n,
-                    &l_n,
+                    &m_tmp,
+                    &l_tmp,
                     mq,
                     m_near,
                     scale_f32,
                     true,
                 );
-                let o_near = GpuTensor::new_like(q, vec![mq, d]);
                 sgemm_f16_buf(&o_near.buffer, &p_near.buffer, &v_near.buffer, mq, d, m_near);
                 dispatch_fmm_far_accumulate_bf16(
                     &oh_gpu.buffer,
                     &m_acc,
                     &l_acc,
                     &o_near.buffer,
-                    &m_n,
-                    &l_n,
-                    Some(&q_idx_buf),
+                    &m_tmp,
+                    &l_tmp,
+                    Some(&ul.q_idx_buf),
                     mq,
                     d,
                 );
-                release_buffer(m_n);
-                release_buffer(l_n);
             }
 
             // Multi-scale well-separated far-field M2L multipoles with exact +ln(mass) bias
-            let m_far = lp.far_m2l_nodes.len();
-            if m_far > 0 {
-                let far_idx: Vec<u32> = lp.far_m2l_nodes.iter().map(|&nid| nid as u32).collect();
-                let far_bias: Vec<f32> = lp
-                    .far_m2l_nodes
-                    .iter()
-                    .map(|&nid| plan.nodes[nid].log_mass)
-                    .collect();
-                let far_idx_buf = upload_u32_slice(&far_idx);
-                let far_bias_buf = upload_f32_buffer(&far_bias);
-
-                let k_far = GpuTensor::new_like(q, vec![m_far, d]);
-                let v_far = GpuTensor::new_like(q, vec![m_far, d]);
-                dispatch_gather_rows_bf16(&kn_gpu.buffer, &far_idx_buf, &k_far.buffer, m_far, d);
-                dispatch_gather_rows_bf16(&vn_gpu.buffer, &far_idx_buf, &v_far.buffer, m_far, d);
-
-                let s_far = GpuTensor::new_like(q, vec![mq, m_far]);
+            if let Some((m_far, ref far_idx_buf, ref far_bias_buf)) = ul.far {
+                dispatch_gather_rows_bf16(&kn_gpu.buffer, far_idx_buf, &k_far.buffer, m_far, d);
+                dispatch_gather_rows_bf16(&vn_gpu.buffer, far_idx_buf, &v_far.buffer, m_far, d);
                 sgemm_f16_a_btrans_buf(&s_far.buffer, &q_leaf.buffer, &k_far.buffer, mq, m_far, d);
-                let p_far = GpuTensor::new_like(q, vec![mq, m_far]);
-                let m_f = acquire_buffer(mq * 4);
-                let l_f = acquire_buffer(mq * 4);
                 dispatch_row_exp_shift_bf16(
                     &s_far.buffer,
-                    Some(&far_bias_buf),
+                    Some(far_bias_buf),
                     &p_far.buffer,
-                    &m_f,
-                    &l_f,
+                    &m_tmp,
+                    &l_tmp,
                     mq,
                     m_far,
                     scale_f32,
                     true,
                 );
-                let o_far = GpuTensor::new_like(q, vec![mq, d]);
                 sgemm_f16_buf(&o_far.buffer, &p_far.buffer, &v_far.buffer, mq, d, m_far);
                 dispatch_fmm_far_accumulate_bf16(
                     &oh_gpu.buffer,
                     &m_acc,
                     &l_acc,
                     &o_far.buffer,
-                    &m_f,
-                    &l_f,
-                    Some(&q_idx_buf),
+                    &m_tmp,
+                    &l_tmp,
+                    Some(&ul.q_idx_buf),
                     mq,
                     d,
                 );
-                release_buffer(m_f);
-                release_buffer(l_f);
             }
         }
 
         // Pinned text queries attend at full resolution over the full sequence
-        if text_len > 0 {
-            let text_idx: Vec<u32> = (0..text_len).map(|t| (text_off + t) as u32).collect();
-            let text_idx_buf = upload_u32_slice(&text_idx);
+        if let Some(ref t_idx_buf) = text_idx_buf {
             let q_text = GpuTensor::new_like(q, vec![text_len, d]);
-            dispatch_gather_rows_bf16(&qh_gpu.buffer, &text_idx_buf, &q_text.buffer, text_len, d);
+            dispatch_gather_rows_bf16(&qh_gpu.buffer, t_idx_buf, &q_text.buffer, text_len, d);
 
             let s_txt = GpuTensor::new_like(q, vec![text_len, seq]);
             sgemm_f16_a_btrans_buf(&s_txt.buffer, &q_text.buffer, &kh_gpu.buffer, text_len, seq, d);
@@ -17658,7 +17838,7 @@ pub fn fmm_attention_f16_gpu(
                 &o_txt.buffer,
                 &m_t,
                 &l_t,
-                Some(&text_idx_buf),
+                Some(t_idx_buf),
                 text_len,
                 d,
             );
@@ -17669,8 +17849,24 @@ pub fn fmm_attention_f16_gpu(
         blit_copy_f16(&oh_gpu.buffer, 0, &out_hl.buffer, hi * seq * d, seq * d);
     }
 
-    permute_hl_to_lh_f16_gpu(&out_hl, 1, seq, num_heads, d)
-        .reshape(vec![seq, q_dim])
+    release_buffer(m_tmp);
+    release_buffer(l_tmp);
+    release_buffer(m_acc);
+    release_buffer(l_acc);
+
+    let out = permute_hl_to_lh_f16_gpu(&out_hl, 1, seq, num_heads, d)
+        .reshape(vec![seq, q_dim]);
+    if !was_in_batch {
+        end_compute_encoder();
+        CURRENT_CMD.with(|c| {
+            if let Some(cmd) = c.borrow_mut().take() {
+                note_commit(&cmd);
+                cmd.commit();
+                PENDING_CMDS.with(|p| p.borrow_mut().push(cmd));
+            }
+        });
+    }
+    out
 }
 
 // GpuTensor deliberately has no Drop impl. metal::Buffer is itself a
@@ -20206,5 +20402,955 @@ mod matmul_truth {
             );
         }
         assert!(KERNELS_MSL.contains("threadgroup float smem[512];"));
+    }
+}
+
+#[cfg(test)]
+mod exotic_metal_tests {
+    use super::*;
+
+    struct TestRng(u64);
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_f32(&mut self) -> f32 {
+            ((self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        }
+        fn next_bf16_f32(&mut self) -> f32 {
+            half::bf16::from_f32(self.next_f32()).to_f32()
+        }
+        fn next_i8(&mut self) -> i8 {
+            (self.next_u64() & 0xFF) as i8
+        }
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt() + 1e-12)
+    }
+
+    fn rel_l2_err(got: &[f32], want: &[f32]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (&g, &w) in got.iter().zip(want.iter()) {
+            let d = (g as f64) - (w as f64);
+            num += d * d;
+            den += (w as f64) * (w as f64);
+        }
+        (num / (den + 1e-12)).sqrt()
+    }
+
+    fn upload_u32_vec(vals: &[u32]) -> Buffer {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        upload_raw_bytes(&bytes)
+    }
+
+    #[test]
+    fn test_metal_fwht_block_256_and_512() {
+        use klearu_accel::e8::fwht_block_inplace;
+
+        let mut rng = TestRng::new(0xF00D_1234_5678_9ABC);
+        for &(m, k, block_size) in &[(16usize, 512usize, 256usize), (16, 1024, 512)] {
+            let x: Vec<f32> = (0..m * k).map(|_| rng.next_bf16_f32() * 1.5).collect();
+            let mut want = x.clone();
+            for r in 0..m {
+                fwht_block_inplace(&mut want[r * k..(r + 1) * k], block_size);
+            }
+
+            let gx = GpuTensor::upload_f32_as_f16(vec![m, k], &x);
+            let gy = fwht_block_f16_gpu(&gx, m, k, block_size);
+            let got = gy.download_to_f32();
+
+            let rerr = rel_l2_err(&got, &want);
+            let cos = cosine_sim(&got, &want);
+            assert!(
+                rerr < 1.5e-2 && cos > 0.9995,
+                "fwht_block_f16_gpu(bs={block_size}) mismatch: rel_err={rerr:.5}, cos={cos:.6}"
+            );
+
+            // Involution check: H (H x) == x
+            let gx_rec = fwht_block_f16_gpu(&gy, m, k, block_size).download_to_f32();
+            let inv_err = rel_l2_err(&gx_rec, &x);
+            assert!(
+                inv_err < 1.5e-2,
+                "fwht_block_f16_gpu(bs={block_size}) involution err={inv_err:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metal_leech_gemv_and_sgemm_1_5_and_2_5_with_wy_and_svd() {
+        use crate::weight::quant::{
+            dequantize_leech, quantize_f32_to_leech, WeightQuant,
+        };
+        use klearu_accel::blas::sgemm_nt;
+        use klearu_accel::leech::LeechBits;
+
+        let mut rng = TestRng::new(0x1EEC_4024_BEEF_CAFE);
+        // 256 x 256 satisfies WeightQuant::applies_to (>= 65536, K % 32 == 0) AND exercises
+        // partial 96-weight group tail (256 = 2*96 + 64) + Hadamard block 256!
+        let (n, k) = (256usize, 256usize);
+        let mut weights = vec![0.0f32; n * k];
+        for r in 0..n {
+            for c in 0..k {
+                weights[r * k + c] = rng.next_bf16_f32() * 0.25;
+            }
+        }
+        // Inject strong low-rank & column outlier spikes so SVD and WY branches do real work.
+        for mode in 0..4 {
+            let u: Vec<f32> = (0..n).map(|_| rng.next_f32() * 1.8).collect();
+            let v: Vec<f32> = (0..k)
+                .map(|c| if c % 32 == mode { 3.5 } else { rng.next_f32() * 0.1 })
+                .collect();
+            for r in 0..n {
+                for c in 0..k {
+                    weights[r * k + c] += u[r] * v[c];
+                }
+            }
+        }
+        let bias_f32: Vec<f32> = (0..n).map(|_| rng.next_bf16_f32() * 0.5).collect();
+        let bias_buf = upload_f32_as_f16_buffer(&bias_f32);
+
+        // Test 1-3 via GpuQuantWeight::from_f32 (Leech1_5, Leech2_5, SvdLeech{rank:16, Bit2_5}),
+        // and test 4-5 with wy_rank = 16 (Leech2_5 + WY16, SvdLeech16 + WY16).
+        let configs: Vec<(&str, GpuQuantWeight, Vec<f32>)> = vec![
+            {
+                let gw = GpuQuantWeight::from_f32(&weights, n, k, WeightQuant::Leech1_5);
+                assert!(matches!(gw, GpuQuantWeight::Leech { .. }));
+                let q = quantize_f32_to_leech(&weights, n, k, LeechBits::Bit1_5, 0, 0);
+                ("Leech1_5", gw, dequantize_leech(&q))
+            },
+            {
+                let gw = GpuQuantWeight::from_f32(&weights, n, k, WeightQuant::Leech2_5);
+                assert!(matches!(gw, GpuQuantWeight::Leech { .. }));
+                let q = quantize_f32_to_leech(&weights, n, k, LeechBits::Bit2_5, 0, 0);
+                ("Leech2_5", gw, dequantize_leech(&q))
+            },
+            {
+                let gw = GpuQuantWeight::from_f32(
+                    &weights,
+                    n,
+                    k,
+                    WeightQuant::SvdLeech {
+                        rank: 16,
+                        bits: LeechBits::Bit2_5,
+                    },
+                );
+                assert!(matches!(gw, GpuQuantWeight::Leech { rank: 16, .. }));
+                let q = quantize_f32_to_leech(&weights, n, k, LeechBits::Bit2_5, 16, 0);
+                ("SvdLeech2_5_r16", gw, dequantize_leech(&q))
+            },
+            {
+                let q = quantize_f32_to_leech(&weights, n, k, LeechBits::Bit2_5, 0, 16);
+                let dq = dequantize_leech(&q);
+                let gw = GpuQuantWeight::from_quantized_leech(q);
+                assert!(matches!(gw, GpuQuantWeight::Leech { wy: Some(_), .. }));
+                ("Leech2_5_wy16", gw, dq)
+            },
+            {
+                let q = quantize_f32_to_leech(&weights, n, k, LeechBits::Bit2_5, 16, 16);
+                let dq = dequantize_leech(&q);
+                let gw = GpuQuantWeight::from_quantized_leech(q);
+                assert!(matches!(
+                    gw,
+                    GpuQuantWeight::Leech {
+                        rank: 16,
+                        wy: Some(_),
+                        ..
+                    }
+                ));
+                ("SvdLeech2_5_r16_wy16", gw, dq)
+            },
+        ];
+
+        for &(label, ref gw, ref w_ref) in &configs {
+            // Test BOTH M = 1, 4 (gemv_leech_bf16) AND M = 32, 64 (sgemm_leech_bf16)
+            for &m in &[1usize, 4, 32, 64] {
+                let a: Vec<f32> = (0..m * k).map(|_| rng.next_bf16_f32() * 0.8).collect();
+                let c_init: Vec<f32> = (0..m * n).map(|_| rng.next_bf16_f32() * 0.5).collect();
+                let ga = GpuTensor::upload_f32_as_f16(vec![m, k], &a);
+
+                let mut base_ref = vec![0.0f32; m * n];
+                sgemm_nt(m, n, k, 1.0, &a, k, w_ref, k, 0.0, &mut base_ref, n);
+
+                for &(use_bias, add_c) in &[(false, false), (true, false), (false, true), (true, true)] {
+                    let mut want = base_ref.clone();
+                    for r in 0..m {
+                        for col in 0..n {
+                            let idx = r * n + col;
+                            if use_bias {
+                                want[idx] += bias_f32[col];
+                            }
+                            if add_c {
+                                want[idx] += c_init[idx];
+                            }
+                        }
+                    }
+
+                    let mut out_gpu = if add_c {
+                        GpuTensor::upload_f32_as_f16(vec![m, n], &c_init)
+                    } else {
+                        GpuTensor::new_f16(vec![m, n])
+                    };
+                    sgemm_quant_epilogue_gpu(
+                        &mut out_gpu,
+                        &ga,
+                        gw,
+                        if use_bias { Some(&bias_buf) } else { None },
+                        add_c,
+                        m,
+                        n,
+                        k,
+                    );
+                    let got = out_gpu.download_to_f32();
+                    let cos = cosine_sim(&got, &want);
+                    let rerr = rel_l2_err(&got, &want);
+                    assert!(
+                        cos > 0.999 && rerr < 2e-2,
+                        "Leech {label} M={m} bias={use_bias} add_c={add_c}: cos={cos:.6}, rel_err={rerr:.5}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_metal_compact_wy_apply_and_inverse() {
+        use klearu_accel::wy::CompactWy;
+
+        let mut rng = TestRng::new(0xC049_AC77_BEEF_1234);
+        let (d, k, b) = (256usize, 16usize, 16usize);
+        let vecs: Vec<Vec<f32>> = (0..k)
+            .map(|_| (0..d).map(|_| rng.next_f32()).collect())
+            .collect();
+        let wy = CompactWy::from_householders(d, &vecs);
+        let x: Vec<f32> = (0..b * d).map(|_| rng.next_bf16_f32() * 1.5).collect();
+
+        let mut y_cpu = vec![0.0f32; b * d];
+        let mut x_rec_cpu = vec![0.0f32; b * d];
+        wy.apply(&x, b, &mut y_cpu);
+        wy.apply_inverse(&y_cpu, b, &mut x_rec_cpu);
+
+        let gx = GpuTensor::upload_f32_as_f16(vec![b, d], &x);
+        let gy_mat = GpuTensor::upload_f32_as_f16(vec![d, k], &wy.y);
+        let gt_mat = GpuTensor::upload_f32_as_f16(vec![k, k], &wy.t);
+
+        let gy_gpu = compact_wy_apply_f16_gpu(&gx, &gy_mat, &gt_mat, b, d, k);
+        let y_gpu = gy_gpu.download_to_f32();
+        let fwd_err = rel_l2_err(&y_gpu, &y_cpu);
+        let fwd_cos = cosine_sim(&y_gpu, &y_cpu);
+        assert!(
+            fwd_err < 1e-2 && fwd_cos > 0.9995,
+            "compact_wy_apply mismatch: rel_err={fwd_err:.5}, cos={fwd_cos:.6}"
+        );
+
+        let gx_rec_gpu = compact_wy_apply_inverse_f16_gpu(&gy_gpu, &gy_mat, &gt_mat, b, d, k);
+        let x_rec_gpu = gx_rec_gpu.download_to_f32();
+        let inv_err = rel_l2_err(&x_rec_gpu, &x);
+        let inv_cpu_err = rel_l2_err(&x_rec_gpu, &x_rec_cpu);
+        assert!(
+            inv_err < 1e-2 && inv_cpu_err < 1e-2,
+            "compact_wy_apply_inverse mismatch: roundtrip_err={inv_err:.5}, vs_cpu={inv_cpu_err:.5}"
+        );
+    }
+
+    #[test]
+    fn test_metal_etf_mlp_256_and_512_sparse_and_dense() {
+        use klearu_accel::etf::{AnalyticEtf, ZeroWeightEtfMlp};
+
+        let mut rng = TestRng::new(0xE7F0_2560_5120_9999);
+        let cases = [
+            (256usize, 8usize, 64usize, 16usize),
+            (256, 8, 0, 16),
+            (512, 8, 64, 16),
+            (512, 8, 0, 16),
+        ];
+
+        for &(dim, num_bases, top_k, batch) in &cases {
+            let etf = AnalyticEtf::new(dim, num_bases);
+            let atoms = etf.num_atoms();
+            let gate_scale: Vec<f32> = (0..atoms)
+                .map(|_| half::bf16::from_f32(0.7 + rng.next_f32() * 0.5).to_f32())
+                .collect();
+            let gate_bias: Vec<f32> = (0..atoms)
+                .map(|_| half::bf16::from_f32(rng.next_f32() * 0.3).to_f32())
+                .collect();
+            let out_scale: Vec<f32> = (0..atoms)
+                .map(|_| half::bf16::from_f32(0.8 + rng.next_f32() * 0.4).to_f32())
+                .collect();
+
+            let mlp = ZeroWeightEtfMlp::from_params(
+                etf,
+                gate_scale.clone(),
+                gate_bias.clone(),
+                out_scale.clone(),
+                top_k,
+            );
+            let x: Vec<f32> = (0..batch * dim).map(|_| rng.next_bf16_f32() * 1.2).collect();
+            let mut want = vec![0.0f32; batch * dim];
+            mlp.forward_batch(&x, batch, &mut want);
+
+            let masks_u32 = etf_sign_masks_u32(dim, num_bases);
+            let masks_buf = upload_u32_vec(&masks_u32);
+            let gs_buf = upload_f32_as_f16_buffer(&gate_scale);
+            let gb_buf = upload_f32_as_f16_buffer(&gate_bias);
+            let os_buf = upload_f32_as_f16_buffer(&out_scale);
+            let gx = GpuTensor::upload_f32_as_f16(vec![batch, dim], &x);
+
+            let got = etf_mlp_f16_gpu(
+                &gx, &masks_buf, &gs_buf, &gb_buf, &os_buf, batch, dim, num_bases, top_k,
+            )
+            .download_to_f32();
+
+            let cos = cosine_sim(&got, &want);
+            let rerr = rel_l2_err(&got, &want);
+            assert!(
+                cos > 0.995,
+                "etf_mlp_f16_gpu(d={dim}, bases={num_bases}, top_k={top_k}) mismatch: cos={cos:.6}, rel_err={rerr:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metal_ldr_fft_apply() {
+        use klearu_accel::ldr::LdrOperator;
+
+        let mut rng = TestRng::new(0x1D4F_F700_1024_ABCD);
+        let alpha = 4usize;
+        let batch = 8usize;
+        for &n in &[64usize, 256, 512, 1024] {
+            let scale = 1.0 / (n as f32).sqrt();
+            let g: Vec<f32> = (0..alpha * n).map(|_| rng.next_f32() * scale).collect();
+            let h: Vec<f32> = (0..alpha * n).map(|_| rng.next_f32() * scale).collect();
+            let op = LdrOperator::new(n, alpha, g, h);
+
+            let x: Vec<f32> = (0..batch * n).map(|_| rng.next_bf16_f32() * 1.2).collect();
+            let mut want = vec![0.0f32; batch * n];
+            op.forward_batch(&x, batch, &mut want);
+
+            let (g_hat, h_hat, twist) = upload_ldr_operator_gpu(&op);
+            let gx = GpuTensor::upload_f32_as_f16(vec![batch, n], &x);
+            let got = ldr_apply_f16_gpu(&gx, &g_hat, &h_hat, &twist, batch, n, alpha)
+                .download_to_f32();
+
+            let cos = cosine_sim(&got, &want);
+            let rerr = rel_l2_err(&got, &want);
+            assert!(
+                cos > 0.999 && rerr < 2e-2,
+                "ldr_apply_f16_gpu(n={n}, alpha={alpha}) mismatch: cos={cos:.6}, rel_err={rerr:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metal_cayley_rotor_apply() {
+        let mut rng = TestRng::new(0xCA71_E700_0256_0016);
+        let (d, rank, batch) = (256usize, 16usize, 16usize);
+        let k2 = 2 * rank;
+        let scale = 0.5 / (d as f32).sqrt();
+        let u: Vec<f32> = (0..d * rank).map(|_| rng.next_f32() * scale).collect();
+        let v: Vec<f32> = (0..d * rank).map(|_| rng.next_f32() * scale).collect();
+
+        // Build W = [U, V] [d, 2k] and M_inv = J (I + G J)^{-1} [2k, 2k] in f64
+        let mut w = vec![0.0f32; d * k2];
+        for i in 0..d {
+            w[i * k2..i * k2 + rank].copy_from_slice(&u[i * rank..(i + 1) * rank]);
+            w[i * k2 + rank..(i + 1) * k2].copy_from_slice(&v[i * rank..(i + 1) * rank]);
+        }
+        let mut g = vec![0.0f64; k2 * k2];
+        for i in 0..d {
+            for r in 0..k2 {
+                let wr = w[i * k2 + r] as f64;
+                for c in 0..k2 {
+                    g[r * k2 + c] += wr * (w[i * k2 + c] as f64);
+                }
+            }
+        }
+        let stride = 2 * k2;
+        let mut aug = vec![0.0f64; k2 * stride];
+        for r in 0..k2 {
+            for c in 0..rank {
+                aug[r * stride + c] = if r == c { 1.0 } else { 0.0 } - g[r * k2 + c + rank];
+                aug[r * stride + c + rank] = if r == c + rank { 1.0 } else { 0.0 } + g[r * k2 + c];
+            }
+            aug[r * stride + k2 + r] = 1.0;
+        }
+        for col in 0..k2 {
+            let mut piv = col;
+            let mut pval = aug[col * stride + col].abs();
+            for r in (col + 1)..k2 {
+                if aug[r * stride + col].abs() > pval {
+                    pval = aug[r * stride + col].abs();
+                    piv = r;
+                }
+            }
+            if piv != col {
+                for j in 0..stride {
+                    aug.swap(col * stride + j, piv * stride + j);
+                }
+            }
+            let inv_p = 1.0 / aug[col * stride + col];
+            for j in col..stride {
+                aug[col * stride + j] *= inv_p;
+            }
+            for r in 0..k2 {
+                if r == col {
+                    continue;
+                }
+                let f = aug[r * stride + col];
+                for j in col..stride {
+                    let val = aug[col * stride + j];
+                    aug[r * stride + j] -= f * val;
+                }
+            }
+        }
+        let mut m_inv = vec![0.0f32; k2 * k2];
+        for r in 0..rank {
+            for c in 0..k2 {
+                m_inv[r * k2 + c] = aug[(r + rank) * stride + k2 + c] as f32;
+                m_inv[(r + rank) * k2 + c] = (-aug[r * stride + k2 + c]) as f32;
+            }
+        }
+
+        let x: Vec<f32> = (0..batch * d).map(|_| rng.next_bf16_f32() * 1.5).collect();
+        // Exact CPU Cayley transform: y = x - 2 W (M_inv (W^T x))
+        let mut want = vec![0.0f32; batch * d];
+        for b in 0..batch {
+            let xb = &x[b * d..(b + 1) * d];
+            let mut p = vec![0.0f64; k2];
+            for i in 0..d {
+                for c in 0..k2 {
+                    p[c] += (xb[i] as f64) * (w[i * k2 + c] as f64);
+                }
+            }
+            let mut t = vec![0.0f64; k2];
+            for r in 0..k2 {
+                for c in 0..k2 {
+                    t[r] += (m_inv[r * k2 + c] as f64) * p[c];
+                }
+            }
+            for i in 0..d {
+                let mut delta = 0.0f64;
+                for c in 0..k2 {
+                    delta += (w[i * k2 + c] as f64) * t[c];
+                }
+                want[b * d + i] = ((xb[i] as f64) - 2.0 * delta) as f32;
+            }
+        }
+
+        let gx = GpuTensor::upload_f32_as_f16(vec![batch, d], &x);
+        let gw = GpuTensor::upload_f32_as_f16(vec![d, k2], &w);
+        let gm = GpuTensor::upload_f32_as_f16(vec![k2, k2], &m_inv);
+        let got = cayley_rotor_apply_f16_gpu(&gx, &gw, &gm, batch, d, k2).download_to_f32();
+
+        let cos = cosine_sim(&got, &want);
+        let rerr = rel_l2_err(&got, &want);
+        assert!(
+            cos > 0.999 && rerr < 2e-2,
+            "cayley_rotor_apply_f16_gpu mismatch: cos={cos:.6}, rel_err={rerr:.5}"
+        );
+        // Verify SO(d) norm preservation ||y_b|| == ||x_b|| for every row
+        for b in 0..batch {
+            let nx: f64 = x[b * d..(b + 1) * d]
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            let ny: f64 = got[b * d..(b + 1) * d]
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            let norm_rel = (ny - nx).abs() / (nx + 1e-12);
+            assert!(
+                norm_rel < 2e-2,
+                "Cayley orthogonality violation at row {b}: ||x||={nx:.4}, ||y||={ny:.4}, rel={norm_rel:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metal_symplectic_block_forward_and_inverse() {
+        let mut rng = TestRng::new(0x5749_1EC7_0064_0128);
+        let (batch, half_d, hidden) = (16usize, 64usize, 128usize);
+        let dt = 0.25f32;
+        let wscale = 0.6 / (half_d as f32).sqrt();
+        let w_v: Vec<f32> = (0..hidden * half_d).map(|_| rng.next_bf16_f32() * wscale).collect();
+        let b_v: Vec<f32> = (0..hidden).map(|_| rng.next_bf16_f32() * 0.2).collect();
+        let w_t: Vec<f32> = (0..hidden * half_d).map(|_| rng.next_bf16_f32() * wscale).collect();
+        let b_t: Vec<f32> = (0..hidden).map(|_| rng.next_bf16_f32() * 0.2).collect();
+        let q0: Vec<f32> = (0..batch * half_d).map(|_| rng.next_bf16_f32() * 1.2).collect();
+        let p0: Vec<f32> = (0..batch * half_d).map(|_| rng.next_bf16_f32() * 1.2).collect();
+
+        let w_v_buf = upload_f32_as_f16_buffer(&w_v);
+        let b_v_buf = upload_f32_as_f16_buffer(&b_v);
+        let w_t_buf = upload_f32_as_f16_buffer(&w_t);
+        let b_t_buf = upload_f32_as_f16_buffer(&b_t);
+
+        let cpu_grad = |x: &[f32], w: &[f32], b: &[f32], act_kind: u32| -> Vec<f32> {
+            let mut g = vec![0.0f32; batch * half_d];
+            let mut act = vec![0.0f32; batch * hidden];
+            for r in 0..batch {
+                for h in 0..hidden {
+                    let mut s = b[h] as f64;
+                    for j in 0..half_d {
+                        s += (x[r * half_d + j] as f64) * (w[h * half_d + j] as f64);
+                    }
+                    let v = s as f32;
+                    act[r * hidden + h] = match act_kind {
+                        0 => v.clamp(-15.0, 15.0).tanh(),
+                        1 => v / (1.0 + (-v).exp()),
+                        _ => 1.0 / (1.0 + (-v).exp()),
+                    };
+                }
+                for j in 0..half_d {
+                    let mut s = 0.0f64;
+                    for h in 0..hidden {
+                        s += (act[r * hidden + h] as f64) * (w[h * half_d + j] as f64);
+                    }
+                    g[r * half_d + j] = s as f32;
+                }
+            }
+            g
+        };
+
+        for (act_kind, name) in [(0u32, "Tanh"), (1, "SiLU"), (2, "Sigmoid")] {
+            let mut q_ref = q0.clone();
+            let mut p_ref = p0.clone();
+            let gv0 = cpu_grad(&q_ref, &w_v, &b_v, act_kind);
+            for i in 0..p_ref.len() {
+                p_ref[i] -= 0.5 * dt * gv0[i];
+            }
+            let gt = cpu_grad(&p_ref, &w_t, &b_t, act_kind);
+            for i in 0..q_ref.len() {
+                q_ref[i] += dt * gt[i];
+            }
+            let gv1 = cpu_grad(&q_ref, &w_v, &b_v, act_kind);
+            for i in 0..p_ref.len() {
+                p_ref[i] -= 0.5 * dt * gv1[i];
+            }
+
+            let mut gq = GpuTensor::upload_f32_as_f16(vec![batch, half_d], &q0);
+            let mut gp = GpuTensor::upload_f32_as_f16(vec![batch, half_d], &p0);
+            symplectic_block_forward_f16_gpu(
+                &mut gq, &mut gp, &w_v_buf, &b_v_buf, &w_t_buf, &b_t_buf, batch, half_d, hidden,
+                dt, act_kind,
+            );
+            let q_got = gq.download_to_f32();
+            let p_got = gp.download_to_f32();
+
+            let q_err = rel_l2_err(&q_got, &q_ref);
+            let p_err = rel_l2_err(&p_got, &p_ref);
+            assert!(
+                q_err < 2e-2 && p_err < 2e-2,
+                "symplectic forward ({name}) mismatch: q_err={q_err:.5}, p_err={p_err:.5}"
+            );
+
+            // Analytical inverse must recover (q0, p0) from GPU forward state
+            symplectic_block_inverse_f16_gpu(
+                &mut gq, &mut gp, &w_v_buf, &b_v_buf, &w_t_buf, &b_t_buf, batch, half_d, hidden,
+                dt, act_kind,
+            );
+            let q_rec = gq.download_to_f32();
+            let p_rec = gp.download_to_f32();
+            let qr_err = rel_l2_err(&q_rec, &q0);
+            let pr_err = rel_l2_err(&p_rec, &p0);
+            assert!(
+                qr_err < 2e-2 && pr_err < 2e-2,
+                "symplectic inverse ({name}) reversibility mismatch: q_err={qr_err:.5}, p_err={pr_err:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metal_tropical_f32_i8_and_candidates() {
+        use klearu_accel::tropical::{
+            tropical_attention_candidates, tropical_matmul_nt_f32, tropical_matmul_nt_i8,
+        };
+
+        let mut rng = TestRng::new(0x7409_1CA1_2026_F320);
+
+        // 1. FP32 tropical (max, +) matmul on non-tile-aligned and tile-aligned shapes
+        for &(m, n, k) in &[(37usize, 53usize, 71usize), (64, 64, 128)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 10.0).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 10.0).collect();
+            let mut want = vec![0.0f32; m * n];
+            tropical_matmul_nt_f32(&a, &b, m, n, k, &mut want);
+
+            let ga = GpuTensor::from_buffer(upload_f32_buffer(&a), vec![m, k], GpuDtype::F32);
+            let gb = GpuTensor::from_buffer(upload_f32_buffer(&b), vec![n, k], GpuDtype::F32);
+            let got = tropical_matmul_nt_f32_gpu(&ga, &gb, m, n, k).download_to_f32();
+
+            let max_err = got
+                .iter()
+                .zip(want.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "tropical_matmul_nt_f32_gpu({m}x{n}x{k}) max_err={max_err:.3e}"
+            );
+        }
+
+        // 2. Multiplier-free INT8 tropical matmul: BIT-EXACT 0 error vs CPU NEON!
+        for &(m, n, k) in &[(37usize, 53usize, 71usize), (64, 64, 128)] {
+            let mut a: Vec<i8> = (0..m * k).map(|_| rng.next_i8()).collect();
+            let mut b: Vec<i8> = (0..n * k).map(|_| rng.next_i8()).collect();
+            a[0] = i8::MIN;
+            b[0] = i8::MIN;
+            let al = a.len() - 1;
+            let bl = b.len() - 1;
+            a[al] = i8::MAX;
+            b[bl] = i8::MAX;
+
+            let mut want = vec![0i16; m * n];
+            tropical_matmul_nt_i8(&a, &b, m, n, k, &mut want);
+
+            let a_bytes: Vec<u8> = a.iter().map(|&v| v as u8).collect();
+            let b_bytes: Vec<u8> = b.iter().map(|&v| v as u8).collect();
+            let ga = upload_raw_bytes(&a_bytes);
+            let gb = upload_raw_bytes(&b_bytes);
+            let out_buf = tropical_matmul_nt_i8_gpu(&ga, &gb, m, n, k);
+            flush();
+            let got: Vec<i16> = unsafe {
+                std::slice::from_raw_parts(out_buf.contents() as *const i16, m * n).to_vec()
+            };
+            release_buffer(out_buf);
+            assert_eq!(
+                got, want,
+                "tropical_matmul_nt_i8_gpu({m}x{n}x{k}) must be bit-exact with CPU NEON"
+            );
+        }
+
+        // 3. Tropical attention candidates GPU vs CPU on bf16-quantized Q, K
+        let (seq_q, seq_k, head_dim, top_k) = (16usize, 64usize, 64usize, 8usize);
+        let q: Vec<f32> = (0..seq_q * head_dim)
+            .map(|_| half::bf16::from_f32(rng.next_f32() * 0.8).to_f32())
+            .collect();
+        let mut k_mat: Vec<f32> = (0..seq_k * head_dim)
+            .map(|_| half::bf16::from_f32(rng.next_f32() * 0.8).to_f32())
+            .collect();
+        // Plant distinct strong matches per query so ordering is unambiguous
+        for i in 0..seq_q {
+            let target = (i * 3 + 5) % seq_k;
+            for d in 0..head_dim {
+                k_mat[target * head_dim + d] =
+                    half::bf16::from_f32(q[i * head_dim + d] * 4.0).to_f32();
+            }
+        }
+        let want_cands =
+            tropical_attention_candidates(&q, &k_mat, seq_q, seq_k, head_dim, top_k);
+        let gq = GpuTensor::upload_f32_as_f16(vec![seq_q, head_dim], &q);
+        let gk = GpuTensor::upload_f32_as_f16(vec![seq_k, head_dim], &k_mat);
+        let got_cands =
+            tropical_attention_candidates_gpu(&gq, &gk, seq_q, seq_k, head_dim, top_k);
+        assert_eq!(got_cands.len(), want_cands.len());
+        for i in 0..seq_q {
+            assert_eq!(
+                got_cands[i], want_cands[i],
+                "tropical_attention_candidates_gpu mismatch at query {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_metal_amg_vcycle_denoise() {
+        use crate::exotic_attn::{amg_vcycle_denoise, AmgGrid};
+
+        let (c, h, w) = (4usize, 64usize, 64usize);
+        let mut noisy = vec![0.0f32; c * h * w];
+        let mut rng = TestRng::new(0xA460_0064_0064_3333);
+        for ch in 0..c {
+            for y in 0..h {
+                for x in 0..w {
+                    let low = 1.5
+                        * (std::f32::consts::PI * (y as f32 + 0.5) / (h as f32)).cos()
+                        * (std::f32::consts::PI * (x as f32 + 0.5) / (w as f32)).cos();
+                    let high = if (y + x) % 2 == 0 { 0.8 } else { -0.8 };
+                    let jitter = rng.next_f32() * 0.2;
+                    noisy[ch * h * w + y * w + x] =
+                        half::bf16::from_f32(low + high + jitter).to_f32();
+                }
+            }
+        }
+
+        // Exact CPU reference matching metal_backend's linear (I - lambda*Delta) V-cycle
+        fn cpu_jacobi(u: &[f32], rhs: &[f32], c: usize, h: usize, w: usize, lambda: f32) -> Vec<f32> {
+            const OMEGA: f32 = 2.0 / 3.0;
+            let mut out = vec![0.0f32; u.len()];
+            let diag = 1.0 + 4.0 * lambda;
+            for ch in 0..c {
+                let plane = ch * h * w;
+                for y in 0..h {
+                    let ym = y.saturating_sub(1);
+                    let yp = (y + 1).min(h - 1);
+                    for x in 0..w {
+                        let xm = x.saturating_sub(1);
+                        let xp = (x + 1).min(w - 1);
+                        let idx = plane + y * w + x;
+                        let neigh = u[plane + ym * w + x]
+                            + u[plane + yp * w + x]
+                            + u[plane + y * w + xm]
+                            + u[plane + y * w + xp];
+                        let u_jac = (rhs[idx] + lambda * neigh) / diag;
+                        out[idx] = u[idx] + OMEGA * (u_jac - u[idx]);
+                    }
+                }
+            }
+            out
+        }
+        fn cpu_resid(u: &[f32], rhs: &[f32], c: usize, h: usize, w: usize, lambda: f32) -> Vec<f32> {
+            let mut out = vec![0.0f32; u.len()];
+            let diag = 1.0 + 4.0 * lambda;
+            for ch in 0..c {
+                let plane = ch * h * w;
+                for y in 0..h {
+                    let ym = y.saturating_sub(1);
+                    let yp = (y + 1).min(h - 1);
+                    for x in 0..w {
+                        let xm = x.saturating_sub(1);
+                        let xp = (x + 1).min(w - 1);
+                        let idx = plane + y * w + x;
+                        let neigh = u[plane + ym * w + x]
+                            + u[plane + yp * w + x]
+                            + u[plane + y * w + xm]
+                            + u[plane + y * w + xp];
+                        out[idx] = rhs[idx] - (diag * u[idx] - lambda * neigh);
+                    }
+                }
+            }
+            out
+        }
+        fn cpu_vcycle_linear(
+            u: &mut Vec<f32>,
+            rhs: &[f32],
+            c: usize,
+            h: usize,
+            w: usize,
+            level: usize,
+            lambda: f32,
+            pre: usize,
+            post: usize,
+        ) {
+            for _ in 0..pre {
+                *u = cpu_jacobi(u, rhs, c, h, w, lambda);
+            }
+            if level > 1 && (h > 2 || w > 2) {
+                let grid = AmgGrid::new(c, h, w);
+                let r_f = cpu_resid(u, rhs, c, h, w, lambda);
+                let r_c = grid.restrict_2d(&r_f);
+                let mut e_c = vec![0.0f32; r_c.len()];
+                cpu_vcycle_linear(
+                    &mut e_c,
+                    &r_c,
+                    c,
+                    grid.h_coarse,
+                    grid.w_coarse,
+                    level - 1,
+                    lambda * 0.25,
+                    pre,
+                    post,
+                );
+                let e_f = grid.prolongate_2d(&e_c);
+                for (dst, &corr) in u.iter_mut().zip(e_f.iter()) {
+                    *dst += corr;
+                }
+            }
+            for _ in 0..post {
+                *u = cpu_jacobi(u, rhs, c, h, w, lambda);
+            }
+        }
+
+        let mut u_cpu = noisy.clone();
+        cpu_vcycle_linear(&mut u_cpu, &noisy, c, h, w, 3, 0.5, 2, 2);
+
+        let gx = GpuTensor::upload_f32_as_f16(vec![c, h, w], &noisy);
+        let got = amg_vcycle_denoise_f16_gpu(&gx, c, h, w, 3, 1.0, 2, 2).download_to_f32();
+        let cos = cosine_sim(&got, &u_cpu);
+        let rerr = rel_l2_err(&got, &u_cpu);
+        assert!(
+            cos > 0.999 && rerr < 1.5e-2,
+            "amg_vcycle_denoise_f16_gpu vs CPU linear V-cycle: cos={cos:.6}, rel_err={rerr:.5}"
+        );
+
+        // Also check blend = 0.5 mode
+        let got_blend = amg_vcycle_denoise_f16_gpu(&gx, c, h, w, 3, 0.5, 2, 2).download_to_f32();
+        let want_blend: Vec<f32> = noisy
+            .iter()
+            .zip(u_cpu.iter())
+            .map(|(&orig, &den)| 0.5 * orig + 0.5 * den)
+            .collect();
+        let cos_b = cosine_sim(&got_blend, &want_blend);
+        assert!(cos_b > 0.999, "amg blend=0.5 cos={cos_b:.6}");
+
+        // Verify high+low frequency noise energy is strongly reduced AND compare correlation
+        // against exotic_attn::amg_vcycle_denoise with matched Laplacian smoother!
+        let mut u_fas = noisy.clone();
+        let lap_smooth = |ch: usize, hh: usize, ww: usize, u: &[f32]| -> Vec<f32> {
+            let u_next = cpu_jacobi(u, u, ch, hh, ww, 0.5);
+            u_next.iter().zip(u.iter()).map(|(&a, &b)| a - b).collect()
+        };
+        amg_vcycle_denoise(c, h, w, 3, &mut u_fas, &lap_smooth, &lap_smooth);
+        let cos_fas = cosine_sim(&got, &u_fas);
+        assert!(
+            cos_fas > 0.995,
+            "amg_vcycle_denoise_f16_gpu vs exotic_attn::amg_vcycle_denoise cos={cos_fas:.6}"
+        );
+
+        let energy = |v: &[f32]| -> f64 { v.iter().map(|&x| (x as f64) * (x as f64)).sum() };
+        assert!(
+            energy(&got) < energy(&noisy) * 0.75,
+            "AMG V-cycle should attenuate high+low freq noise: before={:.2}, after={:.2}",
+            energy(&noisy),
+            energy(&got)
+        );
+    }
+
+    #[test]
+    fn test_metal_maxvol_aca_and_fmm_attention() {
+        use crate::exotic_attn::{
+            fmm_attention_forward, maxvol_aca_attention_forward, FmmConfig, FmmTreePlan,
+            MaxVolAcaConfig,
+        };
+
+        let mut rng = TestRng::new(0xFA57_0F44_ACAA_2026);
+        let (gh, gw) = (16usize, 16usize);
+        let seq = gh * gw; // 256 tokens on 16x16 2D grid
+        let (nh, nkv, d) = (4usize, 2usize, 64usize);
+        let q_dim = nh * d;
+        let kv_dim = nkv * d;
+
+        // Build clustered / smooth 2D spatial attention features where low-rank & multipole structure holds.
+        let mut q = vec![0.0f32; seq * q_dim];
+        let mut k = vec![0.0f32; seq * kv_dim];
+        let mut v = vec![0.0f32; seq * kv_dim];
+        let mut basis_q = vec![0.0f32; 6 * q_dim];
+        let mut basis_k = vec![0.0f32; 6 * kv_dim];
+        let mut basis_v = vec![0.0f32; 6 * kv_dim];
+        for x in basis_q.iter_mut() {
+            *x = rng.next_f32() * 0.8;
+        }
+        for x in basis_k.iter_mut() {
+            *x = rng.next_f32() * 0.8;
+        }
+        for x in basis_v.iter_mut() {
+            *x = rng.next_f32() * 0.8;
+        }
+
+        for y in 0..gh {
+            for x in 0..gw {
+                let tok = y * gw + x;
+                let fy = (y as f32) / (gh as f32);
+                let fx = (x as f32) / (gw as f32);
+                let weights = [
+                    (std::f32::consts::PI * fx).cos(),
+                    (std::f32::consts::PI * fy).cos(),
+                    (std::f32::consts::PI * (fx + fy)).sin(),
+                    (std::f32::consts::PI * (fx - fy)).cos(),
+                    (2.0 * std::f32::consts::PI * fx).sin() * 0.5,
+                    (2.0 * std::f32::consts::PI * fy).sin() * 0.5,
+                ];
+                for c in 0..q_dim {
+                    let mut val = rng.next_f32() * 0.04;
+                    for m in 0..6 {
+                        val += weights[m] * basis_q[m * q_dim + c];
+                    }
+                    q[tok * q_dim + c] = half::bf16::from_f32(val).to_f32();
+                }
+                for c in 0..kv_dim {
+                    let mut vk = rng.next_f32() * 0.04;
+                    let mut vv = rng.next_f32() * 0.04;
+                    for m in 0..6 {
+                        vk += weights[m] * basis_k[m * kv_dim + c];
+                        vv += weights[m] * basis_v[m * kv_dim + c];
+                    }
+                    k[tok * kv_dim + c] = half::bf16::from_f32(vk).to_f32();
+                    v[tok * kv_dim + c] = half::bf16::from_f32(vv).to_f32();
+                }
+            }
+        }
+
+        // Exact dense reference
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let gqa = nh / nkv;
+        let mut dense_ref = vec![0.0f32; seq * q_dim];
+        for hi in 0..nh {
+            let kvh = hi / gqa;
+            for i in 0..seq {
+                let mut scores = vec![0.0f32; seq];
+                let mut mmax = f32::NEG_INFINITY;
+                for j in 0..seq {
+                    let mut dot = 0.0f64;
+                    for di in 0..d {
+                        dot += (q[i * q_dim + hi * d + di] as f64)
+                            * (k[j * kv_dim + kvh * d + di] as f64);
+                    }
+                    let s = (dot as f32) * scale;
+                    scores[j] = s;
+                    mmax = mmax.max(s);
+                }
+                let mut sum = 0.0f64;
+                for s in &mut scores {
+                    let e = ((*s - mmax) as f64).exp();
+                    *s = e as f32;
+                    sum += e;
+                }
+                let inv = (1.0 / sum) as f32;
+                for di in 0..d {
+                    let mut acc = 0.0f64;
+                    for j in 0..seq {
+                        acc += (scores[j] * inv) as f64 * (v[j * kv_dim + kvh * d + di] as f64);
+                    }
+                    dense_ref[i * q_dim + hi * d + di] = acc as f32;
+                }
+            }
+        }
+
+        let gq = GpuTensor::upload_f32_as_f16(vec![seq, q_dim], &q);
+        let gk = GpuTensor::upload_f32_as_f16(vec![seq, kv_dim], &k);
+        let gv = GpuTensor::upload_f32_as_f16(vec![seq, kv_dim], &v);
+
+        // 1. MaxVol / ACA GPU vs CPU and vs Dense reference
+        let aca_cfg = MaxVolAcaConfig::new(24, 32);
+        let mut aca_cpu = vec![0.0f32; seq * q_dim];
+        maxvol_aca_attention_forward(&q, &k, &v, seq, nh, nkv, d, &aca_cfg, &mut aca_cpu);
+        let aca_gpu = maxvol_aca_attention_f16_gpu(&gq, &gk, &gv, seq, nh, nkv, d, &aca_cfg)
+            .download_to_f32();
+        let aca_cos_dense = cosine_sim(&aca_gpu, &dense_ref);
+        let aca_cos_cpu = cosine_sim(&aca_gpu, &aca_cpu);
+        assert!(
+            aca_cos_dense > 0.99 && aca_cos_cpu > 0.995,
+            "maxvol_aca_attention_f16_gpu mismatch: cos_dense={aca_cos_dense:.6}, cos_cpu={aca_cos_cpu:.6}"
+        );
+
+        // 2. Multi-level 2D FMM GPU vs CPU and vs Dense reference
+        let plan = FmmTreePlan::build(FmmConfig::image_2d(gh, gw, 4, 4));
+        let mut fmm_cpu = vec![0.0f32; seq * q_dim];
+        fmm_attention_forward(&q, &k, &v, nh, nkv, d, &plan, &mut fmm_cpu);
+        let fmm_gpu = fmm_attention_f16_gpu(&gq, &gk, &gv, nh, nkv, d, &plan).download_to_f32();
+        let fmm_cos_dense = cosine_sim(&fmm_gpu, &dense_ref);
+        let fmm_cos_cpu = cosine_sim(&fmm_gpu, &fmm_cpu);
+        assert!(
+            fmm_cos_dense > 0.99 && fmm_cos_cpu > 0.999,
+            "fmm_attention_f16_gpu mismatch: cos_dense={fmm_cos_dense:.6}, cos_cpu={fmm_cos_cpu:.6}"
+        );
     }
 }

@@ -23,7 +23,7 @@ use crate::leech::LeechBits;
 
 type HipError = c_int;
 type HipModule = *mut c_void;
-type HipFunction = *mut c_void;
+pub(crate) type HipFunction = *mut c_void;
 type HipStream = *mut c_void;
 type HiprtcResult = c_int;
 type HiprtcProgram = *mut c_void;
@@ -546,6 +546,189 @@ impl HipContext {
         let dst = self.alloc(src.len_bytes)?;
         self.copy_d2d(&dst, 0, src, 0, src.len_bytes)?;
         Ok(dst)
+    }
+}
+
+// ============================================================================
+// Reusable RAII HIPRTC-Compiled Module (`HipModuleHandle`)
+// ============================================================================
+
+/// RAII handle to a HIPRTC-compiled HSACO module (`hipModule_t`) shared by exotic and NN launchers.
+pub(crate) struct HipModuleHandle {
+    ctx: Arc<HipContext>,
+    module: HipModule,
+}
+
+unsafe impl Send for HipModuleHandle {}
+unsafe impl Sync for HipModuleHandle {}
+
+impl Drop for HipModuleHandle {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            unsafe {
+                let _ = (self.ctx.inner.api.hip_set_device)(self.ctx.inner.device_ordinal);
+                let _ = (self.ctx.inner.api.hip_module_unload)(self.module);
+            }
+            self.module = ptr::null_mut();
+        }
+    }
+}
+
+impl HipModuleHandle {
+    /// JIT-compile a single-translation-unit HIP source string via HIPRTC and load its HSACO.
+    pub(crate) fn compile_hiprtc(
+        ctx: Arc<HipContext>,
+        full_src: &str,
+        unit_name: &str,
+    ) -> Result<Self, GpuError> {
+        let hiprtc = HiprtcApi::load()?;
+        let c_src = CString::new(full_src).map_err(|_| {
+            GpuError::CompileError("HIP source unexpectedly contained NUL byte".into())
+        })?;
+        let c_name = CString::new(unit_name).map_err(|_| {
+            GpuError::InvalidArgument("HIP unit name contained NUL byte".into())
+        })?;
+
+        ctx.inner.ensure_current()?;
+
+        let mut prog: HiprtcProgram = ptr::null_mut();
+        let res = unsafe {
+            (hiprtc.create_program)(
+                &mut prog,
+                c_src.as_ptr(),
+                c_name.as_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if res != HIPRTC_SUCCESS {
+            return Err(GpuError::DriverError {
+                op: "hiprtcCreateProgram",
+                code: res,
+            });
+        }
+        let guard = HiprtcProgramGuard { api: &hiprtc, prog };
+
+        let opt_std = CString::new("-std=c++17").unwrap();
+        let mut owned_opts: Vec<CString> = vec![opt_std];
+        if let Ok(arch) = std::env::var("KLEARU_HIP_ARCH") {
+            let trimmed = arch.trim();
+            if !trimmed.is_empty() {
+                let opt = CString::new(format!("--offload-arch={trimmed}")).map_err(|_| {
+                    GpuError::InvalidArgument("KLEARU_HIP_ARCH contained NUL byte".into())
+                })?;
+                owned_opts.push(opt);
+            }
+        }
+        let opt_ptrs: Vec<*const c_char> = owned_opts.iter().map(|s| s.as_ptr()).collect();
+
+        let compile_res = unsafe {
+            (hiprtc.compile_program)(
+                guard.prog,
+                opt_ptrs.len() as c_int,
+                opt_ptrs.as_ptr(),
+            )
+        };
+        if compile_res != HIPRTC_SUCCESS {
+            let mut log_size: usize = 0;
+            let _ = unsafe { (hiprtc.get_program_log_size)(guard.prog, &mut log_size) };
+            let mut log_buf = vec![0u8; log_size.max(1)];
+            if log_size > 0 {
+                let _ = unsafe {
+                    (hiprtc.get_program_log)(guard.prog, log_buf.as_mut_ptr() as *mut c_char)
+                };
+            }
+            let log_str = String::from_utf8_lossy(&log_buf)
+                .trim_end_matches('\0')
+                .to_string();
+            return Err(GpuError::CompileError(format!(
+                "hiprtcCompileProgram({unit_name}) failed (code {compile_res}): {log_str}"
+            )));
+        }
+
+        let mut code_size: usize = 0;
+        let code_sz_res = unsafe { (hiprtc.get_code_size)(guard.prog, &mut code_size) };
+        if code_sz_res != HIPRTC_SUCCESS {
+            return Err(GpuError::DriverError {
+                op: "hiprtcGetCodeSize",
+                code: code_sz_res,
+            });
+        }
+        let mut hsaco = vec![0u8; code_size];
+        let code_res =
+            unsafe { (hiprtc.get_code)(guard.prog, hsaco.as_mut_ptr() as *mut c_char) };
+        if code_res != HIPRTC_SUCCESS {
+            return Err(GpuError::DriverError {
+                op: "hiprtcGetCode",
+                code: code_res,
+            });
+        }
+
+        ctx.inner.ensure_current()?;
+        let mut module: HipModule = ptr::null_mut();
+        check_hip(
+            unsafe {
+                (ctx.inner.api.hip_module_load_data)(
+                    &mut module,
+                    hsaco.as_ptr() as *const c_void,
+                )
+            },
+            "hipModuleLoadData",
+        )?;
+
+        Ok(Self { ctx, module })
+    }
+
+    #[inline]
+    pub(crate) fn ctx(&self) -> &Arc<HipContext> {
+        &self.ctx
+    }
+
+    pub(crate) fn get_function(&self, name: &str) -> Result<HipFunction, GpuError> {
+        let cname = CString::new(name).map_err(|_| {
+            GpuError::SymbolNotFound(format!("invalid NUL in HIP kernel name: {name}"))
+        })?;
+        self.ctx.inner.ensure_current()?;
+        let mut func: HipFunction = ptr::null_mut();
+        check_hip(
+            unsafe {
+                (self.ctx.inner.api.hip_module_get_function)(
+                    &mut func,
+                    self.module,
+                    cname.as_ptr(),
+                )
+            },
+            "hipModuleGetFunction",
+        )?;
+        Ok(func)
+    }
+
+    #[inline]
+    pub(crate) unsafe fn launch(
+        &self,
+        func: HipFunction,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        params: &mut [*mut c_void],
+    ) -> Result<(), GpuError> {
+        self.ctx.inner.ensure_current()?;
+        check_hip(
+            (self.ctx.inner.api.hip_module_launch_kernel)(
+                func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                0,
+                ptr::null_mut(),
+                params.as_mut_ptr(),
+                ptr::null_mut(),
+            ),
+            "hipModuleLaunchKernel",
+        )
     }
 }
 

@@ -8,10 +8,44 @@
 //! Turbo (default 8 steps, no CFG) and Raw (28 steps, CFG 4.5 in Krea's
 //! `cond + g·(cond − uncond)` convention) are detected from the checkpoint.
 //!
-//! Requires `--features metal`.
+//! Supports `--features metal` (Apple Silicon) as well as CUDA/HIP backend
+//! detection when built with `--features cli,cuda` or `--features cli,hip`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+fn compiled_gpu_backends() -> Vec<&'static str> {
+    let mut v = Vec::new();
+    #[cfg(feature = "metal")]
+    v.push("metal");
+    #[cfg(feature = "cuda")]
+    v.push("cuda");
+    #[cfg(feature = "hip")]
+    v.push("hip");
+    v
+}
+
+fn print_gpu_backend_status(requested: Option<&str>) {
+    let req = requested.unwrap_or("auto");
+    let compiled = compiled_gpu_backends();
+    let compiled_str = if compiled.is_empty() {
+        "cpu-only".to_string()
+    } else {
+        compiled.join(", ")
+    };
+    println!("[krea2] gpu backend requested={req} (compiled: {compiled_str})");
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    if !matches!(req.trim().to_ascii_lowercase().as_str(), "cpu" | "metal") {
+        match klearu_diffusion::cuda_hip_backend::CudaHipDiffusionBackend::auto_detect(0) {
+            Ok(be) => println!(
+                "[krea2] detected {:?} GPU: {}",
+                be.backend_kind(),
+                be.device_name()
+            ),
+            Err(e) => println!("[krea2] CUDA/HIP probe: {e}"),
+        }
+    }
+}
 
 #[cfg(feature = "metal")]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,6 +56,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     args.apply_env();
+    print_gpu_backend_status(args.gpu_backend.as_deref());
     let variant = match args.variant.as_deref() {
         Some("turbo") => Some(Krea2Variant::Turbo),
         Some("raw") => Some(Krea2Variant::Raw),
@@ -78,6 +113,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(dead_code)]
 struct Args {
     model_path: PathBuf,
     text_encoder: Option<PathBuf>,
@@ -103,6 +139,7 @@ struct Args {
     exotic_attn: Option<String>,
     amg_denoise: Option<String>,
     toca_keep: Option<String>,
+    gpu_backend: Option<String>,
 }
 
 impl Args {
@@ -137,6 +174,7 @@ impl Args {
         eprintln!("  --exotic-attn SPEC      Sub-quadratic GQA attention (none|maxvol[:r]|fmm[:leaf]|hss)");
         eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>])");
         eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95]");
+        eprintln!("  --gpu-backend BACKEND   GPU compute backend (auto|metal|cuda|hip|cpu)");
     }
 
     fn apply_env(&self) {
@@ -161,6 +199,13 @@ impl Args {
         }
         if let Some(ref v) = self.amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
         if let Some(ref v) = self.toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+        if let Some(ref v) = self.gpu_backend {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "" | "auto" => std::env::remove_var("KLEARU_GPU_BACKEND"),
+                "rocm" => std::env::set_var("KLEARU_GPU_BACKEND", "hip"),
+                other => std::env::set_var("KLEARU_GPU_BACKEND", other),
+            }
+        }
     }
 
     fn parse() -> Self {
@@ -189,6 +234,7 @@ impl Args {
             exotic_attn: None,
             amg_denoise: None,
             toca_keep: None,
+            gpu_backend: None,
         };
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
@@ -218,6 +264,7 @@ impl Args {
                 "--exotic-attn" => a.exotic_attn = Some(val()),
                 "--amg-denoise" => a.amg_denoise = Some(val()),
                 "--toca-keep" => a.toca_keep = Some(val()),
+                "--gpu-backend" => a.gpu_backend = Some(val()),
                 "--help" | "-h" => {
                     Self::print_help();
                     std::process::exit(0);
@@ -231,7 +278,22 @@ impl Args {
 
 #[cfg(not(feature = "metal"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    Err("krea2_generate requires --features metal".into())
+    let args = Args::parse();
+    args.apply_env();
+    print_gpu_backend_status(args.gpu_backend.as_deref());
+    let compiled = compiled_gpu_backends();
+    if compiled.is_empty() {
+        return Err(
+            "krea2_generate built without GPU features (enable --features cli,metal, --features cli,cuda, or --features cli,hip)"
+                .into(),
+        );
+    }
+    Err(format!(
+        "krea2_generate full 12.9B pipeline currently executes on Metal; compiled GPU backends: [{}]. \
+         CUDA/HIP compute layers are available via klearu_diffusion::cuda_hip_backend",
+        compiled.join(", ")
+    )
+    .into())
 }
 
 fn main() -> ExitCode {

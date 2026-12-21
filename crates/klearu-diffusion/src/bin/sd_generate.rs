@@ -451,6 +451,7 @@ fn main() -> ExitCode {
     let mut deepcache: Option<String> = None;
     let mut tome: Option<String> = None;
     let mut toca_keep: Option<String> = None;
+    let mut gpu_backend: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -493,6 +494,7 @@ fn main() -> ExitCode {
             "--deepcache" => { i += 1; deepcache = Some(args[i].clone()); }
             "--tome" => { i += 1; tome = Some(args[i].clone()); }
             "--toca-keep" => { i += 1; toca_keep = Some(args[i].clone()); }
+            "--gpu-backend" => { i += 1; gpu_backend = Some(args[i].clone()); }
             "--help" | "-h" => {
                 eprintln!("usage:");
                 eprintln!("  sd_generate --checkpoint DIR --prompt \"...\" --out OUT.png");
@@ -515,6 +517,7 @@ fn main() -> ExitCode {
                 eprintln!("  --deepcache N           DeepCache skip-branch cache interval (N >= 2).");
                 eprintln!("  --tome RATIO            ToMeSD 2D-strided token merging ratio in (0, 0.75].");
                 eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95].");
+                eprintln!("  --gpu-backend BACKEND   GPU compute backend (auto|metal|cuda|hip|cpu).");
                 eprintln!();
                 eprintln!("REPL + batch:");
                 eprintln!("  --repl                  Interactive: read prompts from stdin until EOF/`exit`.");
@@ -589,6 +592,17 @@ fn main() -> ExitCode {
     if let Some(ref v) = deepcache { std::env::set_var("KLEARU_SD_DEEPCACHE", v); }
     if let Some(ref v) = tome { std::env::set_var("KLEARU_TOME_RATIO", v); }
     if let Some(ref v) = toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
+    if let Some(ref v) = gpu_backend {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => std::env::remove_var("KLEARU_GPU_BACKEND"),
+            "cpu" => {
+                std::env::set_var("KLEARU_GPU_BACKEND", "cpu");
+                gpu_residence = false;
+            }
+            "rocm" => std::env::set_var("KLEARU_GPU_BACKEND", "hip"),
+            other => std::env::set_var("KLEARU_GPU_BACKEND", other),
+        }
+    }
 
     // Load reference tensors for diffusers comparison, if --ref given. When
     // present we override our noise with the reference's so inputs match.
