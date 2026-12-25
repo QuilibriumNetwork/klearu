@@ -19,9 +19,11 @@
 
 pub mod backward;
 pub mod checkpoint;
+pub mod meanflow;
 pub mod model;
 pub mod optim;
 pub mod sample;
+pub mod video3d;
 #[cfg(test)]
 mod tests;
 
@@ -30,3 +32,11 @@ pub use checkpoint::{load_flow_model, load_flow_with_optimizer, save_flow_model,
 pub use model::{FlowBlock, FlowConfig, FlowImageTransformer, FlowLinear, FlowRmsNorm};
 pub use optim::{FlowAdamW, FlowAdamWConfig, FlowEma, FlowGradients};
 pub use sample::{sample_flow_latents, FlowSampleConfig, OdeSolver};
+pub use video3d::{
+    compute_rope_3d_tables, decode_video3d_latents_with_vae3d,
+    hodge_curl_free_loss_and_grad_video3d, patchify_video_3d, sample_video3d_meanflow_latents,
+    unpatchify_video_3d, video3d_meanflow_train_step, DecodedVideo3d, FlowVideo3dConfig,
+    FlowVideoTransformer3d, Video3dAdamW, Video3dBatchInput, Video3dBlockCache,
+    Video3dBrenierCoupler, Video3dForwardCache, Video3dGrads, Video3dMeanFlowMetrics,
+    Video3dMeanFlowOptions, Video3dSampleConfig,
+};

@@ -49,26 +49,31 @@ impl TemporalTransformerBlock {
         let total = n_seq * num_frames * d;
         assert_eq!(x.len(), total);
 
-        // Apply learned positional embedding before attention.
-        if let Some(pe) = &self.pos_embed {
-            let max_f = self.pos_embed_max_frames;
-            for s in 0..n_seq {
-                for f in 0..num_frames.min(max_f) {
-                    let off = s * num_frames * d + f * d;
-                    let pe_off = f * d;
-                    for j in 0..d {
-                        x[off + j] += pe[pe_off + j];
+        // Helper: add learned/sinusoidal positional embedding to normalized tokens ONLY
+        // (never to the residual stream `x`), matching Diffusers `BasicTransformerBlock`
+        // (`norm_hidden_states = self.pos_embed(norm_hidden_states)` before `attn1` and `attn2`).
+        let add_pe = |buf: &mut [f32]| {
+            if let Some(pe) = &self.pos_embed {
+                let max_f = self.pos_embed_max_frames;
+                for s in 0..n_seq {
+                    for f in 0..num_frames.min(max_f) {
+                        let off = s * num_frames * d + f * d;
+                        let pe_off = f * d;
+                        for j in 0..d {
+                            buf[off + j] += pe[pe_off + j];
+                        }
                     }
                 }
             }
-        }
+        };
 
-        // Norm1 + attn1 (temporal self-attention) + residual.
+        // Norm1 + pos_embed + attn1 (temporal self-attention) + residual.
         let mut normed = x.to_vec();
         for i in 0..(n_seq * num_frames) {
             let off = i * d;
             self.norm1.forward_inplace(&mut normed[off..off + d]);
         }
+        add_pe(&mut normed);
         let mut attn_out = vec![0.0f32; total];
         self.attn1.forward(
             &normed, &normed,
@@ -77,12 +82,13 @@ impl TemporalTransformerBlock {
         );
         for i in 0..total { x[i] += attn_out[i]; }
 
-        // Norm2 + attn2 (second self-attention) + residual.
+        // Norm2 + pos_embed + attn2 (second self-attention) + residual.
         let mut normed2 = x.to_vec();
         for i in 0..(n_seq * num_frames) {
             let off = i * d;
             self.norm2.forward_inplace(&mut normed2[off..off + d]);
         }
+        add_pe(&mut normed2);
         let mut attn2_out = vec![0.0f32; total];
         self.attn2.forward(
             &normed2, &normed2,
@@ -132,24 +138,29 @@ impl TemporalTransformerBlock {
         use crate::metal_backend::*;
         let d = self.inner_dim;
 
-        if let Some(pe) = &self.pos_embed {
-            let pe_buf = weight_f16_buffer(pe);
-            pos_embed_add_f16_gpu(x, &pe_buf, num_frames, self.pos_embed_max_frames, d);
-        }
+        let pe_buf = self.pos_embed.as_deref().map(weight_f16_buffer);
 
-        // norm1 + attn1 (fused QKV self-attn) + residual
+        // norm1 + pos_embed + attn1 (fused QKV self-attn) + residual
+        // Matches Diffusers `BasicTransformerBlock`: `pos_embed` is applied only to the
+        // normalized copy entering `attn1` and `attn2`, never to the residual stream `x`.
         let n1_g = weight_f16_buffer(&self.norm1.gamma);
         let n1_b = weight_f16_buffer(&self.norm1.beta);
-        let x_norm = layer_norm_f16_gpu_out(x, &n1_g, &n1_b, d, self.norm1.eps);
+        let mut x_norm = layer_norm_f16_gpu_out(x, &n1_g, &n1_b, d, self.norm1.eps);
+        if let Some(ref pe) = pe_buf {
+            pos_embed_add_f16_gpu(&mut x_norm, pe, num_frames, self.pos_embed_max_frames, d);
+        }
         let sa1 = self.attn1.forward_gpu_self(&x_norm, n_seq, num_frames);
         drop(x_norm);
         eadd_f16_gpu(x, &sa1);
         drop(sa1);
 
-        // norm2 + attn2 (fused QKV self-attn) + residual
+        // norm2 + pos_embed + attn2 (fused QKV self-attn) + residual
         let n2_g = weight_f16_buffer(&self.norm2.gamma);
         let n2_b = weight_f16_buffer(&self.norm2.beta);
-        let x_norm2 = layer_norm_f16_gpu_out(x, &n2_g, &n2_b, d, self.norm2.eps);
+        let mut x_norm2 = layer_norm_f16_gpu_out(x, &n2_g, &n2_b, d, self.norm2.eps);
+        if let Some(ref pe) = pe_buf {
+            pos_embed_add_f16_gpu(&mut x_norm2, pe, num_frames, self.pos_embed_max_frames, d);
+        }
         let sa2 = self.attn2.forward_gpu_self(&x_norm2, n_seq, num_frames);
         drop(x_norm2);
         eadd_f16_gpu(x, &sa2);
@@ -253,33 +264,55 @@ impl TemporalTransformer {
         let bf = batch * num_frames;
         assert_eq!(x.len(), bf * c * h * w);
 
-        // Apply outer GroupNorm only when the motion adapter loaded norm weights
-        // (matching `forward_gpu`).
-        let normed_buf;
-        let src: &[f32] = if self.has_norm {
-            let mut n = x.to_vec();
-            for s in 0..bf {
-                let off = s * c * h * w;
-                self.norm.forward_inplace(&mut n[off..off + c * h * w], c, h, w);
-            }
-            normed_buf = n;
-            &normed_buf
-        } else {
-            x
-        };
-
-        // Reshape [bf, c, h, w] → [b*h*w, f, c].
+        // Apply outer 5D GroupNorm over [B, C, F, H, W] (matching Diffusers
+        // `AnimateDiffTransformer3D`: permute [B, F, C, H, W] -> [B, C, F, H, W],
+        // normalize across (C/G, F, H, W) jointly) and reshape to [B*H*W, F, C].
         let bhw = batch * h * w;
+        let hw = h * w;
         let mut temporal = vec![0.0f32; bhw * num_frames * c];
-        for b in 0..batch {
-            for f in 0..num_frames {
-                let src_s = b * num_frames + f;
+        if self.has_norm {
+            let fhw = num_frames * hw;
+            let mut x_5d = vec![0.0f32; batch * c * fhw];
+            for b in 0..batch {
+                for f in 0..num_frames {
+                    let src_s = b * num_frames + f;
+                    for ci in 0..c {
+                        let src_off = src_s * c * hw + ci * hw;
+                        let dst_off = b * c * fhw + ci * fhw + f * hw;
+                        x_5d[dst_off..dst_off + hw].copy_from_slice(&x[src_off..src_off + hw]);
+                    }
+                }
+            }
+            for b in 0..batch {
+                let off = b * c * fhw;
+                self.norm.forward_inplace(&mut x_5d[off..off + c * fhw], 1, num_frames * h, w);
+            }
+            for b in 0..batch {
                 for hi in 0..h {
                     for wi in 0..w {
-                        let sp = b * h * w + hi * w + wi;
-                        for ci in 0..c {
-                            temporal[sp * num_frames * c + f * c + ci] =
-                                src[src_s * c * h * w + ci * h * w + hi * w + wi];
+                        let sp = b * hw + hi * w + wi;
+                        let hw_i = hi * w + wi;
+                        for f in 0..num_frames {
+                            let dst_base = sp * num_frames * c + f * c;
+                            for ci in 0..c {
+                                temporal[dst_base + ci] =
+                                    x_5d[b * c * fhw + ci * fhw + f * hw + hw_i];
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for b in 0..batch {
+                for f in 0..num_frames {
+                    let src_s = b * num_frames + f;
+                    for hi in 0..h {
+                        for wi in 0..w {
+                            let sp = b * hw + hi * w + wi;
+                            for ci in 0..c {
+                                temporal[sp * num_frames * c + f * c + ci] =
+                                    x[src_s * c * hw + ci * hw + hi * w + wi];
+                            }
                         }
                     }
                 }
@@ -332,21 +365,28 @@ impl TemporalTransformer {
         let c = self.channels;
         let bf = batch * num_frames;
 
-        // Apply outer GroupNorm iff the adapter loaded norm weights (exact parity
-        // with CPU `forward`).
-        let normed_opt = if self.has_norm {
-            let mut normed = x.clone_data();
+        // Apply exact 5D GroupNorm over [B, C, F, H, W] iff the adapter loaded norm
+        // weights (exact parity with CPU `forward` and Diffusers `AnimateDiffTransformer3D`).
+        let temporal = if self.has_norm {
+            let hw = h * w;
             let ng = weight_f16_buffer(&self.norm.gamma);
             let nb = weight_f16_buffer(&self.norm.beta);
-            groupnorm_f16_gpu(&mut normed, &ng, &nb, bf, c, h, w, self.norm.num_groups, self.norm.eps);
-            Some(normed)
+            // [B, F, C, HW] -> [B, C, F, HW]
+            let mut x_5d = permute_lh_to_hl_f16_gpu(x, batch, num_frames, c, hw);
+            groupnorm_f16_gpu(
+                &mut x_5d, &ng, &nb, batch, c, num_frames * h, w,
+                self.norm.num_groups, self.norm.eps,
+            );
+            // [B, C, F, HW] -> [B, F, C, HW] (= [B*F, C, H, W])
+            let x_bf = permute_hl_to_lh_f16_gpu(&x_5d, batch, num_frames, c, hw);
+            drop(x_5d);
+            let t = temporal_reshape_to_f16_gpu(&x_bf, batch, num_frames, c, h, w);
+            drop(x_bf);
+            t
         } else {
-            None
+            let _ = bf;
+            temporal_reshape_to_f16_gpu(x, batch, num_frames, c, h, w)
         };
-        let src = normed_opt.as_ref().unwrap_or(x);
-
-        let temporal = temporal_reshape_to_f16_gpu(src, batch, num_frames, c, h, w);
-        drop(normed_opt);
 
         let mut proj = self.proj_in.forward_gpu(&temporal);
         drop(temporal);

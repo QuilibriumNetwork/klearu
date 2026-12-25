@@ -2910,10 +2910,29 @@ dependencies = [
  "bytemuck",
  "criterion",
  "half",
+ "metal",
  "num-traits",
  "rand 0.8.5",
  "serde",
  "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "klearu-audio"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "half",
+ "klearu-accel",
+ "memmap2",
+ "rand 0.8.5",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokenizers",
  "tracing",
 ]
 
@@ -2975,7 +2994,10 @@ dependencies = [
  "axum-server",
  "base64 0.22.1",
  "image",
+ "klearu-accel",
+ "klearu-audio",
  "klearu-diffusion",
+ "klearu-image",
  "klearu-llm",
  "klearu-vision",
  "parking_lot",

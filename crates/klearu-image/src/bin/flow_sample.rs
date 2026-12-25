@@ -33,6 +33,10 @@ use klearu_diffusion::weight::SingleFileLoader;
 
 use klearu_image::error::{ImageGenError, Result as ImgResult};
 use klearu_image::flow::checkpoint::{load_flow_model, FlowDataset};
+use klearu_image::flow::meanflow::{
+    sample_meanflow_latents_with_adapter, span_adapter_path_for, MeanFlowAnchor,
+    SpanModulationAdapter,
+};
 use klearu_image::flow::sample::{sample_flow_latents, FlowSampleConfig, OdeSolver};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +87,9 @@ struct Args {
     cfg_scale: f32,
     time_shift: f32,
     solver: OdeSolver,
+    meanflow: bool,
+    meanflow_anchor: MeanFlowAnchor,
+    span_adapter: Option<PathBuf>,
     backend: Backend,
     wy_rank: Option<usize>,
     tropical_topk: Option<usize>,
@@ -107,6 +114,9 @@ fn parse_args() -> Result<Args, String> {
         cfg_scale: 4.0,
         time_shift: 1.0,
         solver: OdeSolver::Heun,
+        meanflow: false,
+        meanflow_anchor: MeanFlowAnchor::ForwardStart,
+        span_adapter: None,
         backend: Backend::Cpu,
         wy_rank: None,
         tropical_topk: None,
@@ -144,6 +154,19 @@ fn parse_args() -> Result<Args, String> {
                     other => return Err(format!("unknown solver {other:?} (expected euler|heun)")),
                 };
             }
+            "--meanflow" => a.meanflow = true,
+            "--meanflow-anchor" => {
+                a.meanflow_anchor = match next(&mut i)?.to_ascii_lowercase().as_str() {
+                    "forward" => MeanFlowAnchor::ForwardStart,
+                    "backward" => MeanFlowAnchor::BackwardEnd,
+                    other => {
+                        return Err(format!(
+                            "unknown --meanflow-anchor {other:?} (expected forward|backward)"
+                        ))
+                    }
+                };
+            }
+            "--span-adapter" => a.span_adapter = Some(PathBuf::from(next(&mut i)?)),
             "--backend" => a.backend = Backend::parse(&next(&mut i)?)?,
             "--gpu" => a.backend = Backend::Auto,
             "--wy-rank" => a.wy_rank = Some(next(&mut i)?.parse().map_err(|e| format!("{e}"))?),
@@ -187,6 +210,9 @@ fn print_help() {
     eprintln!("  --cfg-scale F           classifier-free guidance scale (default: 4.0)");
     eprintln!("  --time-shift F          SD3/Flux time shift (default: 1.0)");
     eprintln!("  --solver euler|heun     ODE solver (default: heun)");
+    eprintln!("  --meanflow              sample via System M MeanFlow semigroup (1-NFE or N-step)");
+    eprintln!("  --meanflow-anchor MODE  forward | backward MeanFlow anchor (default: forward)");
+    eprintln!("  --span-adapter FILE     optional SpanModulationAdapter JSON (auto-detected if present)");
     eprintln!("  --backend B             execution backend: cpu|metal|cuda|hip|auto (default: cpu)");
     eprintln!("  --gpu                   alias for --backend auto");
     eprintln!("  --wy-rank N             apply/override Compact WY preconditioner rank on load");
@@ -355,26 +381,78 @@ fn run(args: Args) -> ImgResult<()> {
         unconditional: args.unconditional,
     };
 
-    eprintln!(
-        "[flow_sample] sampling ({:?}, backend={}, steps={}, cfg={:.2}, shift={:.2}, seed={}, ref={}) …",
-        sample_cfg.solver,
-        args.backend.as_str(),
-        sample_cfg.steps,
-        sample_cfg.cfg_scale,
-        sample_cfg.time_shift,
-        sample_cfg.seed,
-        ref_latent.is_some(),
-    );
+    let span_adapter = if let Some(ref sp_path) = args.span_adapter {
+        let ad = SpanModulationAdapter::load_json(sp_path)?;
+        eprintln!(
+            "[flow_sample] loaded SpanModulationAdapter from {} (patch_dim={}, freqs={}, hidden={})",
+            sp_path.display(),
+            ad.patch_dim,
+            ad.num_freqs,
+            ad.hidden_dim
+        );
+        Some(ad)
+    } else if args.meanflow {
+        let auto_path = span_adapter_path_for(&args.checkpoint);
+        if auto_path.exists() {
+            let ad = SpanModulationAdapter::load_json(&auto_path)?;
+            eprintln!(
+                "[flow_sample] auto-loaded SpanModulationAdapter from {} (patch_dim={}, freqs={}, hidden={})",
+                auto_path.display(),
+                ad.patch_dim,
+                ad.num_freqs,
+                ad.hidden_dim
+            );
+            Some(ad)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let t0 = Instant::now();
-    let latent = sample_flow_with_backend(
-        &model,
-        &text_cond,
-        &pooled_cond,
-        l_text,
-        ref_latent.as_deref(),
-        &sample_cfg,
-        args.backend,
-    )?;
+    let latent = if args.meanflow {
+        eprintln!(
+            "[flow_sample] sampling MeanFlow ({:?}, steps={}, span_adapter={}, cfg={:.2}, shift={:.2}, seed={}, ref={}) …",
+            args.meanflow_anchor,
+            sample_cfg.steps,
+            span_adapter.is_some(),
+            sample_cfg.cfg_scale,
+            sample_cfg.time_shift,
+            sample_cfg.seed,
+            ref_latent.is_some(),
+        );
+        sample_meanflow_latents_with_adapter(
+            &model,
+            &text_cond,
+            &pooled_cond,
+            l_text,
+            ref_latent.as_deref(),
+            &sample_cfg,
+            span_adapter.as_ref(),
+            args.meanflow_anchor,
+        )?
+    } else {
+        eprintln!(
+            "[flow_sample] sampling ({:?}, backend={}, steps={}, cfg={:.2}, shift={:.2}, seed={}, ref={}) …",
+            sample_cfg.solver,
+            args.backend.as_str(),
+            sample_cfg.steps,
+            sample_cfg.cfg_scale,
+            sample_cfg.time_shift,
+            sample_cfg.seed,
+            ref_latent.is_some(),
+        );
+        sample_flow_with_backend(
+            &model,
+            &text_cond,
+            &pooled_cond,
+            l_text,
+            ref_latent.as_deref(),
+            &sample_cfg,
+            args.backend,
+        )?
+    };
     eprintln!("[flow_sample]   ✓ sampled latent in {:.2}s", t0.elapsed().as_secs_f32());
 
     if let Some(ref lat_out) = args.latent_out {

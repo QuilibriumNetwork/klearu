@@ -69,6 +69,93 @@ impl TaylorOrder {
     }
 }
 
+/// Maximum number of computed history entries needed for rational AAA / Loewner
+/// extrapolation (5 snapshots support up to degree-(2,2) rational interpolants).
+pub const RATIONAL_MAX_HISTORY: usize = 5;
+
+/// Temporal feature extrapolation method for TeaCache / TaylorSeer / DeepCache.
+///
+/// Defaults to polynomial [`ExtrapolationMode::Taylor`] for 100% backward compatibility.
+/// Opt into pole-guarded rational extrapolation via `KLEARU_TAYLOR_MODE=aaa|loewner`
+/// (or per-model overrides `KLEARU_HIDREAM_TAYLOR_MODE`, `KLEARU_FLUX_TAYLOR_MODE`,
+/// `KLEARU_KREA2_TAYLOR_MODE`, `KLEARU_SD_DEEPCACHE_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtrapolationMode {
+    /// Exact Newton/Lagrange polynomial extrapolation (TaylorSeer).
+    Taylor(TaylorOrder),
+    /// Nakatsukasa–Sète–Trefethen (2018) greedy AAA barycentric rational extrapolation.
+    AaaRational,
+    /// Mayo–Antoulas (2007) interlaced Loewner barycentric rational extrapolation.
+    Loewner,
+}
+
+impl ExtrapolationMode {
+    /// Parse `"taylor"`, `"taylor0"`, `"taylor1"`, `"taylor2"`, `"aaa"`, or `"loewner"`
+    /// (case-insensitive, trimmed), using `taylor_order` when `"taylor"` is specified.
+    pub fn parse_with_order(raw: &str, taylor_order: TaylorOrder) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "taylor" | "poly" | "polynomial" => Some(Self::Taylor(taylor_order)),
+            "taylor0" | "0" => Some(Self::Taylor(TaylorOrder::Zero)),
+            "taylor1" | "1" => Some(Self::Taylor(TaylorOrder::First)),
+            "taylor2" | "2" => Some(Self::Taylor(TaylorOrder::Second)),
+            "aaa" | "aaa_rational" | "aaa-rational" | "rational" => Some(Self::AaaRational),
+            "loewner" | "loewner_rational" | "loewner-rational" => Some(Self::Loewner),
+            _ => None,
+        }
+    }
+
+    /// Resolve extrapolation mode from a model-specific mode env var (e.g.
+    /// `"KLEARU_HIDREAM_TAYLOR_MODE"`), falling back to `"KLEARU_TAYLOR_MODE"`,
+    /// and finally `ExtrapolationMode::Taylor(order)` where `order` is resolved
+    /// via [`TaylorOrder::from_env_keys`].
+    pub fn from_env_keys(
+        model_mode_env: &str,
+        model_order_env: &str,
+        default_order: TaylorOrder,
+    ) -> Self {
+        let order = TaylorOrder::from_env_keys(model_order_env, default_order);
+        std::env::var(model_mode_env)
+            .ok()
+            .and_then(|v| Self::parse_with_order(&v, order))
+            .or_else(|| {
+                std::env::var("KLEARU_TAYLOR_MODE")
+                    .ok()
+                    .and_then(|v| Self::parse_with_order(&v, order))
+            })
+            .unwrap_or(Self::Taylor(order))
+    }
+
+    /// Maximum number of computed history entries needed for this mode.
+    #[inline]
+    pub const fn max_history(self) -> usize {
+        match self {
+            Self::Taylor(o) => o.max_history(),
+            Self::AaaRational | Self::Loewner => RATIONAL_MAX_HISTORY,
+        }
+    }
+
+    /// Whether this mode uses data-driven rational (AAA or Loewner) weights.
+    #[inline]
+    pub const fn is_rational(self) -> bool {
+        matches!(self, Self::AaaRational | Self::Loewner)
+    }
+
+    /// Whether this mode is 0th-order hold (classic TeaCache reuse).
+    #[inline]
+    pub const fn is_zero_order(self) -> bool {
+        matches!(self, Self::Taylor(TaylorOrder::Zero))
+    }
+
+    /// Corresponding [`TaylorOrder`] (returns [`TaylorOrder::Second`] for rational modes).
+    #[inline]
+    pub const fn taylor_order(self) -> TaylorOrder {
+        match self {
+            Self::Taylor(o) => o,
+            Self::AaaRational | Self::Loewner => TaylorOrder::Second,
+        }
+    }
+}
+
 /// Default upper bound on `|w_i|` before gracefully downgrading extrapolation
 /// order (`Second → First → Zero`) to prevent Runge overshoot over long skips.
 pub const DEFAULT_MAX_WEIGHT_ABS: f32 = 4.0;
@@ -145,6 +232,184 @@ pub fn lagrange_extrapolation_weights(
     ([1.0, 0.0, 0.0], 1)
 }
 
+/// Compute extrapolation weights of length `history_steps.len()` for `target_step`
+/// under polynomial (`Taylor`) or pole-guarded rational (`AaaRational` / `Loewner`) modes.
+///
+/// # Ordering Convention
+/// `history_steps` (and optional `history_samples_opt`) MUST be ordered **newest-first**
+/// (`history_steps[0]` is the most recently computed step).
+///
+/// # Guarantees
+/// - Weights sum to `1.0` (exact partition of unity) whenever `history_steps` is non-empty,
+///   so GPU evaluation reuses the exact same `clone_data` + `eadd_scaled_f16_gpu` path
+///   with zero new GPU allocations or kernels.
+/// - Every weight is finite and bounded by [`DEFAULT_MAX_WEIGHT_ABS`]; if a rational pole
+///   approaches `target_step` or fewer than 3 trajectory samples are available, smoothly
+///   falls back to clamped 2nd → 1st → 0th-order Taylor weights.
+pub fn compute_extrapolation_weights(
+    mode: ExtrapolationMode,
+    history_steps: &[usize],
+    history_samples_opt: Option<&[&[f32]]>,
+    target_step: usize,
+) -> Vec<f32> {
+    let n = history_steps.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 || mode.is_zero_order() {
+        let mut out = vec![0.0_f32; n];
+        out[0] = 1.0;
+        return out;
+    }
+
+    match mode {
+        ExtrapolationMode::Taylor(order) => {
+            let (w3, count) = lagrange_extrapolation_weights(
+                &history_steps[..n.min(3)],
+                target_step,
+                order,
+                DEFAULT_MAX_WEIGHT_ABS,
+            );
+            let mut out = vec![0.0_f32; n];
+            for i in 0..count {
+                out[i] = w3[i];
+            }
+            out
+        }
+        ExtrapolationMode::AaaRational | ExtrapolationMode::Loewner => {
+            if n >= 3 {
+                if let Some(samples) = history_samples_opt {
+                    if samples.len() == n
+                        && !samples[0].is_empty()
+                        && samples.iter().all(|s| s.len() == samples[0].len())
+                    {
+                        let times: Vec<f64> = history_steps.iter().map(|&s| s as f64).collect();
+                        let surr = match mode {
+                            ExtrapolationMode::AaaRational => {
+                                crate::ode_exotic::LoewnerSurrogate::fit(
+                                    &times,
+                                    samples,
+                                    1e-12,
+                                    RATIONAL_MAX_HISTORY,
+                                )
+                            }
+                            ExtrapolationMode::Loewner => {
+                                crate::ode_exotic::LoewnerSurrogate::fit_loewner(
+                                    &times,
+                                    samples,
+                                    RATIONAL_MAX_HISTORY,
+                                )
+                            }
+                            ExtrapolationMode::Taylor(_) => unreachable!(),
+                        };
+                        let w_f64 = surr.extrapolate_weights(
+                            &times,
+                            target_step as f64,
+                            DEFAULT_MAX_WEIGHT_ABS as f64,
+                        );
+                        let w_f32: Vec<f32> = w_f64.into_iter().map(|v| v as f32).collect();
+                        let sum: f32 = w_f32.iter().copied().sum();
+                        if w_f32.len() == n
+                            && w_f32
+                                .iter()
+                                .all(|v| v.is_finite() && v.abs() <= DEFAULT_MAX_WEIGHT_ABS + 1e-4)
+                            && (sum - 1.0).abs() <= 1e-3
+                        {
+                            return w_f32;
+                        }
+                    }
+                }
+            }
+            // Fewer than 3 samples, no sample trajectory provided, or pole fallback:
+            // smoothly degrade to clamped 2nd -> 1st -> 0th order Lagrange/Taylor weights.
+            let (w3, count) = lagrange_extrapolation_weights(
+                &history_steps[..n.min(3)],
+                target_step,
+                TaylorOrder::Second,
+                DEFAULT_MAX_WEIGHT_ABS,
+            );
+            let mut out = vec![0.0_f32; n];
+            for i in 0..count {
+                out[i] = w3[i];
+            }
+            out
+        }
+    }
+}
+
+/// CPU f32 trajectory extrapolation into `out` under any [`ExtrapolationMode`].
+///
+/// `history_newest_first` contains 1–[`RATIONAL_MAX_HISTORY`] `(slice, step_idx)` entries
+/// ordered newest-first (`history_newest_first[0]` is the most recently computed step).
+pub fn extrapolate_f32_with_mode(
+    history_newest_first: &[(&[f32], usize)],
+    target_step: usize,
+    mode: ExtrapolationMode,
+    out: &mut [f32],
+) {
+    assert!(
+        !history_newest_first.is_empty(),
+        "extrapolate_f32_with_mode requires at least one history sample"
+    );
+    let n = history_newest_first.len().min(mode.max_history());
+    let mut steps = Vec::with_capacity(n);
+    for &(slice, step) in &history_newest_first[..n] {
+        debug_assert_eq!(slice.len(), out.len());
+        steps.push(step);
+    }
+
+    let samples: Vec<&[f32]> = if mode.is_rational() {
+        history_newest_first[..n].iter().map(|(s, _)| *s).collect()
+    } else {
+        Vec::new()
+    };
+    let samples_opt = if mode.is_rational() {
+        Some(samples.as_slice())
+    } else {
+        None
+    };
+
+    let w = compute_extrapolation_weights(mode, &steps, samples_opt, target_step);
+    let active: Vec<(usize, f32)> = w
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &wi)| if wi.abs() > 1e-12 { Some((i, wi)) } else { None })
+        .collect();
+
+    match active.as_slice() {
+        [] => out.copy_from_slice(history_newest_first[0].0),
+        [(i0, w0)] if (*w0 - 1.0).abs() <= 1e-6 => {
+            out.copy_from_slice(history_newest_first[*i0].0);
+        }
+        [(i0, w0), (i1, w1)] => {
+            let f0 = history_newest_first[*i0].0;
+            let f1 = history_newest_first[*i1].0;
+            let (w0, w1) = (*w0, *w1);
+            for i in 0..out.len() {
+                out[i] = w0 * f0[i] + w1 * f1[i];
+            }
+        }
+        [(i0, w0), (i1, w1), (i2, w2)] => {
+            let f0 = history_newest_first[*i0].0;
+            let f1 = history_newest_first[*i1].0;
+            let f2 = history_newest_first[*i2].0;
+            let (w0, w1, w2) = (*w0, *w1, *w2);
+            for i in 0..out.len() {
+                out[i] = w0 * f0[i] + w1 * f1[i] + w2 * f2[i];
+            }
+        }
+        _ => {
+            out.fill(0.0);
+            for &(idx, wi) in &active {
+                let src = history_newest_first[idx].0;
+                for i in 0..out.len() {
+                    out[i] += wi * src[i];
+                }
+            }
+        }
+    }
+}
+
 /// CPU f32 trajectory extrapolation into `out`.
 ///
 /// `history_newest_first` contains 1–3 `(slice, step_idx)` entries ordered
@@ -197,6 +462,64 @@ pub fn extrapolate_f32(
         }
         _ => unreachable!(),
     }
+}
+
+/// GPU trajectory extrapolation under any [`ExtrapolationMode`], returning a fresh
+/// pooled [`GpuTensor`].
+///
+/// Exploits the partition-of-unity identity $\sum_k w_k = 1$ shared by BOTH Lagrange
+/// polynomials and AAA/Loewner barycentric rational approximators:
+/// - pick anchor `base` with largest `|w[base]|`
+/// - `out = F_base.clone_data()`
+/// - `out += w_i · F_i` for every active `i != base`
+/// - `out += -(sum_{i != base} w_i) · F_base`
+///
+/// Zero new GPU kernels and zero extra scratch buffers beyond `out`.
+#[cfg(feature = "metal")]
+pub fn extrapolate_gpu_with_mode(
+    history_newest_first: &[(&crate::metal_backend::GpuTensor, usize)],
+    history_samples_opt: Option<&[&[f32]]>,
+    target_step: usize,
+    mode: ExtrapolationMode,
+) -> crate::metal_backend::GpuTensor {
+    use crate::metal_backend::eadd_scaled_f16_gpu;
+
+    assert!(
+        !history_newest_first.is_empty(),
+        "extrapolate_gpu_with_mode requires at least one history sample"
+    );
+    let n = history_newest_first.len().min(mode.max_history());
+    let mut steps = Vec::with_capacity(n);
+    for &(tensor, step) in &history_newest_first[..n] {
+        debug_assert_eq!(tensor.elements(), history_newest_first[0].0.elements());
+        steps.push(step);
+    }
+
+    let trimmed_samples = history_samples_opt.map(|s| &s[..s.len().min(n)]);
+    let w = compute_extrapolation_weights(mode, &steps, trimmed_samples, target_step);
+
+    // Choose anchor tensor with largest weight magnitude (always index 0 for standard Taylor).
+    let mut base = 0usize;
+    let mut best_abs = -1.0_f32;
+    for (i, &wi) in w.iter().enumerate() {
+        if wi.abs() > best_abs {
+            best_abs = wi.abs();
+            base = i;
+        }
+    }
+
+    let mut out = history_newest_first[base].0.clone_data();
+    let mut w_other_sum = 0.0_f32;
+    for (i, &wi) in w.iter().enumerate() {
+        if i != base && wi.abs() > 1e-12 {
+            eadd_scaled_f16_gpu(&mut out, history_newest_first[i].0, wi);
+            w_other_sum += wi;
+        }
+    }
+    if w_other_sum.abs() > 1e-12 {
+        eadd_scaled_f16_gpu(&mut out, history_newest_first[base].0, -w_other_sum);
+    }
+    out
 }
 
 /// GPU trajectory extrapolation returning a fresh pooled [`GpuTensor`].
@@ -259,29 +582,42 @@ pub fn extrapolate_gpu(
     out
 }
 
-/// Generic reusable temporal step cache storing up to 3 computed `(value, step_idx)`
+/// Generic reusable temporal step cache storing computed `(value, step_idx)`
 /// samples (newest-first) gated by accumulated relative L1 conditioning drift.
 pub struct TaylorStepCache<T> {
     pub threshold: f32,
     pub order: TaylorOrder,
+    pub mode: ExtrapolationMode,
     prev_cond: Option<Vec<f32>>,
     accum_delta: f32,
     step_idx: usize,
-    /// Newest-first history ring of `(cached_value, step_idx)` (at most 3 entries).
+    /// Newest-first history ring of `(cached_value, step_idx)`.
     history: Vec<(T, usize)>,
+    /// Optional newest-first conditioning vectors at computed keyframes (populated only for rational modes).
+    cond_history: Vec<Vec<f32>>,
     pub hits: usize,
     pub total: usize,
 }
 
 impl<T> TaylorStepCache<T> {
     pub fn new(threshold: f32, order: TaylorOrder) -> Self {
+        Self::with_mode(threshold, ExtrapolationMode::Taylor(order))
+    }
+
+    pub fn with_mode(threshold: f32, mode: ExtrapolationMode) -> Self {
         Self {
             threshold,
-            order,
+            order: mode.taylor_order(),
+            mode,
             prev_cond: None,
             accum_delta: 0.0,
             step_idx: 0,
-            history: Vec::with_capacity(order.max_history()),
+            history: Vec::with_capacity(mode.max_history()),
+            cond_history: if mode.is_rational() {
+                Vec::with_capacity(mode.max_history())
+            } else {
+                Vec::new()
+            },
             hits: 0,
             total: 0,
         }
@@ -293,6 +629,7 @@ impl<T> TaylorStepCache<T> {
         self.accum_delta = 0.0;
         self.step_idx = 0;
         self.history.clear();
+        self.cond_history.clear();
         self.hits = 0;
         self.total = 0;
     }
@@ -343,6 +680,7 @@ impl<T> TaylorStepCache<T> {
 
         if self.history.first().is_some_and(|(v, _)| !expected_check(v)) {
             self.history.clear();
+            self.cond_history.clear();
         }
 
         let has_cache = !self.history.is_empty();
@@ -358,8 +696,15 @@ impl<T> TaylorStepCache<T> {
 
     /// Record a freshly computed feature/residual for the current step.
     pub fn push_computed(&mut self, val: T) {
+        let max_hist = self.mode.max_history();
         self.history.insert(0, (val, self.step_idx));
-        self.history.truncate(self.order.max_history());
+        self.history.truncate(max_hist);
+        if self.mode.is_rational() {
+            if let Some(cond) = &self.prev_cond {
+                self.cond_history.insert(0, cond.clone());
+                self.cond_history.truncate(max_hist);
+            }
+        }
     }
 
     /// Borrow stored history entries newest-first.
@@ -388,7 +733,7 @@ impl TaylorStepCache<Vec<f32>> {
             .iter()
             .map(|(v, s)| (v.as_slice(), *s))
             .collect();
-        extrapolate_f32(&refs, self.step_idx, self.order, out);
+        extrapolate_f32_with_mode(&refs, self.step_idx, self.mode, out);
     }
 }
 
@@ -398,15 +743,21 @@ impl TaylorStepCache<crate::metal_backend::GpuTensor> {
     pub fn extrapolate_gpu(&self) -> crate::metal_backend::GpuTensor {
         let refs: Vec<(&crate::metal_backend::GpuTensor, usize)> =
             self.history.iter().map(|(t, s)| (t, *s)).collect();
-        extrapolate_gpu(&refs, self.step_idx, self.order)
+        if self.mode.is_rational() && self.cond_history.len() == self.history.len() {
+            let cond_refs: Vec<&[f32]> =
+                self.cond_history.iter().map(|c| c.as_slice()).collect();
+            extrapolate_gpu_with_mode(&refs, Some(&cond_refs), self.step_idx, self.mode)
+        } else {
+            extrapolate_gpu_with_mode(&refs, None, self.step_idx, self.mode)
+        }
     }
 
-    /// Add the cached or Taylor-extrapolated residual into `dst` in-place.
-    /// When `order == Zero` or fewer than 2 history entries exist, adds the
+    /// Add the cached or extrapolated residual into `dst` in-place.
+    /// When `mode == Taylor(Zero)` or fewer than 2 history entries exist, adds the
     /// newest cached residual directly with zero extra allocation.
     pub fn apply_cached_gpu(&self, dst: &mut crate::metal_backend::GpuTensor) {
         use crate::metal_backend::eadd_f16_gpu;
-        if self.order != TaylorOrder::Zero && self.history.len() >= 2 {
+        if !self.mode.is_zero_order() && self.history.len() >= 2 {
             let extrap = self.extrapolate_gpu();
             eadd_f16_gpu(dst, &extrap);
         } else {
@@ -425,7 +776,7 @@ impl TaylorStepCache<crate::metal_backend::GpuTensor> {
 /// high-level feature map produced by the deep U-Net trunk right before the
 /// shallow `branch` up-block(s). On intermediate steps, only the shallow outer
 /// down/up block(s) run while the deep trunk output is extrapolated via
-/// TaylorSeer.
+/// TaylorSeer or rational AAA/Loewner extrapolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeepCacheConfig {
     /// Run the full UNet every `interval` steps (e.g. `2` or `3`). Values `<= 1`
@@ -436,6 +787,8 @@ pub struct DeepCacheConfig {
     pub branch: usize,
     /// Temporal extrapolation order for cached trunk features.
     pub order: TaylorOrder,
+    /// Temporal extrapolation mode (`Taylor`, `AaaRational`, or `Loewner`).
+    pub mode: ExtrapolationMode,
 }
 
 impl DeepCacheConfig {
@@ -444,12 +797,23 @@ impl DeepCacheConfig {
             interval,
             branch,
             order,
+            mode: ExtrapolationMode::Taylor(order),
+        }
+    }
+
+    pub const fn with_mode(interval: usize, branch: usize, mode: ExtrapolationMode) -> Self {
+        Self {
+            interval,
+            branch,
+            order: mode.taylor_order(),
+            mode,
         }
     }
 
     /// Build from environment variables:
     /// - `KLEARU_SD_DEEPCACHE=<interval>` (must be `>= 2` to enable)
     /// - `KLEARU_SD_DEEPCACHE_BRANCH=<0|1>` (default `0`)
+    /// - `KLEARU_SD_DEEPCACHE_MODE=<taylor|aaa|loewner>` (fallback `KLEARU_TAYLOR_MODE`, default `taylor`)
     /// - `KLEARU_SD_DEEPCACHE_ORDER=<0|1|2>` (fallback `KLEARU_TAYLOR_ORDER`, default `Second`)
     pub fn from_env() -> Option<Self> {
         let interval = std::env::var("KLEARU_SD_DEEPCACHE")
@@ -460,12 +824,12 @@ impl DeepCacheConfig {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(0);
-        let order = TaylorOrder::from_env_keys("KLEARU_SD_DEEPCACHE_ORDER", TaylorOrder::Second);
-        Some(Self {
-            interval,
-            branch,
-            order,
-        })
+        let mode = ExtrapolationMode::from_env_keys(
+            "KLEARU_SD_DEEPCACHE_MODE",
+            "KLEARU_SD_DEEPCACHE_ORDER",
+            TaylorOrder::Second,
+        );
+        Some(Self::with_mode(interval, branch, mode))
     }
 
     /// Whether DeepCache is active (`interval > 1`).
@@ -486,28 +850,43 @@ impl DeepCacheConfig {
     }
 }
 
+/// Maximum strided elements sampled from each cached GPU trunk tensor to fit
+/// shared-denominator AAA / Loewner rational surrogates on CPU (~16 KB, <5 µs).
+#[cfg(feature = "metal")]
+const DEEPCACHE_GPU_SKETCH_ELEMS: usize = 4096;
+
 /// Per-generation mutable state for SD 1.5 / SDXL UNet DeepCache (CPU and GPU).
 pub struct DeepCacheState {
     pub config: DeepCacheConfig,
     step_idx: usize,
-    /// Newest-first CPU trunk feature history `(feature, step_idx)` (up to 3).
+    /// Newest-first CPU trunk feature history `(feature, step_idx)` (up to `max_history`).
     cpu_history: Vec<(Vec<f32>, usize)>,
-    /// Newest-first detached GPU trunk feature history `(feature, step_idx)` (up to 3).
+    /// Newest-first detached GPU trunk feature history `(feature, step_idx)` (up to `max_history`).
     #[cfg(feature = "metal")]
     gpu_history: Vec<(crate::metal_backend::GpuTensor, usize)>,
+    /// Newest-first strided CPU sketches aligned 1-to-1 with `gpu_history`
+    /// (populated only when `config.mode.is_rational()`).
+    #[cfg(feature = "metal")]
+    gpu_sketches: Vec<Option<Vec<f32>>>,
     pub hits: usize,
     pub total: usize,
 }
 
 impl DeepCacheState {
     pub fn new(config: DeepCacheConfig) -> Self {
-        let cap = config.order.max_history();
+        let cap = config.mode.max_history();
         Self {
             config,
             step_idx: 0,
             cpu_history: Vec::with_capacity(cap),
             #[cfg(feature = "metal")]
             gpu_history: Vec::with_capacity(cap),
+            #[cfg(feature = "metal")]
+            gpu_sketches: if config.mode.is_rational() {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
             hits: 0,
             total: 0,
         }
@@ -523,7 +902,10 @@ impl DeepCacheState {
         self.step_idx = 0;
         self.cpu_history.clear();
         #[cfg(feature = "metal")]
-        self.gpu_history.clear();
+        {
+            self.gpu_history.clear();
+            self.gpu_sketches.clear();
+        }
         self.hits = 0;
         self.total = 0;
     }
@@ -562,6 +944,7 @@ impl DeepCacheState {
                     .is_some_and(|(t, _)| t.elements() != expected_elems)
                 {
                     self.gpu_history.clear();
+                    self.gpu_sketches.clear();
                 }
                 !self.gpu_history.is_empty()
             }
@@ -603,7 +986,7 @@ impl DeepCacheState {
             self.cpu_history.clear();
         }
         self.cpu_history.insert(0, (feat, self.step_idx));
-        self.cpu_history.truncate(self.config.order.max_history());
+        self.cpu_history.truncate(self.config.mode.max_history());
     }
 
     /// Extrapolate cached CPU trunk features to the current step.
@@ -620,7 +1003,7 @@ impl DeepCacheState {
             .map(|(v, s)| (v.as_slice(), *s))
             .collect();
         let mut out = vec![0.0_f32; len];
-        extrapolate_f32(&refs, self.step_idx, self.config.order, &mut out);
+        extrapolate_f32_with_mode(&refs, self.step_idx, self.config.mode, &mut out);
         out
     }
 
@@ -638,9 +1021,30 @@ impl DeepCacheState {
             .is_some_and(|(t, _)| t.elements() != detached.elements())
         {
             self.gpu_history.clear();
+            self.gpu_sketches.clear();
         }
+        let max_hist = self.config.mode.max_history();
         self.gpu_history.insert(0, (detached, self.step_idx));
-        self.gpu_history.truncate(self.config.order.max_history());
+        self.gpu_history.truncate(max_hist);
+        if self.config.mode.is_rational() {
+            self.gpu_sketches.insert(0, None);
+            self.gpu_sketches.truncate(max_hist);
+        }
+    }
+
+    /// Materialize strided CPU trajectory sketches for any cached GPU trunk
+    /// features that do not yet have one. Call right after the step's final
+    /// `download_to_f32()` / `flush()` completes so zero extra GPU flushes occur.
+    #[cfg(feature = "metal")]
+    pub fn capture_gpu_sketches_after_flush(&mut self) {
+        if !self.config.mode.is_rational() {
+            return;
+        }
+        for ((tensor, _), slot) in self.gpu_history.iter().zip(self.gpu_sketches.iter_mut()) {
+            if slot.is_none() {
+                *slot = Some(tensor.read_strided_sample_f32_unflushed(DEEPCACHE_GPU_SKETCH_ELEMS));
+            }
+        }
     }
 
     /// Extrapolate cached GPU trunk features to the current step, returning a
@@ -653,7 +1057,44 @@ impl DeepCacheState {
         );
         let refs: Vec<(&crate::metal_backend::GpuTensor, usize)> =
             self.gpu_history.iter().map(|(t, s)| (t, *s)).collect();
-        extrapolate_gpu(&refs, self.step_idx, self.config.order)
+        if self.config.mode.is_rational() && self.gpu_history.len() >= 3 {
+            let all_cached = self.gpu_sketches.len() == self.gpu_history.len()
+                && self.gpu_sketches.iter().all(|s| s.is_some());
+            if all_cached {
+                let sketch_refs: Vec<&[f32]> = self
+                    .gpu_sketches
+                    .iter()
+                    .map(|s| s.as_deref().unwrap())
+                    .collect();
+                return extrapolate_gpu_with_mode(
+                    &refs,
+                    Some(&sketch_refs),
+                    self.step_idx,
+                    self.config.mode,
+                );
+            }
+            // Standalone fallback if caller did not invoke capture_gpu_sketches_after_flush().
+            let owned: Vec<Vec<f32>> = self
+                .gpu_history
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| {
+                    if let Some(Some(cached)) = self.gpu_sketches.get(i) {
+                        cached.clone()
+                    } else {
+                        t.download_strided_sample_f32(DEEPCACHE_GPU_SKETCH_ELEMS)
+                    }
+                })
+                .collect();
+            let sketch_refs: Vec<&[f32]> = owned.iter().map(|v| v.as_slice()).collect();
+            return extrapolate_gpu_with_mode(
+                &refs,
+                Some(&sketch_refs),
+                self.step_idx,
+                self.config.mode,
+            );
+        }
+        extrapolate_gpu_with_mode(&refs, None, self.step_idx, self.config.mode)
     }
 }
 
@@ -875,5 +1316,222 @@ mod tests {
         disabled.store_cpu(trunk_fn(0));
         assert!(!disabled.should_skip(false, false, 3, false));
         assert_eq!(disabled.hits, 0);
+    }
+
+    #[test]
+    fn extrapolation_mode_parse_and_rational_weights_beat_taylor2() {
+        assert_eq!(
+            ExtrapolationMode::parse_with_order("taylor", TaylorOrder::Second),
+            Some(ExtrapolationMode::Taylor(TaylorOrder::Second))
+        );
+        assert_eq!(
+            ExtrapolationMode::parse_with_order("AAA", TaylorOrder::Zero),
+            Some(ExtrapolationMode::AaaRational)
+        );
+        assert_eq!(
+            ExtrapolationMode::parse_with_order(" loewner ", TaylorOrder::Second),
+            Some(ExtrapolationMode::Loewner)
+        );
+        assert_eq!(
+            ExtrapolationMode::parse_with_order("invalid", TaylorOrder::Second),
+            None
+        );
+        assert_eq!(ExtrapolationMode::AaaRational.max_history(), RATIONAL_MAX_HISTORY);
+        assert_eq!(ExtrapolationMode::Loewner.max_history(), RATIONAL_MAX_HISTORY);
+        assert!(ExtrapolationMode::AaaRational.is_rational());
+        assert!(!ExtrapolationMode::Taylor(TaylorOrder::Second).is_rational());
+
+        // Stiff exponential trajectory evaluated newest-first at steps [8, 6, 4, 2, 0] -> target 10.
+        let traj = |step: usize| -> Vec<f32> {
+            let t = step as f64 * 0.25;
+            vec![
+                (-1.3 * t).exp() as f32,
+                (1.0 / (0.35 + t)) as f32,
+                ((-1.3 * t).exp() + 0.5 / (0.35 + t)) as f32,
+            ]
+        };
+        let steps = [8usize, 6, 4, 2, 0];
+        let snaps: Vec<Vec<f32>> = steps.iter().map(|&s| traj(s)).collect();
+        let snap_refs: Vec<&[f32]> = snaps.iter().map(|v| v.as_slice()).collect();
+        let hist: Vec<(&[f32], usize)> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (snaps[i].as_slice(), s))
+            .collect();
+        let target = 10usize;
+        let truth = traj(target);
+
+        let w_aaa = compute_extrapolation_weights(
+            ExtrapolationMode::AaaRational,
+            &steps,
+            Some(&snap_refs),
+            target,
+        );
+        let w_loew = compute_extrapolation_weights(
+            ExtrapolationMode::Loewner,
+            &steps,
+            Some(&snap_refs),
+            target,
+        );
+        assert_eq!(w_aaa.len(), 5);
+        assert_eq!(w_loew.len(), 5);
+        assert!((w_aaa.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!((w_loew.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!(w_aaa.iter().all(|v| v.abs() <= DEFAULT_MAX_WEIGHT_ABS + 1e-4));
+        assert!(w_loew.iter().all(|v| v.abs() <= DEFAULT_MAX_WEIGHT_ABS + 1e-4));
+
+        // Compare extrapolation error: AAA and Loewner must strongly beat Taylor2.
+        let mut out_t2 = vec![0.0_f32; 3];
+        let mut out_aaa = vec![0.0_f32; 3];
+        let mut out_loew = vec![0.0_f32; 3];
+        extrapolate_f32_with_mode(
+            &hist,
+            target,
+            ExtrapolationMode::Taylor(TaylorOrder::Second),
+            &mut out_t2,
+        );
+        extrapolate_f32_with_mode(&hist, target, ExtrapolationMode::AaaRational, &mut out_aaa);
+        extrapolate_f32_with_mode(&hist, target, ExtrapolationMode::Loewner, &mut out_loew);
+
+        let l2 = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>()
+                .sqrt()
+        };
+        let err_t2 = l2(&out_t2, &truth);
+        let err_aaa = l2(&out_aaa, &truth);
+        let err_loew = l2(&out_loew, &truth);
+        assert!(
+            err_t2 / err_aaa.max(1e-9) > 5.0,
+            "AAA ({err_aaa:.3e}) must beat Taylor2 ({err_t2:.3e}) by >5x"
+        );
+        assert!(
+            err_t2 / err_loew.max(1e-9) > 5.0,
+            "Loewner ({err_loew:.3e}) must beat Taylor2 ({err_t2:.3e}) by >5x"
+        );
+
+        // None samples cleanly falls back to bounded partition-of-unity weights.
+        let w_none = compute_extrapolation_weights(
+            ExtrapolationMode::AaaRational,
+            &steps,
+            None,
+            target,
+        );
+        assert_eq!(w_none.len(), 5);
+        assert!((w_none.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(w_none.iter().all(|v| v.is_finite() && v.abs() <= DEFAULT_MAX_WEIGHT_ABS));
+    }
+
+    #[test]
+    fn taylor_step_cache_and_deepcache_rational_modes_work_end_to_end() {
+        let mut cache: TaylorStepCache<Vec<f32>> =
+            TaylorStepCache::with_mode(0.10, ExtrapolationMode::AaaRational);
+        let traj = |step: usize| -> Vec<f32> {
+            let t = step as f64 * 0.3;
+            vec![(1.0 / (0.5 + t)) as f32, (-0.9 * t).exp() as f32]
+        };
+        // Feed 5 keyframes (steps 0..4) with big cond jumps so history fills, then skip at step 5.
+        for s in 0..5 {
+            let cond = vec![(1u32 << s) as f32, 0.0];
+            assert!(!cache.should_skip(&cond, s > 0, |v| v.len() == 2));
+            cache.push_computed(traj(s));
+        }
+        assert_eq!(cache.history().len(), 5);
+        assert!(cache.should_skip(&[16.2, 0.0], true, |v| v.len() == 2));
+        let mut out = vec![0.0_f32; 2];
+        cache.extrapolate_cpu(&mut out);
+        let truth = traj(5);
+        let err: f32 = out
+            .iter()
+            .zip(&truth)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt();
+        assert!(err < 5e-3, "TaylorStepCache AAA error too large: {err:.3e}");
+
+        // DeepCacheState with Loewner mode.
+        let mut dc = DeepCacheState::new(DeepCacheConfig::with_mode(
+            2,
+            0,
+            ExtrapolationMode::Loewner,
+        ));
+        for step in 0..10 {
+            let skip = dc.should_skip(step == 0 || step == 9, false, 2, false);
+            if skip {
+                let pred = dc.extrapolate_cpu();
+                assert_eq!(pred.len(), 2);
+                assert!(pred.iter().all(|v| v.is_finite()));
+            } else {
+                dc.store_cpu(traj(step));
+            }
+        }
+        assert_eq!(dc.hits, 4);
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn deepcache_gpu_rational_modes_use_feature_sketches_and_beat_taylor2() {
+        use crate::metal_backend::GpuTensor;
+
+        // Stiff rational + exponential trajectory across 64 channels (bf16 GPU tensors).
+        let traj = |step: usize| -> Vec<f32> {
+            let t = step as f64 * 0.25;
+            (0..64)
+                .map(|k| {
+                    let phase = 0.35 + 0.01 * (k % 8) as f64;
+                    ((-1.3 * t).exp() + 0.5 / (phase + t)) as f32
+                })
+                .collect()
+        };
+
+        let run_mode = |mode: ExtrapolationMode| -> Vec<f32> {
+            let mut dc = DeepCacheState::new(DeepCacheConfig::with_mode(2, 0, mode));
+            let mut pred_step9 = Vec::new();
+            for step in 0..10 {
+                let skip = dc.should_skip(false, false, 64, true);
+                if skip {
+                    let out = dc.extrapolate_gpu().download_to_f32();
+                    if step == 9 {
+                        pred_step9 = out;
+                    }
+                } else {
+                    let g = GpuTensor::upload_f32_as_f16(vec![1, 64], &traj(step));
+                    dc.store_gpu(g);
+                    dc.capture_gpu_sketches_after_flush();
+                }
+            }
+            pred_step9
+        };
+
+        let truth = traj(9);
+        let p_t2 = run_mode(ExtrapolationMode::Taylor(TaylorOrder::Second));
+        let p_aaa = run_mode(ExtrapolationMode::AaaRational);
+        let p_loew = run_mode(ExtrapolationMode::Loewner);
+
+        let l2 = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>()
+                .sqrt()
+        };
+        let err_t2 = l2(&p_t2, &truth);
+        let err_aaa = l2(&p_aaa, &truth);
+        let err_loew = l2(&p_loew, &truth);
+        let diff_aaa_t2 = l2(&p_aaa, &p_t2);
+        let diff_loew_t2 = l2(&p_loew, &p_t2);
+
+        assert!(diff_aaa_t2 > 1e-3, "GPU AAA must not silently equal Taylor2 (diff={diff_aaa_t2})");
+        assert!(diff_loew_t2 > 1e-3, "GPU Loewner must not silently equal Taylor2 (diff={diff_loew_t2})");
+        assert!(
+            err_aaa < err_t2,
+            "GPU AAA ({err_aaa:.4}) should beat Taylor2 ({err_t2:.4}) on stiff trajectory"
+        );
+        assert!(
+            err_loew < err_t2,
+            "GPU Loewner ({err_loew:.4}) should beat Taylor2 ({err_t2:.4}) on stiff trajectory"
+        );
     }
 }

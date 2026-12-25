@@ -1,4 +1,4 @@
-//! AdamW optimizer for [`ImageTransformer`].
+//! AdamW, Muon, and Zolotarev-Muon optimizers for [`ImageTransformer`].
 //!
 //! Standard Adam with decoupled weight decay (Loshchilov & Hutter, 2019):
 //!
@@ -8,13 +8,45 @@
 //!   v̂   = v_t / (1 - β2^t)
 //!   θ   = θ - lr·(m̂/(√v̂+ε) + wd·θ)
 //!
-//! Memory: two extra param-sized buffers (m, v). On CPU with ~50M params
-//! and f32, that's ~400 MB of optimizer state — tractable on a 64 GB box.
+//! When [`OptimizerKind::Muon`] or [`OptimizerKind::ZolotarevMuon`] is selected,
+//! all 2D weight matrices (`q/k/v/o_proj`, `mlp_gate/up/down`, `lm_head`, and
+//! symplectic `w_v/w_t`) use orthogonalized Nesterov-momentum Muon updates
+//! (either 5-step quintic Newton–Schulz or exact 2-iteration Zolotarev rational
+//! polar factor from [`klearu_accel::zolotarev`]), while 1D embeddings, norms,
+//! biases, and structured low-rank factors use AdamW.
+//!
+//! Memory: two extra param-sized buffers (m, v). Muon reuses `m` directly as its
+//! Nesterov momentum buffer with zero additional memory overhead.
 //!
 //! [`ImageTransformer`]: crate::model::ImageTransformer
 
 use crate::grad::Gradients;
 use crate::model::ImageTransformer;
+use klearu_accel::zolotarev::{zolotarev_muon_update_2d, ZolotarevMuonConfig};
+
+/// Optimizer family controlling how 2D weight matrices are updated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum OptimizerKind {
+    /// Standard decoupled AdamW on all parameters (backward-compatible default).
+    #[default]
+    AdamW,
+    /// Muon (5-step quintic Newton–Schulz orthogonalization) on 2D matrices + AdamW on 1D/embeddings.
+    Muon,
+    /// Zolotarev-Muon (exact 2-iteration Zolotarev rational polar factor) on 2D matrices + AdamW on 1D/embeddings.
+    ZolotarevMuon,
+}
+
+impl OptimizerKind {
+    /// Parse from CLI string (`"adamw"`, `"muon"`, or `"zolotarev-muon"`).
+    pub fn from_cli(s: &str) -> Option<Self> {
+        match s {
+            "adamw" => Some(Self::AdamW),
+            "muon" => Some(Self::Muon),
+            "zolotarev-muon" => Some(Self::ZolotarevMuon),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AdamWConfig {
@@ -76,12 +108,22 @@ impl LrSchedule {
     }
 }
 
-/// AdamW optimizer state. Holds first- and second-moment buffers
-/// shape-identical to the model's params, plus a step counter for
-/// bias correction and optional LR schedule.
+/// Optimizer state. Holds first- and second-moment buffers
+/// shape-identical to the model's params, plus a step counter,
+/// optional LR schedule, and [`OptimizerKind`] selector.
 pub struct AdamW {
     pub config: AdamWConfig,
     pub schedule: LrSchedule,
+    /// Active optimizer family (`AdamW` by default, or `Muon` / `ZolotarevMuon` for 2D weights).
+    pub kind: OptimizerKind,
+    /// Zolotarev rational order `r` for `OptimizerKind::ZolotarevMuon` (default `4`).
+    pub zolotarev_r: usize,
+    /// Zolotarev iteration count for `OptimizerKind::ZolotarevMuon` (default `2`).
+    pub zolotarev_iters: usize,
+    /// Newton–Schulz step count for `OptimizerKind::Muon` (default `5`).
+    pub ns_steps: usize,
+    /// Nesterov momentum factor for Muon / Zolotarev-Muon (default `0.95`).
+    pub muon_momentum: f32,
     pub m: Gradients,
     pub v: Gradients,
     pub step: u64,
@@ -89,7 +131,11 @@ pub struct AdamW {
 
 impl AdamW {
     pub fn new(model: &ImageTransformer, config: AdamWConfig) -> Self {
-        Self::with_schedule(model, config, LrSchedule::Constant)
+        Self::with_schedule_and_kind(model, config, LrSchedule::Constant, OptimizerKind::AdamW)
+    }
+
+    pub fn with_kind(model: &ImageTransformer, config: AdamWConfig, kind: OptimizerKind) -> Self {
+        Self::with_schedule_and_kind(model, config, LrSchedule::Constant, kind)
     }
 
     pub fn with_schedule(
@@ -97,9 +143,23 @@ impl AdamW {
         config: AdamWConfig,
         schedule: LrSchedule,
     ) -> Self {
+        Self::with_schedule_and_kind(model, config, schedule, OptimizerKind::AdamW)
+    }
+
+    pub fn with_schedule_and_kind(
+        model: &ImageTransformer,
+        config: AdamWConfig,
+        schedule: LrSchedule,
+        kind: OptimizerKind,
+    ) -> Self {
         Self {
             config,
             schedule,
+            kind,
+            zolotarev_r: 4,
+            zolotarev_iters: 2,
+            ns_steps: 5,
+            muon_momentum: 0.95,
             m: Gradients::zeros_for(model),
             v: Gradients::zeros_for(model),
             step: 0,
@@ -122,6 +182,19 @@ impl AdamW {
         // Match m_hat / (sqrt(v_hat) + eps) with uncorrected moments.
         cfg.eps *= bc2.sqrt();
 
+        let kind = self.kind;
+        let muon_cfg = ZolotarevMuonConfig {
+            lr: cfg.lr,
+            momentum: self.muon_momentum,
+            nesterov: true,
+            weight_decay: cfg.weight_decay,
+            zolotarev_r: self.zolotarev_r,
+            zolotarev_iters: self.zolotarev_iters,
+            ns_steps: self.ns_steps,
+            use_zolotarev: matches!(kind, OptimizerKind::ZolotarevMuon),
+        };
+
+        // 1D / embedding lookup tables always use AdamW.
         update_buf(&mut model.embed, &grad.embed,
             &mut self.m.embed, &mut self.v.embed, &cfg, lr_t, true);
         update_buf(&mut model.pos_embed, &grad.pos_embed,
@@ -134,12 +207,24 @@ impl AdamW {
             let vb = &mut self.v.blocks[i];
             update_buf(&mut b.norm_attn.gamma, &bg.norm_attn_gamma,
                 &mut mb.norm_attn_gamma, &mut vb.norm_attn_gamma, &cfg, lr_t, false);
-            update_buf(&mut b.q_proj.weight, &bg.q_proj_w,
-                &mut mb.q_proj_w, &mut vb.q_proj_w, &cfg, lr_t, true);
-            update_buf(&mut b.k_proj.weight, &bg.k_proj_w,
-                &mut mb.k_proj_w, &mut vb.k_proj_w, &cfg, lr_t, true);
-            update_buf(&mut b.v_proj.weight, &bg.v_proj_w,
-                &mut mb.v_proj_w, &mut vb.v_proj_w, &cfg, lr_t, true);
+            update_matrix_2d(
+                &mut b.q_proj.weight, &bg.q_proj_w,
+                &mut mb.q_proj_w, &mut vb.q_proj_w,
+                b.q_proj.out_features, b.q_proj.in_features,
+                &cfg, lr_t, kind, &muon_cfg,
+            );
+            update_matrix_2d(
+                &mut b.k_proj.weight, &bg.k_proj_w,
+                &mut mb.k_proj_w, &mut vb.k_proj_w,
+                b.k_proj.out_features, b.k_proj.in_features,
+                &cfg, lr_t, kind, &muon_cfg,
+            );
+            update_matrix_2d(
+                &mut b.v_proj.weight, &bg.v_proj_w,
+                &mut mb.v_proj_w, &mut vb.v_proj_w,
+                b.v_proj.out_features, b.v_proj.in_features,
+                &cfg, lr_t, kind, &muon_cfg,
+            );
             if let Some(ref mut ldr) = b.o_proj_ldr {
                 update_buf(
                     ldr.g_mut(),
@@ -156,8 +241,12 @@ impl AdamW {
                     &cfg, lr_t, true,
                 );
             } else {
-                update_buf(&mut b.o_proj.weight, &bg.o_proj_w,
-                    &mut mb.o_proj_w, &mut vb.o_proj_w, &cfg, lr_t, true);
+                update_matrix_2d(
+                    &mut b.o_proj.weight, &bg.o_proj_w,
+                    &mut mb.o_proj_w, &mut vb.o_proj_w,
+                    b.o_proj.out_features, b.o_proj.in_features,
+                    &cfg, lr_t, kind, &muon_cfg,
+                );
             }
             if let Some(ref mut rotor) = b.cayley_rotor {
                 update_buf(
@@ -189,25 +278,73 @@ impl AdamW {
                 let sm = mb.symplectic.as_mut().expect("missing m.symplectic");
                 let sv = vb.symplectic.as_mut().expect("missing v.symplectic");
                 for l in 0..symp.blocks.len() {
-                    update_buf(&mut symp.blocks[l].w_v, &sg[l].dw_v, &mut sm[l].dw_v, &mut sv[l].dw_v, &cfg, lr_t, true);
+                    let rows = symp.blocks[l].hidden_dim;
+                    let cols = symp.blocks[l].dim / 2;
+                    update_matrix_2d(
+                        &mut symp.blocks[l].w_v, &sg[l].dw_v,
+                        &mut sm[l].dw_v, &mut sv[l].dw_v,
+                        rows, cols, &cfg, lr_t, kind, &muon_cfg,
+                    );
                     update_buf(&mut symp.blocks[l].b_v, &sg[l].db_v, &mut sm[l].db_v, &mut sv[l].db_v, &cfg, lr_t, false);
-                    update_buf(&mut symp.blocks[l].w_t, &sg[l].dw_t, &mut sm[l].dw_t, &mut sv[l].dw_t, &cfg, lr_t, true);
+                    update_matrix_2d(
+                        &mut symp.blocks[l].w_t, &sg[l].dw_t,
+                        &mut sm[l].dw_t, &mut sv[l].dw_t,
+                        rows, cols, &cfg, lr_t, kind, &muon_cfg,
+                    );
                     update_buf(&mut symp.blocks[l].b_t, &sg[l].db_t, &mut sm[l].db_t, &mut sv[l].db_t, &cfg, lr_t, false);
                 }
             } else {
-                update_buf(&mut b.mlp_gate.weight, &bg.mlp_gate_w,
-                    &mut mb.mlp_gate_w, &mut vb.mlp_gate_w, &cfg, lr_t, true);
-                update_buf(&mut b.mlp_up.weight, &bg.mlp_up_w,
-                    &mut mb.mlp_up_w, &mut vb.mlp_up_w, &cfg, lr_t, true);
-                update_buf(&mut b.mlp_down.weight, &bg.mlp_down_w,
-                    &mut mb.mlp_down_w, &mut vb.mlp_down_w, &cfg, lr_t, true);
+                update_matrix_2d(
+                    &mut b.mlp_gate.weight, &bg.mlp_gate_w,
+                    &mut mb.mlp_gate_w, &mut vb.mlp_gate_w,
+                    b.mlp_gate.out_features, b.mlp_gate.in_features,
+                    &cfg, lr_t, kind, &muon_cfg,
+                );
+                update_matrix_2d(
+                    &mut b.mlp_up.weight, &bg.mlp_up_w,
+                    &mut mb.mlp_up_w, &mut vb.mlp_up_w,
+                    b.mlp_up.out_features, b.mlp_up.in_features,
+                    &cfg, lr_t, kind, &muon_cfg,
+                );
+                update_matrix_2d(
+                    &mut b.mlp_down.weight, &bg.mlp_down_w,
+                    &mut mb.mlp_down_w, &mut vb.mlp_down_w,
+                    b.mlp_down.out_features, b.mlp_down.in_features,
+                    &cfg, lr_t, kind, &muon_cfg,
+                );
             }
         }
 
         update_buf(&mut model.final_norm.gamma, &grad.final_norm_gamma,
             &mut self.m.final_norm_gamma, &mut self.v.final_norm_gamma, &cfg, lr_t, false);
-        update_buf(&mut model.lm_head.weight, &grad.lm_head_w,
-            &mut self.m.lm_head_w, &mut self.v.lm_head_w, &cfg, lr_t, true);
+        update_matrix_2d(
+            &mut model.lm_head.weight, &grad.lm_head_w,
+            &mut self.m.lm_head_w, &mut self.v.lm_head_w,
+            model.lm_head.out_features, model.lm_head.in_features,
+            &cfg, lr_t, kind, &muon_cfg,
+        );
+    }
+}
+
+/// Dispatch a 2D weight matrix update to AdamW, Muon, or Zolotarev-Muon.
+#[allow(clippy::too_many_arguments)]
+fn update_matrix_2d(
+    param: &mut [f32],
+    grad: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    rows: usize,
+    cols: usize,
+    cfg: &AdamWConfig,
+    lr_t: f32,
+    kind: OptimizerKind,
+    muon_cfg: &ZolotarevMuonConfig,
+) {
+    match kind {
+        OptimizerKind::AdamW => update_buf(param, grad, m, v, cfg, lr_t, true),
+        OptimizerKind::Muon | OptimizerKind::ZolotarevMuon => {
+            zolotarev_muon_update_2d(param, grad, m, rows, cols, muon_cfg);
+        }
     }
 }
 
@@ -336,5 +473,58 @@ mod tests {
         assert!((sched.lr_at(110, 0.0) - 3e-5).abs() < 1e-7);
         // Clamped past total_steps
         assert!((sched.lr_at(500, 0.0) - 3e-5).abs() < 1e-7);
+    }
+
+    #[test]
+    fn zolotarev_muon_and_muon_train_image_transformer() {
+        use crate::backward::{backward, forward_train};
+        use crate::model::ExoticMlpType;
+        use crate::train::{assemble_batch, TrainExample};
+
+        for kind in [OptimizerKind::Muon, OptimizerKind::ZolotarevMuon] {
+            for mlp_type in [
+                ExoticMlpType::SwiGlu,
+                ExoticMlpType::Symplectic { num_layers: 2, dt: 0.25 },
+            ] {
+                let mut cfg = tiny_cfg();
+                cfg.mlp_type = mlp_type;
+                let mut model = ImageTransformer::from_config(cfg.clone());
+                model.init_random(7);
+                let mut opt = AdamW::with_kind(
+                    &model,
+                    AdamWConfig {
+                        lr: 2e-2,
+                        weight_decay: 0.01,
+                        ..Default::default()
+                    },
+                    kind,
+                );
+                let mut grad = Gradients::zeros_for(&model);
+                let ex = TrainExample {
+                    text_tokens: vec![5, 6],
+                    image_tokens: vec![3, 7, 11, 5],
+                };
+                let batch = assemble_batch(&cfg, &ex).expect("batch");
+
+                let mut loss0 = 0.0_f32;
+                let mut loss_last = 0.0_f32;
+                for step in 0..25 {
+                    grad.zero_inplace();
+                    let cache = forward_train(&model, &batch.token_ids).expect("fwd");
+                    let loss = backward(&model, &cache, &batch.predict_at, &batch.targets, &mut grad)
+                        .expect("bwd");
+                    if step == 0 {
+                        loss0 = loss;
+                    }
+                    loss_last = loss;
+                    opt.step(&mut model, &grad);
+                }
+                eprintln!("[klearu-image optim] {kind:?} ({mlp_type:?}): CE {loss0:.4} -> {loss_last:.4}");
+                assert!(
+                    loss_last < loss0 * 0.60,
+                    "{kind:?} ({mlp_type:?}) should substantially reduce loss: {loss0} -> {loss_last}"
+                );
+            }
+        }
     }
 }

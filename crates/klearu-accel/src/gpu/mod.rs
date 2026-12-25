@@ -10,27 +10,78 @@
 #[cfg(feature = "cuda")]
 pub mod cuda;
 
+pub mod deepseek_v41;
+
 #[cfg(feature = "hip")]
 pub mod hip;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
+
 pub mod nn;
+pub mod train;
+
+pub use deepseek_v41::{
+    cuda_deepseek_v41_full_source, hip_deepseek_v41_full_source, CUDA_DEEPSEEK_V41_KERNELS_CU,
+    DEEPSEEK_V41_KERNEL_NAMES, DEEPSEEK_V41_MOE_KERNEL_NAMES, HIP_DEEPSEEK_V41_KERNELS_HIP,
+};
 
 pub use nn::{
     conv2d_output_hw, cuda_nn_full_source, hip_nn_full_source, AttentionMaskMode,
     CUDA_NN_KERNELS_CU, HIP_NN_KERNELS_HIP, NN_KERNEL_NAMES,
 };
 
+pub use train::{
+    GpuTrainConfig, NullSpaceContinualConfig, SketchyGaLoreConfig, ZolotarevMuonGpuConfig,
+    ZolotarevMuonGpuPlan,
+};
+
+#[cfg(feature = "cuda")]
+pub use cuda::{CudaAlKernels, CudaMvKernels, CudaTrainKernels, CudaWafKernels};
+
+#[cfg(feature = "cuda")]
+pub use deepseek_v41::CudaDeepseekV41Kernels;
+
 #[cfg(feature = "cuda")]
 pub use nn::CudaNnKernels;
 
 #[cfg(feature = "hip")]
+pub use hip::{HipAlKernels, HipMvKernels, HipTrainKernels, HipWafKernels};
+
+#[cfg(feature = "hip")]
+pub use deepseek_v41::HipDeepseekV41Kernels;
+
+#[cfg(feature = "hip")]
 pub use nn::HipNnKernels;
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use metal::{MetalBuffer, MetalComputeDevice, METAL_KERNELS_MSL};
+
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 pub use nn::{ComputeBuffer, ComputeDevice};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use half::bf16;
 use thiserror::Error;
+
+/// Optional runtime override (in MiB) for Apple Metal 3.2+ `MTLResidencySet` wired memory cap
+/// (`0` = unset, falls back to `KLEARU_METAL_MAX_WIRED_MB` env var or 88% of recommended working set).
+static METAL_MAX_WIRED_MB_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Configure a runtime cap (in MiB) on Apple Metal wired residency memory for newly opened
+/// devices (e.g., `Some(24_576)` for co-residency mode, `None` to restore full solo cap).
+pub fn set_metal_max_wired_mb_override(mb: Option<usize>) {
+    METAL_MAX_WIRED_MB_OVERRIDE.store(mb.unwrap_or(0), Ordering::SeqCst);
+}
+
+/// Return the active runtime Metal wired memory cap override in MiB, if set.
+pub fn metal_max_wired_mb_override() -> Option<usize> {
+    match METAL_MAX_WIRED_MB_OVERRIDE.load(Ordering::SeqCst) {
+        0 => None,
+        v => Some(v),
+    }
+}
 
 /// GPU execution backend identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +89,62 @@ pub enum GpuBackendKind {
     Metal,
     Cuda,
     Hip,
+}
+
+/// Return total physical host RAM in bytes, or `0` if unavailable on this platform.
+///
+/// - On macOS (`target_os = "macos"`): queries `sysctlbyname("hw.memsize")` via `libSystem`.
+/// - On Linux (`target_os = "linux"`): parses `MemTotal:` (KiB * 1024) from `/proc/meminfo`.
+/// - On other targets: returns `0`.
+pub fn physical_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, c_void};
+        extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> c_int;
+        }
+        let mut memsize: u64 = 0;
+        let mut len: usize = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            sysctlbyname(
+                b"hw.memsize\0".as_ptr() as *const c_char,
+                &mut memsize as *mut u64 as *mut c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<u64>() {
+            memsize
+        } else {
+            0
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            return kb.saturating_mul(1024);
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
 }
 
 /// Errors produced by runtime GPU library loading, JIT kernel compilation,
@@ -57,8 +164,15 @@ pub enum GpuError {
 }
 
 // ============================================================================
-// Embedded CUDA & HIP Kernel Sources + Canonical 27-Kernel Manifest
+// Embedded CUDA & HIP Kernel Sources + Canonical 97-Kernel Manifest
 // ============================================================================
+
+/// Total number of `extern "C" __global__` GPU kernels with 1-to-1 CUDA & HIP C ABI parity:
+/// 27 exotic + 29 NN + 6 Systems A–L + 6 Systems M–V + 6 Systems W–AF + 23 training/autograd/optimizer.
+pub const TOTAL_GPU_KERNEL_COUNT: usize = 97;
+
+/// Alias for [`TOTAL_GPU_KERNEL_COUNT`] (`27 + 29 + 6 + 6 + 6 + 23 = 97`).
+pub const ALL_GPU_KERNEL_COUNT: usize = TOTAL_GPU_KERNEL_COUNT;
 
 /// Embedded self-contained CUDA common helpers (`exotic_common.cuh`).
 pub const CUDA_COMMON_CUH: &str = include_str!("../../kernels/cuda/exotic_common.cuh");
@@ -71,6 +185,91 @@ pub const HIP_COMMON_HPP: &str = include_str!("../../kernels/hip/exotic_common.h
 
 /// Embedded 27 exotic AMD HIP kernels (`exotic_kernels.hip`).
 pub const HIP_KERNELS_HIP: &str = include_str!("../../kernels/hip/exotic_kernels.hip");
+
+/// Embedded 6 Systems A–L CUDA kernels (`al_kernels.cu`).
+pub const CUDA_AL_KERNELS_CU: &str = include_str!("../../kernels/cuda/al_kernels.cu");
+
+/// Embedded 6 Systems A–L AMD HIP kernels (`al_kernels.hip`).
+pub const HIP_AL_KERNELS_HIP: &str = include_str!("../../kernels/hip/al_kernels.hip");
+
+/// Embedded 6 Systems M–V CUDA kernels (`mv_kernels.cu`).
+pub const CUDA_MV_KERNELS_CU: &str = include_str!("../../kernels/cuda/mv_kernels.cu");
+
+/// Embedded 6 Systems M–V AMD HIP kernels (`mv_kernels.hip`).
+pub const HIP_MV_KERNELS_HIP: &str = include_str!("../../kernels/hip/mv_kernels.hip");
+
+/// Embedded 6 Systems W–AF CUDA kernels (`waf_kernels.cu`).
+pub const CUDA_WAF_KERNELS_CU: &str = include_str!("../../kernels/cuda/waf_kernels.cu");
+
+/// Embedded 6 Systems W–AF AMD HIP kernels (`waf_kernels.hip`).
+pub const HIP_WAF_KERNELS_HIP: &str = include_str!("../../kernels/hip/waf_kernels.hip");
+
+/// Embedded 24 GPU training, autograd & optimizer CUDA kernels (`train_kernels.cu`).
+pub const CUDA_TRAIN_KERNELS_CU: &str = include_str!("../../kernels/cuda/train_kernels.cu");
+
+/// Embedded 24 GPU training, autograd & optimizer AMD HIP kernels (`train_kernels.hip`).
+pub const HIP_TRAIN_KERNELS_HIP: &str = include_str!("../../kernels/hip/train_kernels.hip");
+
+/// Canonical ordered list of all 6 Systems A–L `extern "C" __global__` GPU kernels
+/// shared identically across CUDA and HIP.
+pub const AL_KERNEL_NAMES: [&str; 6] = [
+    "sigreg_epps_pulley_f32",
+    "log_sinkhorn_row_f32",
+    "pga_sandwich_f32",
+    "schur_ssm_scan_f32",
+    "zolotarev_axpy_combine_f32",
+    "aaa_barycentric_combine_bf16",
+];
+
+/// Canonical ordered list of all 24 GPU training, autograd & optimizer
+/// `extern "C" __global__` GPU kernels shared identically across CUDA and HIP.
+pub const TRAIN_KERNEL_NAMES: [&str; 23] = [
+    "sgemm_tn_accum_f32",
+    "sgemm_nn_grad_x_f32",
+    "sgemm_nt_bf16_accum_f32",
+    "rmsnorm_bwd_f32",
+    "silu_swiglu_bwd_f32",
+    "rope_2d_3d_bwd_f32",
+    "adaln_modulate_bwd_f32",
+    "flash_attn_bwd_f32",
+    "cross_entropy_bregman_bwd_f32",
+    "mse_adaptive_meanflow_bwd_f32",
+    "birkhoff_sinkhorn_ift_bwd_f32",
+    "port_hamiltonian_rk2_bwd_f32",
+    "contractive_deq_anderson_step_f32",
+    "contractive_deq_ift_bwd_step_f32",
+    "fractional_soe_scan_fwd_f32",
+    "fractional_soe_scan_bwd_f32",
+    "icnn_brenier_grad_hess_f32",
+    "sigreg_etf_fwht_bwd_f32",
+    "adamw_fused_bf16_master_f32",
+    "zolotarev_muon_poly_step_f32",
+    "sketchy_galore_proj_f32",
+    "wy_nullspace_grad_proj_f32",
+    "grad_clip_scale_f32",
+];
+
+/// Canonical ordered list of all 6 Systems M–V `extern "C" __global__` GPU kernels
+/// shared identically across CUDA and HIP.
+pub const MV_KERNEL_NAMES: [&str; 6] = [
+    "lorentz_distance_attn_f32",
+    "chebyshev_wavelet_step_2d_f32",
+    "tt_core_contract_f32",
+    "signature_chen_combine_f32",
+    "port_hamiltonian_step_f32",
+    "kalman_rank1_update_f32",
+];
+
+/// Canonical ordered list of all 6 Systems W–AF `extern "C" __global__` GPU kernels
+/// shared identically across CUDA and HIP.
+pub const WAF_KERNEL_NAMES: [&str; 6] = [
+    "birkhoff_sinkhorn_log_f32",
+    "hodge_laplacian_1form_2d_f32",
+    "rpcholesky_residual_update_f32",
+    "fractional_soe_step_f32",
+    "bregman_mirror_geodesic_f32",
+    "mmd_imq_grad_flow_f32",
+];
 
 /// Canonical ordered list of all 27 exotic `extern "C" __global__` GPU kernels
 /// shared identically across CUDA and HIP.
@@ -114,6 +313,102 @@ pub fn cuda_full_source() -> String {
     src.push_str(CUDA_COMMON_CUH);
     src.push('\n');
     src.push_str(CUDA_KERNELS_CU);
+    src
+}
+
+/// Build the single-translation-unit NVRTC CUDA source for the 6 Systems A–L kernels.
+pub fn cuda_al_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + CUDA_COMMON_CUH.len() + CUDA_AL_KERNELS_CU.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(CUDA_COMMON_CUH);
+    src.push('\n');
+    src.push_str(CUDA_AL_KERNELS_CU);
+    src
+}
+
+/// Build the single-translation-unit HIPRTC HIP source for the 6 Systems A–L kernels.
+pub fn hip_al_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + HIP_COMMON_HPP.len() + HIP_AL_KERNELS_HIP.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(HIP_COMMON_HPP);
+    src.push('\n');
+    src.push_str(HIP_AL_KERNELS_HIP);
+    src
+}
+
+/// Build the single-translation-unit NVRTC CUDA source for the 6 Systems M–V kernels.
+pub fn cuda_mv_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + CUDA_COMMON_CUH.len() + CUDA_MV_KERNELS_CU.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(CUDA_COMMON_CUH);
+    src.push('\n');
+    src.push_str(CUDA_MV_KERNELS_CU);
+    src
+}
+
+/// Build the single-translation-unit HIPRTC HIP source for the 6 Systems M–V kernels.
+pub fn hip_mv_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + HIP_COMMON_HPP.len() + HIP_MV_KERNELS_HIP.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(HIP_COMMON_HPP);
+    src.push('\n');
+    src.push_str(HIP_MV_KERNELS_HIP);
+    src
+}
+
+/// Build the single-translation-unit NVRTC CUDA source for the 6 Systems W–AF kernels.
+pub fn cuda_waf_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + CUDA_COMMON_CUH.len() + CUDA_WAF_KERNELS_CU.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(CUDA_COMMON_CUH);
+    src.push('\n');
+    src.push_str(CUDA_WAF_KERNELS_CU);
+    src
+}
+
+/// Build the single-translation-unit HIPRTC HIP source for the 6 Systems W–AF kernels.
+pub fn hip_waf_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + HIP_COMMON_HPP.len() + HIP_WAF_KERNELS_HIP.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(HIP_COMMON_HPP);
+    src.push('\n');
+    src.push_str(HIP_WAF_KERNELS_HIP);
+    src
+}
+
+/// Build the single-translation-unit NVRTC CUDA source for all 24 GPU training/backward/optimizer kernels.
+pub fn cuda_train_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + CUDA_COMMON_CUH.len() + CUDA_TRAIN_KERNELS_CU.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(CUDA_COMMON_CUH);
+    src.push('\n');
+    src.push_str(CUDA_TRAIN_KERNELS_CU);
+    src
+}
+
+/// Build the single-translation-unit HIPRTC HIP source for all 24 GPU training/backward/optimizer kernels.
+pub fn hip_train_full_source() -> String {
+    let mut src = String::with_capacity(
+        40 + HIP_COMMON_HPP.len() + HIP_TRAIN_KERNELS_HIP.len(),
+    );
+    src.push_str("#define KLEARU_EXOTIC_INLINE_COMMON 1\n");
+    src.push_str(HIP_COMMON_HPP);
+    src.push('\n');
+    src.push_str(HIP_TRAIN_KERNELS_HIP);
     src
 }
 
@@ -476,7 +771,7 @@ pub fn bf16_u16_to_f32_vec(src: &[u16]) -> Vec<f32> {
 }
 
 /// Shared CPU top-k candidate selection from positive/negative tropical `(max, +)` scores.
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 pub(crate) fn tropical_select_candidates_from_scores(
     s_pos: &[f32],
     s_neg: &[f32],
@@ -533,11 +828,20 @@ pub(crate) fn tropical_select_candidates_from_scores(
 }
 
 /// Checked conversion of a `usize` kernel dimension/argument to `u32`.
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 #[inline]
 pub(crate) fn checked_u32(v: usize, label: &str) -> Result<u32, GpuError> {
     u32::try_from(v).map_err(|_| {
         GpuError::InvalidArgument(format!("{label} ({v}) exceeds u32::MAX"))
+    })
+}
+
+/// Checked conversion of a `usize` kernel dimension/argument to `i32`.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[inline]
+pub(crate) fn checked_i32(v: usize, label: &str) -> Result<i32, GpuError> {
+    i32::try_from(v).map_err(|_| {
+        GpuError::InvalidArgument(format!("{label} ({v}) exceeds i32::MAX"))
     })
 }
 
@@ -610,6 +914,163 @@ mod tests {
                 "CUDA vs HIP ABI parameter mismatch for kernel `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn test_all_6_al_cuda_and_hip_kernels_declared_with_matching_abi() {
+        assert_eq!(AL_KERNEL_NAMES.len(), 6);
+        let unique: std::collections::HashSet<&str> = AL_KERNEL_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), 6, "duplicate entry in AL_KERNEL_NAMES");
+
+        for &name in &AL_KERNEL_NAMES {
+            let cuda_params = extract_kernel_params(CUDA_AL_KERNELS_CU, name)
+                .unwrap_or_else(|| panic!("CUDA A-L kernel `{name}` missing declaration"));
+            let hip_params = extract_kernel_params(HIP_AL_KERNELS_HIP, name)
+                .unwrap_or_else(|| panic!("HIP A-L kernel `{name}` missing declaration"));
+            assert_eq!(
+                cuda_params, hip_params,
+                "CUDA vs HIP A-L ABI parameter mismatch for kernel `{name}`"
+            );
+            let hip_needle = format!("__launch_bounds__(256) void {name}(");
+            assert!(
+                HIP_AL_KERNELS_HIP.contains(&hip_needle),
+                "HIP A-L kernel `{name}` must declare `__launch_bounds__(256)`"
+            );
+        }
+
+        let cuda_al = cuda_al_full_source();
+        assert!(cuda_al.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(cuda_al.contains("sigreg_epps_pulley_f32"));
+        assert!(cuda_al.contains("aaa_barycentric_combine_bf16"));
+
+        let hip_al = hip_al_full_source();
+        assert!(hip_al.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(hip_al.contains("KLEARU_WAVE_SIZE"));
+        assert!(hip_al.contains("sigreg_epps_pulley_f32"));
+        assert!(hip_al.contains("aaa_barycentric_combine_bf16"));
+    }
+
+    #[test]
+    fn test_all_24_train_cuda_and_hip_kernels_declared_with_matching_abi() {
+        assert_eq!(TRAIN_KERNEL_NAMES.len(), 23);
+        let unique: std::collections::HashSet<&str> = TRAIN_KERNEL_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), 23, "duplicate entry in TRAIN_KERNEL_NAMES");
+
+        for &name in &TRAIN_KERNEL_NAMES {
+            let cuda_params = extract_kernel_params(CUDA_TRAIN_KERNELS_CU, name)
+                .unwrap_or_else(|| panic!("CUDA train kernel `{name}` missing declaration"));
+            let hip_params = extract_kernel_params(HIP_TRAIN_KERNELS_HIP, name)
+                .unwrap_or_else(|| panic!("HIP train kernel `{name}` missing declaration"));
+            assert_eq!(
+                cuda_params, hip_params,
+                "CUDA vs HIP train ABI parameter mismatch for kernel `{name}`"
+            );
+            let hip_needle = format!("__launch_bounds__(256) void {name}(");
+            assert!(
+                HIP_TRAIN_KERNELS_HIP.contains(&hip_needle),
+                "HIP train kernel `{name}` must declare `__launch_bounds__(256)`"
+            );
+        }
+
+        let cuda_train = cuda_train_full_source();
+        assert!(cuda_train.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(cuda_train.contains("sgemm_tn_accum_f32"));
+        assert!(cuda_train.contains("flash_attn_bwd_f32"));
+        assert!(cuda_train.contains("grad_clip_scale_f32"));
+
+        let hip_train = hip_train_full_source();
+        assert!(hip_train.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(hip_train.contains("KLEARU_WAVE_SIZE"));
+        assert!(hip_train.contains("subwave32_reduce_sum"));
+        assert!(hip_train.contains("sgemm_tn_accum_f32"));
+        assert!(hip_train.contains("grad_clip_scale_f32"));
+    }
+
+    #[test]
+    fn test_all_97_gpu_kernels_unique_and_accounted_for() {
+        let total = EXOTIC_KERNEL_NAMES.len()
+            + NN_KERNEL_NAMES.len()
+            + AL_KERNEL_NAMES.len()
+            + MV_KERNEL_NAMES.len()
+            + WAF_KERNEL_NAMES.len()
+            + TRAIN_KERNEL_NAMES.len();
+        assert_eq!(total, 97);
+        assert_eq!(TOTAL_GPU_KERNEL_COUNT, 97);
+        assert_eq!(ALL_GPU_KERNEL_COUNT, 97);
+
+        let mut all_unique = std::collections::HashSet::with_capacity(TOTAL_GPU_KERNEL_COUNT);
+        for &name in EXOTIC_KERNEL_NAMES
+            .iter()
+            .chain(NN_KERNEL_NAMES.iter())
+            .chain(AL_KERNEL_NAMES.iter())
+            .chain(MV_KERNEL_NAMES.iter())
+            .chain(WAF_KERNEL_NAMES.iter())
+            .chain(TRAIN_KERNEL_NAMES.iter())
+        {
+            assert!(
+                all_unique.insert(name),
+                "duplicate GPU kernel symbol across modules: `{name}`"
+            );
+        }
+        assert_eq!(all_unique.len(), TOTAL_GPU_KERNEL_COUNT);
+    }
+
+    #[test]
+    fn test_all_6_mv_cuda_and_hip_kernels_declared_with_matching_abi() {
+        assert_eq!(MV_KERNEL_NAMES.len(), 6);
+        let unique: std::collections::HashSet<&str> = MV_KERNEL_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), 6, "duplicate entry in MV_KERNEL_NAMES");
+
+        for &name in &MV_KERNEL_NAMES {
+            let cuda_params = extract_kernel_params(CUDA_MV_KERNELS_CU, name)
+                .unwrap_or_else(|| panic!("CUDA M-V kernel `{name}` missing declaration"));
+            let hip_params = extract_kernel_params(HIP_MV_KERNELS_HIP, name)
+                .unwrap_or_else(|| panic!("HIP M-V kernel `{name}` missing declaration"));
+            assert_eq!(
+                cuda_params, hip_params,
+                "CUDA vs HIP M-V ABI parameter mismatch for kernel `{name}`"
+            );
+        }
+
+        let cuda_mv = cuda_mv_full_source();
+        assert!(cuda_mv.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(cuda_mv.contains("lorentz_distance_attn_f32"));
+        assert!(cuda_mv.contains("kalman_rank1_update_f32"));
+
+        let hip_mv = hip_mv_full_source();
+        assert!(hip_mv.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(hip_mv.contains("KLEARU_WAVE_SIZE"));
+        assert!(hip_mv.contains("lorentz_distance_attn_f32"));
+        assert!(hip_mv.contains("kalman_rank1_update_f32"));
+    }
+
+    #[test]
+    fn test_all_6_waf_cuda_and_hip_kernels_declared_with_matching_abi() {
+        assert_eq!(WAF_KERNEL_NAMES.len(), 6);
+        let unique: std::collections::HashSet<&str> = WAF_KERNEL_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), 6, "duplicate entry in WAF_KERNEL_NAMES");
+
+        for &name in &WAF_KERNEL_NAMES {
+            let cuda_params = extract_kernel_params(CUDA_WAF_KERNELS_CU, name)
+                .unwrap_or_else(|| panic!("CUDA W-AF kernel `{name}` missing declaration"));
+            let hip_params = extract_kernel_params(HIP_WAF_KERNELS_HIP, name)
+                .unwrap_or_else(|| panic!("HIP W-AF kernel `{name}` missing declaration"));
+            assert_eq!(
+                cuda_params, hip_params,
+                "CUDA vs HIP W-AF ABI parameter mismatch for kernel `{name}`"
+            );
+        }
+
+        let cuda_waf = cuda_waf_full_source();
+        assert!(cuda_waf.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(cuda_waf.contains("birkhoff_sinkhorn_log_f32"));
+        assert!(cuda_waf.contains("mmd_imq_grad_flow_f32"));
+
+        let hip_waf = hip_waf_full_source();
+        assert!(hip_waf.starts_with("#define KLEARU_EXOTIC_INLINE_COMMON 1\n"));
+        assert!(hip_waf.contains("KLEARU_WAVE_SIZE"));
+        assert!(hip_waf.contains("birkhoff_sinkhorn_log_f32"));
+        assert!(hip_waf.contains("mmd_imq_grad_flow_f32"));
     }
 
     #[test]

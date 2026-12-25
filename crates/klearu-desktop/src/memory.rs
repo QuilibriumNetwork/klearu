@@ -287,10 +287,11 @@ pub struct StoredImage {
 
 pub struct MemoryStore {
     conn: Mutex<Connection>,
-    /// Path the persistent connection was opened from. Held so we can
-    /// reopen it when incognito mode exits. `None` while incognito.
+    /// Path the persistent connection was opened from. Retained across
+    /// incognito so [`Self::exit_incognito`] can reopen it and [`Self::data_dir`]
+    /// stays available for read-only golden asset lookups.
     disk_path: Mutex<Option<std::path::PathBuf>>,
-    /// Whether the active connection is the in-memory incognito DB.
+    /// Whether the active connection is the copy-on-write in-memory incognito DB.
     incognito: std::sync::atomic::AtomicBool,
 }
 
@@ -338,23 +339,59 @@ impl MemoryStore {
         self.incognito.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Swap the underlying connection to a fresh in-memory SQLite. The
-    /// persistent DB is closed (its connection is dropped) and won't see
-    /// any writes until [`exit_incognito`] is called.
+    /// Directory containing this store's SQLite file (e.g. `~/.klearu` or a
+    /// temporary test directory). During incognito this remains the golden
+    /// directory purely for read-only lookups; callers must never write here
+    /// while [`Self::is_incognito`] is true.
+    pub fn data_dir(&self) -> std::path::PathBuf {
+        if let Some(parent) = self
+            .disk_path
+            .lock()
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            if !parent.as_os_str().is_empty() {
+                return parent;
+            }
+        }
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".klearu")
+    }
+
+    /// Copy-on-write snapshot of the persistent SQLite database into an
+    /// in-memory `:memory:` SQLite connection. Every existing memory, setting,
+    /// model path, and steering vector remains immediately readable in RAM,
+    /// while all subsequent mutations live strictly in memory and the golden
+    /// disk DB is closed and untouched until [`Self::exit_incognito`] is called.
     pub fn enter_incognito(&self) -> Result<()> {
         if self.is_incognito() {
             return Ok(());
         }
-        let mem_conn = Self::open_memory_connection()?;
-        // Remember where to reopen, then swap. The previous connection
-        // drops when this guard goes out of scope — closes the disk DB.
+        let mut mem_conn = Self::open_memory_connection()?;
+        // Clone the entire golden disk database into `:memory:` atomically,
+        // then swap the connection so the golden disk DB closes immediately.
         let mut conn = self.conn.lock();
+        {
+            let backup = rusqlite::backup::Backup::new(&*conn, &mut mem_conn)
+                .map_err(|e| DesktopError::storage(format!("incognito backup init: {e}")))?;
+            backup
+                .run_to_completion(256, std::time::Duration::ZERO, None)
+                .map_err(|e| DesktopError::storage(format!("incognito backup copy: {e}")))?;
+        }
+        // Re-assert in-memory defense-in-depth pragmas after SQLite backup.
+        mem_conn
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA secure_delete = ON;",
+            )
+            .map_err(|e| DesktopError::storage(format!("incognito pragma: {e}")))?;
         *conn = mem_conn;
-        // Run the schema migration on the fresh in-memory DB.
         drop(conn);
         self.migrate()?;
         self.incognito.store(true, std::sync::atomic::Ordering::SeqCst);
-        tracing::info!("MemoryStore entered incognito (in-memory + secure_delete)");
+        tracing::info!("MemoryStore entered copy-on-write incognito (RAM clone of golden DB + secure_delete)");
         Ok(())
     }
 
@@ -1220,4 +1257,74 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incognito_cow_clones_golden_and_discards_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "klearu_incognito_cow_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("klearu.sqlite");
+        let store = MemoryStore::open(&db).expect("open store");
+
+        // Populate golden state on disk.
+        store.settings_set("image.weight_quant", "golden_q4").unwrap();
+        store
+            .upsert_memory(MemoryUpsert {
+                id: None,
+                kind: MemoryKind::User,
+                name: "golden_note".into(),
+                description: "persisted".into(),
+                body: "golden body".into(),
+            })
+            .unwrap();
+
+        // Enter copy-on-write incognito: all golden state MUST remain readable.
+        store.enter_incognito().expect("enter incognito");
+        assert!(store.is_incognito());
+        assert_eq!(
+            store.settings_get("image.weight_quant").unwrap().as_deref(),
+            Some("golden_q4")
+        );
+        assert_eq!(store.list_memories(None).unwrap().len(), 1);
+
+        // Mutate freely inside the RAM sandbox.
+        store.settings_set("image.weight_quant", "experimental_q2").unwrap();
+        store.settings_set("experimental.flag", "true").unwrap();
+        store
+            .upsert_memory(MemoryUpsert {
+                id: None,
+                kind: MemoryKind::User,
+                name: "ephemeral_note".into(),
+                description: "ram only".into(),
+                body: "ephemeral".into(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.settings_get("image.weight_quant").unwrap().as_deref(),
+            Some("experimental_q2")
+        );
+        assert_eq!(store.list_memories(None).unwrap().len(), 2);
+
+        // Exit incognito: golden disk DB MUST be 100% pristine.
+        store.exit_incognito().expect("exit incognito");
+        assert!(!store.is_incognito());
+        assert_eq!(
+            store.settings_get("image.weight_quant").unwrap().as_deref(),
+            Some("golden_q4")
+        );
+        assert!(store.settings_get("experimental.flag").unwrap().is_none());
+        assert_eq!(store.list_memories(None).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

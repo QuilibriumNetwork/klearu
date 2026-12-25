@@ -13,10 +13,11 @@ use klearu_diffusion::metal_backend::{
     begin_batch, blit_copy_f16, cayley_rotor_apply_f16_gpu, compact_wy_apply_inverse_f16_gpu,
     concat_cols_f16_gpu, eadd_f16_gpu, etf_mlp_f16_gpu, etf_sign_masks_u32,
     flash_attention_causal_metal, flash_attention_gqa_f16_gpu, ldr_apply_f16_gpu,
-    permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu, rms_norm_f16_gpu, rope_pairs_f16_gpu,
+    permute_hl_to_lh_f16_gpu, permute_lh_to_hl_f16_gpu, port_hamiltonian_rk2_fwd_f32_gpu,
+    port_hamiltonian_step_f32_metal, rms_norm_f16_gpu, rope_pairs_f16_gpu,
     sgemm_f16_a_btrans_buf, slice_cols_f16_gpu, swiglu_f16_gpu, symplectic_block_forward_f16_gpu,
-    tropical_attention_candidates_gpu, upload_ldr_operator_gpu, upload_raw_bytes, AttentionMask,
-    GpuDtype, GpuTensor,
+    tropical_attention_candidates_gpu, upload_f32_tensor, upload_ldr_operator_gpu,
+    upload_raw_bytes, AttentionMask, GpuDtype, GpuTensor,
 };
 
 use crate::error::{ImageGenError, Result};
@@ -24,6 +25,7 @@ use crate::exotic_arch::SymplecticActivation;
 use crate::model::{
     precompute_cayley_woodbury, ImageBlock, ImageTransformer, ImageTransformerConfig, RopeState,
 };
+use crate::port_hamiltonian::{PortHamiltonianBlock, PortHamiltonianConfig, PortHamiltonianStack};
 use crate::sample::{build_prefix, sample_from_logits, SampleConfig, SplitMix64};
 use crate::sparse_attention::build_tropical_keep_list;
 
@@ -966,6 +968,210 @@ impl GpuDecodeSession<'_> {
     }
 }
 
+// ============================================================================
+// GPU-Resident Port-Hamiltonian Dynamical Inference (System V)
+// ============================================================================
+
+/// GPU-resident FP32 Port-Hamiltonian dynamical block on Apple Silicon Metal.
+///
+/// Uses the single-dispatch fused RK2 kernel [`port_hamiltonian_step_f32_metal`]
+/// for low-latency inference (`d <= 1024 && batch <= 256`), and automatically
+/// switches to the hardware-MMA SGEMM RK2 integrator
+/// [`port_hamiltonian_rk2_fwd_f32_gpu`] for wider states or large batches.
+pub struct GpuPortHamiltonianBlock {
+    pub config: PortHamiltonianConfig,
+    u_j: GpuTensor,
+    v_j: GpuTensor,
+    l_r: GpuTensor,
+    h_raw: GpuTensor,
+    h_diag: GpuTensor,
+    alpha: GpuTensor,
+    b_port: Option<GpuTensor>,
+}
+
+impl GpuPortHamiltonianBlock {
+    /// Upload all parameters of a CPU [`PortHamiltonianBlock`] once into FP32 Metal buffers.
+    pub fn from_block(block: &PortHamiltonianBlock) -> Self {
+        let cfg = block.config.clone();
+        let d = cfg.d_model;
+        let rs = cfg.skew_rank;
+        let rd = cfg.diss_rank;
+        let pm = cfg.port_dim;
+        let h_diag_cpu = block.h_diag();
+        Self {
+            u_j: upload_f32_tensor(vec![d, rs], &block.u_j),
+            v_j: upload_f32_tensor(vec![d, rs], &block.v_j),
+            l_r: upload_f32_tensor(vec![d, rd], &block.l_r),
+            h_raw: upload_f32_tensor(vec![d], &block.h_raw),
+            h_diag: upload_f32_tensor(vec![d], &h_diag_cpu),
+            alpha: upload_f32_tensor(vec![d], &block.alpha),
+            b_port: if pm > 0 {
+                Some(upload_f32_tensor(vec![d, pm], &block.b_port))
+            } else {
+                None
+            },
+            config: cfg,
+        }
+    }
+
+    /// Execute all RK2 midpoint substeps entirely on Metal GPU, returning an FP32 `[batch, d_model]` tensor.
+    pub fn forward_gpu(
+        &self,
+        x: &GpuTensor,
+        u: Option<&GpuTensor>,
+        batch: usize,
+    ) -> GpuTensor {
+        let d = self.config.d_model;
+        let rs = self.config.skew_rank;
+        let rd = self.config.diss_rank;
+        let pm = self.config.port_dim;
+        let substeps = self.config.substeps.max(1);
+        if batch == 0 || d == 0 {
+            return GpuTensor::new_f32(vec![batch, d]);
+        }
+
+        if d <= 1024 && batch <= 256 {
+            let h_step = self.config.dt / (substeps as f32);
+            let uj_opt = (rs > 0).then_some(&self.u_j);
+            let vj_opt = (rs > 0).then_some(&self.v_j);
+            let lr_opt = (rd > 0).then_some(&self.l_r);
+            let u_opt = if pm > 0 { u } else { None };
+            let mut curr = port_hamiltonian_step_f32_metal(
+                x,
+                uj_opt,
+                vj_opt,
+                lr_opt,
+                &self.h_diag,
+                Some(&self.alpha),
+                self.b_port.as_ref(),
+                u_opt,
+                batch,
+                d,
+                rs,
+                rd,
+                pm,
+                h_step,
+            );
+            for _ in 1..substeps {
+                curr = port_hamiltonian_step_f32_metal(
+                    &curr,
+                    uj_opt,
+                    vj_opt,
+                    lr_opt,
+                    &self.h_diag,
+                    Some(&self.alpha),
+                    self.b_port.as_ref(),
+                    u_opt,
+                    batch,
+                    d,
+                    rs,
+                    rd,
+                    pm,
+                    h_step,
+                );
+            }
+            curr
+        } else {
+            let u_opt = if pm > 0 { u } else { None };
+            let (out, _cache) = port_hamiltonian_rk2_fwd_f32_gpu(
+                x,
+                &self.u_j,
+                &self.v_j,
+                &self.l_r,
+                &self.h_raw,
+                &self.alpha,
+                self.b_port.as_ref(),
+                u_opt,
+                batch,
+                d,
+                rs,
+                rd,
+                pm,
+                self.config.dt,
+                substeps,
+            );
+            out
+        }
+    }
+
+    /// Host convenience wrapper: upload `x` (and optional `u`), run on Metal GPU inside one batch,
+    /// and download `[batch, d_model]`.
+    pub fn forward_batch(&self, x: &[f32], u: Option<&[f32]>, batch: usize) -> Vec<f32> {
+        let d = self.config.d_model;
+        let pm = self.config.port_dim;
+        assert_eq!(x.len(), batch * d, "x length must equal batch * d_model");
+        if batch == 0 || d == 0 {
+            return Vec::new();
+        }
+        let _batch = begin_batch();
+        let gx = upload_f32_tensor(vec![batch, d], x);
+        let gu = if pm > 0 {
+            u.map(|s| {
+                assert_eq!(s.len(), batch * pm, "u length must equal batch * port_dim");
+                upload_f32_tensor(vec![batch, pm], s)
+            })
+        } else {
+            None
+        };
+        self.forward_gpu(&gx, gu.as_ref(), batch).download_to_f32()
+    }
+}
+
+/// Multi-layer GPU-resident stack of [`GpuPortHamiltonianBlock`]s.
+pub struct GpuPortHamiltonianStack {
+    pub blocks: Vec<GpuPortHamiltonianBlock>,
+}
+
+impl GpuPortHamiltonianStack {
+    /// Upload an entire CPU [`PortHamiltonianStack`] to Metal GPU buffers.
+    pub fn from_stack(stack: &PortHamiltonianStack) -> Self {
+        Self {
+            blocks: stack
+                .blocks
+                .iter()
+                .map(GpuPortHamiltonianBlock::from_block)
+                .collect(),
+        }
+    }
+
+    /// Execute all blocks sequentially on GPU with zero CPU↔GPU readbacks.
+    pub fn forward_gpu(
+        &self,
+        x: &GpuTensor,
+        u: Option<&GpuTensor>,
+        batch: usize,
+    ) -> GpuTensor {
+        assert!(!self.blocks.is_empty(), "GpuPortHamiltonianStack is empty");
+        let mut curr = self.blocks[0].forward_gpu(x, u, batch);
+        for blk in &self.blocks[1..] {
+            curr = blk.forward_gpu(&curr, u, batch);
+        }
+        curr
+    }
+
+    /// Host convenience wrapper running all blocks inside a single Metal command buffer batch.
+    pub fn forward_batch(&self, x: &[f32], u: Option<&[f32]>, batch: usize) -> Vec<f32> {
+        assert!(!self.blocks.is_empty(), "GpuPortHamiltonianStack is empty");
+        let d = self.blocks[0].config.d_model;
+        let pm = self.blocks[0].config.port_dim;
+        assert_eq!(x.len(), batch * d, "x length must equal batch * d_model");
+        if batch == 0 || d == 0 {
+            return Vec::new();
+        }
+        let _batch = begin_batch();
+        let gx = upload_f32_tensor(vec![batch, d], x);
+        let gu = if pm > 0 {
+            u.map(|s| {
+                assert_eq!(s.len(), batch * pm, "u length must equal batch * port_dim");
+                upload_f32_tensor(vec![batch, pm], s)
+            })
+        } else {
+            None
+        };
+        self.forward_gpu(&gx, gu.as_ref(), batch).download_to_f32()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,6 +1398,66 @@ mod tests {
             assert!(
                 cos_i > 0.99 && err < 1e-1,
                 "Symplectic+Tropical+WY decode step {step}: cos={cos_i:.6}, max_err={err:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_gpu_port_hamiltonian_stack_matches_cpu() {
+        let mut state: u64 = 0x5048_6770_7531_u64;
+        let mut next_f32 = || -> f32 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        let cases = [
+            // (batch, d_model, skew_rank, diss_rank, port_dim, substeps, layers)
+            (16usize, 128usize, 8usize, 8usize, 0usize, 3usize, 2usize),
+            (24, 256, 12, 10, 16, 2, 2),
+            // Large batch (> 256) exercises hardware-MMA SGEMM RK2 forward path
+            (300, 128, 16, 12, 8, 2, 2),
+        ];
+
+        for &(batch, d, rs, rd, pm, substeps, layers) in &cases {
+            let cfg = PortHamiltonianConfig {
+                d_model: d,
+                skew_rank: rs,
+                diss_rank: rd,
+                port_dim: pm,
+                dt: 0.15,
+                substeps,
+            };
+            let cpu_stack = PortHamiltonianStack::new(layers, cfg, 4242 + d as u64).unwrap();
+            let gpu_stack = GpuPortHamiltonianStack::from_stack(&cpu_stack);
+
+            let x: Vec<f32> = (0..batch * d)
+                .map(|_| next_f32() * 2.0 - 1.0)
+                .collect();
+            let u: Option<Vec<f32>> = if pm > 0 {
+                Some(
+                    (0..batch * pm)
+                        .map(|_| next_f32() * 1.4 - 0.7)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+            let (cpu_out, _) = cpu_stack.forward_batch(&x, u.as_deref(), batch);
+            let gpu_out = gpu_stack.forward_batch(&x, u.as_deref(), batch);
+            assert_eq!(cpu_out.len(), gpu_out.len());
+            let cos = cosine_sim(&cpu_out, &gpu_out);
+            let max_err = cpu_out
+                .iter()
+                .zip(&gpu_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                cos > 0.99999 && max_err < 1e-4,
+                "GpuPortHamiltonianStack(B={batch}, D={d}, pm={pm}) mismatch: cos={cos:.7}, max_err={max_err:.3e}"
             );
         }
     }

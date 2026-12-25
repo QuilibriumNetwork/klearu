@@ -1,5 +1,6 @@
 import type { ChatMessage } from '../protocol/types';
 import { stripThinkBlocks } from '../protocol/thinkFilter';
+import MarkdownContent from './MarkdownContent';
 
 interface Props {
   message: ChatMessage;
@@ -16,15 +17,19 @@ export default function MessageBubble({ message, showThinking }: Props) {
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'} mb-4`}>
       <div
-        className={`max-w-[80%] rounded-2xl px-4 py-3 ${
+        className={`max-w-[80%] min-w-0 rounded-2xl px-4 py-3 ${
           isUser
             ? 'bg-blue-600 text-white'
             : 'bg-gray-700 text-gray-100'
         }`}
       >
-        <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-          {content}
-        </p>
+        {isUser ? (
+          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+            {content}
+          </p>
+        ) : (
+          <MarkdownContent text={content} />
+        )}
       </div>
     </div>
   );

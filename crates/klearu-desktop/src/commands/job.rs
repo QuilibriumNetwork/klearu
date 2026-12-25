@@ -9,8 +9,12 @@ use serde::Deserialize;
 use tauri::State;
 use tokio::process::Command;
 
-use crate::engine::jobs::{parse_distill, parse_img_train, tail_log};
-pub use crate::engine::jobs::{ImgTrainArgs, TrainImageArgs};
+use crate::engine::jobs::{
+    parse_audio_synth, parse_distill, parse_flow_train, parse_img_train, parse_jepa_train, tail_log,
+};
+pub use crate::engine::jobs::{
+    ImgTrainArgs, SynthAudioArgs, TrainFlowArgs, TrainImageArgs, TrainJepaArgs,
+};
 use std::sync::Arc;
 use crate::error::{DesktopError, Result};
 use crate::memory::JobRow;
@@ -86,6 +90,154 @@ pub async fn job_train_image(
     spawn_train_image(&workspace, args).await
 }
 
+// ---- launch: flow_train ---------------------------------------------------
+
+/// Shared implementation of `job_train_flow` used by both Tauri IPC and the
+/// embedded LAN server.
+pub async fn spawn_train_flow(workspace: &Workspace, args: TrainFlowArgs) -> Result<i64> {
+    workspace.require_not_incognito("flow training (writes checkpoint + logs to disk)")?;
+    let has_dataset = args
+        .dataset
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_synth = args.synthetic.is_some_and(|n| n > 0);
+    if !has_dataset && !has_synth {
+        return Err(DesktopError::bad_input(
+            "flow_train requires either `dataset` or `synthetic` > 0",
+        ));
+    }
+    let binary = resolve_binary(args.binary_path.as_deref(), "flow_train", "KLEARU_FLOW_TRAIN")?;
+    let cmd = args.build_command(&binary);
+
+    let memory = workspace.memory.clone();
+    let data_dir = workspace.data_dir();
+    let label = args
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let mf = if args.meanflow == Some(true) {
+                " · MeanFlow"
+            } else {
+                ""
+            };
+            format!("flow_train · {} steps{mf}", args.steps)
+        });
+    workspace
+        .jobs
+        .spawn(memory, data_dir, "train_flow", &label, cmd, parse_flow_train)
+        .await
+}
+
+#[tauri::command]
+pub async fn job_train_flow(
+    workspace: State<'_, Arc<Workspace>>,
+    args: TrainFlowArgs,
+) -> Result<i64> {
+    spawn_train_flow(&workspace, args).await
+}
+
+// ---- launch: jepa_train ---------------------------------------------------
+
+/// Shared implementation of `job_train_jepa` used by both Tauri IPC and the
+/// embedded LAN server.
+pub async fn spawn_train_jepa(workspace: &Workspace, args: TrainJepaArgs) -> Result<i64> {
+    workspace.require_not_incognito("JEPA world-model training (writes logs to disk)")?;
+    let binary = resolve_binary(args.binary_path.as_deref(), "jepa_train", "KLEARU_JEPA_TRAIN")?;
+    let cmd = args.build_command(&binary);
+
+    let memory = workspace.memory.clone();
+    let data_dir = workspace.data_dir();
+    let label = args
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "jepa_train · d={} · {} steps",
+                args.jepa_dim.unwrap_or(64),
+                args.jepa_steps.unwrap_or(200)
+            )
+        });
+    workspace
+        .jobs
+        .spawn(memory, data_dir, "train_jepa", &label, cmd, parse_jepa_train)
+        .await
+}
+
+#[tauri::command]
+pub async fn job_train_jepa(
+    workspace: State<'_, Arc<Workspace>>,
+    args: TrainJepaArgs,
+) -> Result<i64> {
+    spawn_train_jepa(&workspace, args).await
+}
+
+// ---- launch: audio_synth --------------------------------------------------
+
+/// Shared implementation of `job_synth_audio` used by both Tauri IPC and the
+/// embedded LAN server.
+pub async fn spawn_synth_audio(workspace: &Workspace, args: SynthAudioArgs) -> Result<i64> {
+    workspace.require_not_incognito("Audio MeanFlow WAV synthesis (writes WAV + logs to disk)")?;
+    if args.prompt.trim().is_empty() {
+        return Err(DesktopError::bad_input("audio_synth requires a non-empty prompt"));
+    }
+    let binary = resolve_binary(
+        args.binary_path.as_deref(),
+        "audio_synth",
+        "KLEARU_AUDIO_SYNTH",
+    )?;
+
+    let data_dir = workspace.data_dir();
+    let resolved_out = match args.out.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p.to_string(),
+        None => {
+            let audio_dir = data_dir.join("audio");
+            std::fs::create_dir_all(&audio_dir)
+                .map_err(|e| DesktopError::Io(format!("create {}: {e}", audio_dir.display())))?;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            audio_dir
+                .join(format!("synth_{ts}.wav"))
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+    let cmd = args.build_command(&binary, Some(&resolved_out));
+
+    let memory = workspace.memory.clone();
+    let label = args
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let nfe = args.steps.unwrap_or(2);
+            let mode = args.mode.as_deref().unwrap_or("mel-agl");
+            format!("audio_synth · {nfe}-NFE ({mode})")
+        });
+    workspace
+        .jobs
+        .spawn(memory, data_dir, "synth_audio", &label, cmd, parse_audio_synth)
+        .await
+}
+
+#[tauri::command]
+pub async fn job_synth_audio(
+    workspace: State<'_, Arc<Workspace>>,
+    args: SynthAudioArgs,
+) -> Result<i64> {
+    spawn_synth_audio(&workspace, args).await
+}
+
 // ---- launch: distill (Python subprocess) ----------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -155,7 +307,7 @@ pub async fn job_distill(
 
 // ---- helpers ---------------------------------------------------------------
 
-fn resolve_binary(
+pub(crate) fn resolve_binary(
     override_path: Option<&str>,
     bin_name: &str,
     env_var: &str,
@@ -173,11 +325,19 @@ fn resolve_binary(
         if let Some(parent) = exe.parent() {
             let sibling = parent.join(bin_name);
             if sibling.exists() { return Ok(sibling); }
-            for ancestor in parent.ancestors().take(4) {
+            for ancestor in parent.ancestors().take(8) {
                 for profile in ["release", "debug"] {
                     let candidate = ancestor.join("target").join(profile).join(bin_name);
                     if candidate.exists() { return Ok(candidate); }
                 }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            for profile in ["release", "debug"] {
+                let candidate = ancestor.join("target").join(profile).join(bin_name);
+                if candidate.exists() { return Ok(candidate); }
             }
         }
     }
@@ -189,7 +349,7 @@ fn resolve_binary(
         }
     }
     Err(DesktopError::bad_input(format!(
-        "{bin_name} not found. Set {env_var} or pass `binary_path`."
+        "{bin_name} not found. Build it with `cargo build --release --bin {bin_name}`, set {env_var}, or pass `binary_path`."
     )))
 }
 

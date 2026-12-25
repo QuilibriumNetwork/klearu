@@ -6,6 +6,7 @@
 /// This is used when weights are initialized to 0 instead of 1.
 ///
 /// No bias, no mean subtraction (unlike LayerNorm).
+#[derive(Debug, Clone)]
 pub struct RmsNorm {
     pub weight: Vec<f32>,
     eps: f32,
@@ -16,6 +17,14 @@ impl RmsNorm {
     pub fn new(dim: usize, eps: f32) -> Self {
         Self {
             weight: vec![0.0; dim],
+            eps,
+            one_plus_weight: false,
+        }
+    }
+
+    pub fn new_ones(dim: usize, eps: f32) -> Self {
+        Self {
+            weight: vec![1.0; dim],
             eps,
             one_plus_weight: false,
         }

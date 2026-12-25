@@ -16,21 +16,27 @@
 mod attention;
 
 pub mod backward;
+pub mod brenier;
 pub mod conditioning;
 pub mod checkpoint;
+pub mod deq;
 pub mod distributed;
 pub mod error;
 pub mod exotic_arch;
 pub mod flow;
 #[cfg(feature = "metal")]
 pub mod gpu;
+#[cfg(feature = "metal")]
+pub mod gpu_train;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub mod gpu_cuda_hip;
 pub mod grad;
+pub mod jepa;
 pub mod model;
 pub mod moe;
 pub mod optim;
 pub mod planner;
+pub mod port_hamiltonian;
 pub mod sample;
 pub mod sparse_attention;
 pub mod tokenizer;

@@ -344,8 +344,24 @@ async fn dispatch_command(
             Ok(serde_json::json!({"ok": true}))
         }
         "incognito_status" => {
-            let active = workspace.is_incognito();
-            Ok(serde_json::json!({"active": active}))
+            let status = crate::commands::incognito::incognito_status_for_workspace(workspace);
+            serde_json::to_value(&status)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "incognito_start" => {
+            let status = crate::commands::incognito::start_incognito_workspace(workspace)?;
+            serde_json::to_value(&status)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "incognito_stop" => {
+            let status = crate::commands::incognito::stop_incognito_workspace(workspace)?;
+            serde_json::to_value(&status)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "incognito_reset" => {
+            let status = crate::commands::incognito::reset_incognito_workspace(workspace)?;
+            serde_json::to_value(&status)
+                .map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
         "vision_status" => {
             let s = workspace.vision.lock().status();
@@ -445,13 +461,21 @@ async fn dispatch_command(
             let dir = args.get("modelDir")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| crate::error::DesktopError::bad_input("modelDir required"))?;
-            let cfg = crate::engine::llm::LlmAccelConfig::from_memory(&workspace.memory);
+            let mut cfg = crate::engine::llm::LlmAccelConfig::from_memory(&workspace.memory);
+            if !cfg.co_residency && workspace.diffusion.residents_loaded() {
+                cfg.co_residency = true;
+            }
+            let data_dir = workspace.data_dir();
             let engine = workspace.llm.clone();
             let path = std::path::PathBuf::from(dir);
-            let status = tokio::task::spawn_blocking(move || engine.lock().load_with_config(&path, &cfg))
-                .await
-                .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?
-                .map_err(|e| crate::error::DesktopError::engine(format!("{e}")))?;
+            let status = tokio::task::spawn_blocking(move || {
+                engine
+                    .lock()
+                    .load_with_config_and_data_dir(&path, &cfg, Some(&data_dir))
+            })
+            .await
+            .map_err(|e| crate::error::DesktopError::engine(format!("join: {e}")))?
+            .map_err(|e| crate::error::DesktopError::engine(format!("{e}")))?;
             serde_json::to_value(&status).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
         "llm_unload" => {
@@ -502,7 +526,9 @@ async fn dispatch_command(
             serde_json::to_value(&row).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
         "chat_abort" => {
-            workspace.llm.lock().abort_handle().store(true, std::sync::atomic::Ordering::SeqCst);
+            workspace
+                .llm_abort
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(serde_json::json!(null))
         }
         "job_list" => {
@@ -544,6 +570,27 @@ async fn dispatch_command(
             let id = crate::commands::job::spawn_train_image(workspace, train_args).await?;
             serde_json::to_value(&id).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
         }
+        "job_train_flow" => {
+            let flow_args: crate::engine::jobs::TrainFlowArgs =
+                serde_json::from_value(args.get("args").cloned().unwrap_or(args))
+                    .map_err(|e| crate::error::DesktopError::bad_input(format!("parse: {e}")))?;
+            let id = crate::commands::job::spawn_train_flow(workspace, flow_args).await?;
+            serde_json::to_value(&id).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "job_train_jepa" => {
+            let jepa_args: crate::engine::jobs::TrainJepaArgs =
+                serde_json::from_value(args.get("args").cloned().unwrap_or(args))
+                    .map_err(|e| crate::error::DesktopError::bad_input(format!("parse: {e}")))?;
+            let id = crate::commands::job::spawn_train_jepa(workspace, jepa_args).await?;
+            serde_json::to_value(&id).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
+        "job_synth_audio" => {
+            let synth_args: crate::engine::jobs::SynthAudioArgs =
+                serde_json::from_value(args.get("args").cloned().unwrap_or(args))
+                    .map_err(|e| crate::error::DesktopError::bad_input(format!("parse: {e}")))?;
+            let id = crate::commands::job::spawn_synth_audio(workspace, synth_args).await?;
+            serde_json::to_value(&id).map_err(|e| crate::error::DesktopError::Other(e.to_string()))
+        }
         other => Err(crate::error::DesktopError::bad_input(format!(
             "LAN invoke: unknown command `{other}` (streaming commands use /api/stream)"
         ))),
@@ -571,10 +618,29 @@ async fn dispatch_stream_command(
             )?;
 
             let memories = workspace.memory.list_memories(None).unwrap_or_default();
-            let tools = crate::tools::registry();
-            let system = crate::intent::build_system_prompt(
-                &tools, &memories, chat_args.system_prompt.as_deref(),
-            );
+            let is_ds41 = workspace.llm.lock().is_deepseek_v41();
+            let full_tool_prompt = workspace
+                .memory
+                .settings_get("llm.full_tool_prompt")
+                .ok()
+                .flatten()
+                .is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                });
+            let system = if is_ds41 && !full_tool_prompt {
+                crate::intent::build_slim_system_prompt(
+                    &memories,
+                    chat_args.system_prompt.as_deref(),
+                )
+            } else {
+                let tools = crate::tools::registry();
+                crate::intent::build_system_prompt(
+                    &tools, &memories, chat_args.system_prompt.as_deref(),
+                )
+            };
             let history = workspace.memory.conversation_messages(chat_args.conversation_id)?;
             let mut wire: Vec<crate::engine::llm::WireMessage> = Vec::with_capacity(history.len() + 1);
             wire.push(crate::engine::llm::WireMessage {
@@ -591,10 +657,36 @@ async fn dispatch_stream_command(
                     content: m.content.clone(),
                 });
             }
-            let sampler = chat_args.sampler.unwrap_or(crate::engine::llm::LlmSamplerInput {
-                temperature: Some(0.7), top_k: Some(40), top_p: Some(0.95),
-                repetition_penalty: Some(1.05), max_new_tokens: Some(512), seed: None,
+            let mut sampler = chat_args.sampler.unwrap_or(crate::engine::llm::LlmSamplerInput {
+                temperature: None, top_k: Some(40), top_p: Some(0.95),
+                repetition_penalty: Some(1.05), max_new_tokens: None, seed: None,
+                enable_thinking: None,
             });
+            if sampler.temperature.is_none() {
+                let temp_val = workspace
+                    .memory
+                    .settings_get("llm.temperature")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.7);
+                sampler.temperature = Some(temp_val);
+            }
+            if sampler.enable_thinking.is_none() {
+                let thinking_enabled = workspace
+                    .memory
+                    .settings_get("llm.enable_thinking")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| {
+                        matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    });
+                sampler.enable_thinking = Some(thinking_enabled);
+            }
             let hidden_size = workspace.llm.lock().hidden_size().unwrap_or(0);
             let (steering_vec, alpha) = if hidden_size > 0 {
                 match workspace.memory.user_vector_load("default", hidden_size) {
@@ -777,6 +869,7 @@ async fn dispatch_stream_command(
                 cond_bias: None,
                 width: req.width,
                 height: req.height,
+                wavelet_smooth: req.wavelet_smooth.clone(),
                 ..Default::default()
             };
             let result = engine.generate_in_process(in_proc, etx).await?;
@@ -830,6 +923,10 @@ async fn dispatch_stream_command(
             let strength = inner.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
             let width = inner.get("width").and_then(|v| v.as_u64()).map(|v| v as usize);
             let height = inner.get("height").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let wavelet_smooth = inner
+                .get("wavelet_smooth")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let seed = inner.get("seed").and_then(|v| v.as_u64()).unwrap_or_else(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -898,6 +995,7 @@ async fn dispatch_stream_command(
                 cond_bias: None,
                 width,
                 height,
+                wavelet_smooth,
                 ..Default::default()
             };
             let result = engine.generate_in_process(in_proc, etx).await?;

@@ -23,7 +23,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use metal::{Buffer, CommandQueue, CompileOptions, ComputePipelineState, Device, Library};
+pub use metal::Buffer;
+use metal::{CommandQueue, CompileOptions, ComputePipelineState, Device, Library};
 use objc2::msg_send;
 use objc2::runtime::{AnyClass, AnyObject};
 
@@ -8213,6 +8214,4529 @@ kernel void fmm_far_accumulate_bf16(
         l_acc[dst_row] = l_new;
     }
 }
+
+// ============================================================================
+// 8. Systems A–L Exotic Math GPU Kernels (Exact Parity with CUDA & AMD HIP)
+// ============================================================================
+
+inline float al_tg_reduce_sum(float v, threadgroup float* partial, uint lane, uint sg, uint tpg) {
+    float res = tg_reduce_sum(v, partial, lane, sg, tpg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+inline float al_tg_reduce_max(float v, threadgroup float* partial, uint lane, uint sg, uint tpg) {
+    float res = tg_reduce_max(v, partial, lane, sg, tpg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+// 8.1 SIGReg Epps-Pulley Empirical Characteristic Function Loss & Gradient
+kernel void sigreg_epps_pulley_f32(
+    const device float* proj         [[buffer(0)]],
+    const device float* t_nodes      [[buffer(1)]],
+    const device float* w_nodes      [[buffer(2)]],
+    device float*       slice_losses [[buffer(3)]],
+    device float*       grad_proj    [[buffer(4)]],
+    constant uint&      B            [[buffer(5)]],
+    constant uint&      M            [[buffer(6)]],
+    constant uint&      Q            [[buffer(7)]],
+    constant float&     grad_scale   [[buffer(8)]],
+    constant uint&      write_grad   [[buffer(9)]],
+    uint m    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (m >= M) return;
+    if (B == 0u || Q == 0u) {
+        if (tid == 0u) slice_losses[m] = 0.0f;
+        return;
+    }
+
+    threadgroup float partial[32];
+    threadgroup float sh_t[64];
+    threadgroup float sh_dc[64];
+    threadgroup float sh_ds[64];
+
+    const float inv_B = 1.0f / float(B);
+    float loss_m = 0.0f;
+
+    for (uint q0 = 0u; q0 < Q; q0 += 64u) {
+        const uint tile_len = min(64u, Q - q0);
+
+        for (uint ql = 0u; ql < tile_len; ++ql) {
+            const float tq = t_nodes[q0 + ql];
+            const float wq = w_nodes[q0 + ql];
+
+            float lc = 0.0f;
+            float ls = 0.0f;
+            for (uint b = tid; b < B; b += tpg) {
+                const float arg = tq * proj[ulong(b) * ulong(M) + m];
+                lc += cos(arg);
+                ls += sin(arg);
+            }
+
+            const float c_mean = al_tg_reduce_sum(lc, partial, lane, sg, tpg) * inv_B;
+            const float s_mean = al_tg_reduce_sum(ls, partial, lane, sg, tpg) * inv_B;
+
+            if (tid == 0u) {
+                const float phi0 = exp(-0.5f * tq * tq);
+                const float dc = c_mean - phi0;
+                const float ds = s_mean;
+                loss_m += wq * (dc * dc + ds * ds);
+                const float coeff = (2.0f * inv_B) * grad_scale * wq * tq;
+                sh_t[ql]  = tq;
+                sh_dc[ql] = dc * coeff;
+                sh_ds[ql] = ds * coeff;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (write_grad != 0u) {
+            for (uint b = tid; b < B; b += tpg) {
+                const ulong idx = ulong(b) * ulong(M) + m;
+                const float p = proj[idx];
+                float g = (q0 == 0u) ? 0.0f : grad_proj[idx];
+                for (uint ql = 0u; ql < tile_len; ++ql) {
+                    const float arg = sh_t[ql] * p;
+                    g += sh_ds[ql] * cos(arg) - sh_dc[ql] * sin(arg);
+                }
+                grad_proj[idx] = g;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        slice_losses[m] = loss_m;
+    }
+}
+
+// 8.2 Stabilized Log-Domain Sinkhorn-Knopp Row / Column Dual Update
+kernel void log_sinkhorn_row_f32(
+    const device float* C            [[buffer(0)]],
+    const device float* dual_in      [[buffer(1)]],
+    const device float* log_marginal [[buffer(2)]],
+    device float*       dual_out     [[buffer(3)]],
+    constant uint&      N            [[buffer(4)]],
+    constant uint&      M            [[buffer(5)]],
+    constant float&     eps          [[buffer(6)]],
+    constant uint&      flags        [[buffer(7)]], // bit0=transpose, bit1=has_marginal
+    uint idx  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint transpose    = flags & 1u;
+    const uint has_marginal = (flags >> 1u) & 1u;
+    const uint outer = (transpose != 0u) ? M : N;
+    const uint inner = (transpose != 0u) ? N : M;
+    if (idx >= outer || inner == 0u) return;
+
+    const float inv_eps = 1.0f / eps;
+    threadgroup float partial[32];
+
+    float lmax = -INFINITY;
+    for (uint k = tid; k < inner; k += tpg) {
+        const ulong c_idx = (transpose != 0u)
+            ? (ulong(k) * ulong(M) + ulong(idx))
+            : (ulong(idx) * ulong(M) + ulong(k));
+        const float val = (-C[c_idx] + dual_in[k]) * inv_eps;
+        lmax = fmax(lmax, val);
+    }
+    float row_max = al_tg_reduce_max(lmax, partial, lane, sg, tpg);
+    if (!isfinite(row_max)) row_max = 0.0f;
+
+    float lsum = 0.0f;
+    for (uint k = tid; k < inner; k += tpg) {
+        const ulong c_idx = (transpose != 0u)
+            ? (ulong(k) * ulong(M) + ulong(idx))
+            : (ulong(idx) * ulong(M) + ulong(k));
+        const float val  = (-C[c_idx] + dual_in[k]) * inv_eps;
+        const float diff = val - row_max;
+        lsum += isfinite(diff) ? exp(diff) : 0.0f;
+    }
+    const float total = al_tg_reduce_sum(lsum, partial, lane, sg, tpg);
+
+    if (tid == 0u) {
+        const float lse  = row_max + log(fmax(total, 1e-38f));
+        const float marg = (has_marginal != 0u) ? log_marginal[idx] : 0.0f;
+        dual_out[idx] = eps * (marg - lse);
+    }
+}
+
+// 8.3 Exact 16-Component Cl(3, 0, 1) PGA Motor Sandwich Product (y = M x ~M)
+// Canonical grade-ordered basis matching `klearu_accel::pga::BASIS_MASKS`.
+constant uint PGA_BASIS_MASKS[16] = {
+    0u, 1u, 2u, 4u, 8u, 3u, 5u, 9u, 6u, 10u, 12u, 7u, 11u, 13u, 14u, 15u
+};
+
+inline float pga_blade_sign(uint a, uint b) {
+    uint flips = 0u;
+    if ((b & 1u) != 0u) flips += popcount(a >> 1u);
+    if ((b & 2u) != 0u) flips += popcount(a >> 2u);
+    if ((b & 4u) != 0u) flips += popcount(a >> 3u);
+    return ((flips & 1u) != 0u) ? -1.0f : 1.0f;
+}
+
+inline void pga_gp_cl301(thread const float a[16], thread const float b[16], thread float c[16]) {
+    #pragma unroll
+    for (uint k = 0u; k < 16u; ++k) {
+        c[k] = 0.0f;
+    }
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        const float ai = a[i];
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            if (((i & j) & 1u) != 0u) continue;
+            const uint k = i ^ j;
+            c[k] = fma(pga_blade_sign(i, j) * ai, b[j], c[k]);
+        }
+    }
+}
+
+kernel void pga_sandwich_f32(
+    const device float* motors          [[buffer(0)]],
+    const device float* x               [[buffer(1)]],
+    device float*       out             [[buffer(2)]],
+    constant uint&      batch           [[buffer(3)]],
+    constant uint&      broadcast_motor [[buffer(4)]],
+    uint item [[thread_position_in_grid]]
+) {
+    if (item >= batch) return;
+
+    const ulong m_off = (broadcast_motor != 0u) ? 0ul : (ulong(item) * 16ul);
+    const ulong x_off = ulong(item) * 16ul;
+
+    float m[16];
+    float mrev[16];
+    float xv[16];
+    float tmp[16];
+    float yv[16];
+
+    #pragma unroll
+    for (uint s = 0u; s < 16u; ++s) {
+        const uint mask  = PGA_BASIS_MASKS[s];
+        const float mk   = motors[m_off + s];
+        const uint grade = popcount(mask);
+        m[mask]    = mk;
+        mrev[mask] = (((grade >> 1u) & 1u) != 0u) ? -mk : mk;
+        xv[mask]   = x[x_off + s];
+    }
+
+    pga_gp_cl301(m, xv, tmp);
+    pga_gp_cl301(tmp, mrev, yv);
+
+    #pragma unroll
+    for (uint s = 0u; s < 16u; ++s) {
+        out[x_off + s] = yv[PGA_BASIS_MASKS[s]];
+    }
+}
+
+// 8.4 Banded Non-Normal Real-Schur 2x2 Oscillatory + Upper-Triangular SSM Scan
+kernel void schur_ssm_scan_f32(
+    const device float* x         [[buffer(0)]],
+    const device float* diag_a    [[buffer(1)]],
+    const device float* diag_b    [[buffer(2)]],
+    const device float* upper     [[buffer(3)]],
+    const device float* h_init    [[buffer(4)]],
+    device float*       out       [[buffer(5)]],
+    constant uint&      batch     [[buffer(6)]],
+    constant uint&      seq       [[buffer(7)]],
+    constant uint&      dim       [[buffer(8)]],
+    constant uint&      bandwidth [[buffer(9)]],
+    constant uint&      has_init  [[buffer(10)]],
+    uint b   [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (b >= batch || seq == 0u || dim == 0u) return;
+
+    const bool use_upper = (bandwidth > 0u);
+    const bool use_init  = (has_init != 0u);
+    threadgroup float sh_h[2048];
+
+    if (dim <= 2048u && tpg == 256u) {
+        const ulong init_off = ulong(b) * ulong(dim);
+        for (uint i = tid; i < dim; i += 256u) {
+            sh_h[i] = use_init ? h_init[init_off + i] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint t = 0u; t < seq; ++t) {
+            const ulong step_off = (ulong(b) * ulong(seq) + ulong(t)) * ulong(dim);
+            float next_vals[8];
+
+            #pragma unroll
+            for (uint slot = 0u; slot < 8u; ++slot) {
+                const uint i = tid + slot * 256u;
+                if (i < dim) {
+                    const uint p = i >> 1u;
+                    const float ap = diag_a[p];
+                    const float bp = diag_b[p];
+                    float acc;
+                    if ((i & 1u) == 0u) {
+                        acc = ap * sh_h[i];
+                        if (i + 1u < dim) {
+                            acc = fma(-bp, sh_h[i + 1u], acc);
+                        }
+                    } else {
+                        acc = fma(bp, sh_h[i - 1u], ap * sh_h[i]);
+                    }
+                    if (use_upper) {
+                        const uint k_lim = min(bandwidth, dim - 1u - i);
+                        const ulong u_row = ulong(i) * ulong(bandwidth);
+                        for (uint k = 0u; k < k_lim; ++k) {
+                            acc = fma(upper[u_row + k], sh_h[i + 1u + k], acc);
+                        }
+                    }
+                    next_vals[slot] = acc + x[step_off + i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint slot = 0u; slot < 8u; ++slot) {
+                const uint i = tid + slot * 256u;
+                if (i < dim) {
+                    const float v = next_vals[slot];
+                    sh_h[i] = v;
+                    out[step_off + i] = v;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
+
+    // Arbitrary-dim fallback reading h_{t-1} directly from h_init / previous out slice.
+    for (uint t = 0u; t < seq; ++t) {
+        const ulong cur_off = (ulong(b) * ulong(seq) + ulong(t)) * ulong(dim);
+        const bool have_prev = (t > 0u) || use_init;
+        const ulong prev_off = (t == 0u)
+            ? (ulong(b) * ulong(dim))
+            : ((ulong(b) * ulong(seq) + ulong(t - 1u)) * ulong(dim));
+
+        for (uint i = tid; i < dim; i += tpg) {
+            float acc = 0.0f;
+            if (have_prev) {
+                const device float* h_prev = (t == 0u) ? (h_init + prev_off) : (out + prev_off);
+                const uint p = i >> 1u;
+                const float ap = diag_a[p];
+                const float bp = diag_b[p];
+                if ((i & 1u) == 0u) {
+                    acc = ap * h_prev[i];
+                    if (i + 1u < dim) {
+                        acc = fma(-bp, h_prev[i + 1u], acc);
+                    }
+                } else {
+                    acc = fma(bp, h_prev[i - 1u], ap * h_prev[i]);
+                }
+                if (use_upper) {
+                    const uint k_lim = min(bandwidth, dim - 1u - i);
+                    const ulong u_row = ulong(i) * ulong(bandwidth);
+                    for (uint k = 0u; k < k_lim; ++k) {
+                        acc = fma(upper[u_row + k], h_prev[i + 1u + k], acc);
+                    }
+                }
+            }
+            out[cur_off + i] = acc + x[cur_off + i];
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
+// 8.5 Fused Multi-Term Zolotarev Partial-Fraction Accumulation
+kernel void zolotarev_axpy_combine_f32(
+    const device float* Z_stack   [[buffer(0)]],
+    const device float* coeffs    [[buffer(1)]],
+    device float*       Y         [[buffer(2)]],
+    constant float&     scale_M   [[buffer(3)]],
+    constant uint&      num_terms [[buffer(4)]],
+    constant uint&      num_elems [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    threadgroup float sh_a[64];
+    const bool cached = (num_terms <= 64u);
+    if (cached) {
+        if (tid < num_terms) {
+            sh_a[tid] = coeffs[tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint idx = tgid * tpg + tid;
+    if (idx >= num_elems) return;
+
+    float acc = 0.0f;
+    const ulong stride = ulong(num_elems);
+    if (cached) {
+        for (uint j = 0u; j < num_terms; ++j) {
+            acc = fma(sh_a[j], Z_stack[ulong(j) * stride + idx], acc);
+        }
+    } else {
+        for (uint j = 0u; j < num_terms; ++j) {
+            acc = fma(coeffs[j], Z_stack[ulong(j) * stride + idx], acc);
+        }
+    }
+    Y[idx] = scale_M * acc;
+}
+
+// 8.6 Fused Multi-Snapshot AAA / Loewner / TaylorSeer Barycentric Combine (BF16)
+kernel void aaa_barycentric_combine_bf16(
+    const device bfloat* H_stack   [[buffer(0)]],
+    const device float*  weights   [[buffer(1)]],
+    device bfloat*       Y         [[buffer(2)]],
+    constant uint&       num_snaps [[buffer(3)]],
+    constant uint&       num_elems [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    threadgroup float sh_w[64];
+    const bool cached = (num_snaps <= 64u);
+    if (cached) {
+        if (tid < num_snaps) {
+            sh_w[tid] = weights[tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint idx = tgid * tpg + tid;
+    if (idx >= num_elems) return;
+
+    float acc = 0.0f;
+    const ulong stride = ulong(num_elems);
+    if (cached) {
+        for (uint k = 0u; k < num_snaps; ++k) {
+            acc = fma(sh_w[k], float(H_stack[ulong(k) * stride + idx]), acc);
+        }
+    } else {
+        for (uint k = 0u; k < num_snaps; ++k) {
+            acc = fma(weights[k], float(H_stack[ulong(k) * stride + idx]), acc);
+        }
+    }
+    Y[idx] = bfloat(acc);
+}
+
+// ============================================================================
+// 9. Systems M–V & W–AF Exotic Math GPU Kernels (12 Kernels, Exact 1-to-1
+//    Parity with CUDA `mv_kernels.cu` / `waf_kernels.cu` & HIP)
+// ============================================================================
+
+inline float mv_log1p(float x) {
+    if (x < 1e-4f) {
+        return x * (1.0f - x * (0.5f - x * (1.0f / 3.0f)));
+    }
+    return log(1.0f + x);
+}
+
+inline float mv_acosh(float z) {
+    const float zc = fmax(z, 1.0f);
+    const float d  = zc - 1.0f;
+    return mv_log1p(d + sqrt(d * (d + 2.0f)));
+}
+
+inline float mv_grid_inv_sqrt_deg(int y, int x, int H, int W) {
+    const int deg = ((y > 0) ? 1 : 0)
+                  + ((y + 1 < H) ? 1 : 0)
+                  + ((x > 0) ? 1 : 0)
+                  + ((x + 1 < W) ? 1 : 0);
+    return (deg > 0) ? rsqrt(float(deg)) : 0.0f;
+}
+
+inline float waf_sigmoid(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + exp(-x));
+    } else {
+        const float e = exp(x);
+        return e / (1.0f + e);
+    }
+}
+
+inline float waf_softplus(float x) {
+    if (x > 20.0f) {
+        return x;
+    } else if (x < -20.0f) {
+        return exp(x);
+    } else {
+        return fmax(x, 0.0f) + mv_log1p(exp(-fabs(x)));
+    }
+}
+
+inline float waf_signed_pow(float x, float exponent) {
+    const float ax = fabs(x);
+    if (ax == 0.0f) {
+        return 0.0f;
+    }
+    const float mag = pow(ax, exponent);
+    return (x < 0.0f) ? -mag : mag;
+}
+
+inline int waf_wrap_mod(int idx, int n) {
+    int r = idx % n;
+    return (r < 0) ? (r + n) : r;
+}
+
+inline float waf_load_grid_edge(
+    const device float* plane,
+    int H,
+    int W,
+    int y,
+    int x,
+    int periodic
+) {
+    if (periodic != 0) {
+        const int wy = waf_wrap_mod(y, H);
+        const int wx = waf_wrap_mod(x, W);
+        return plane[ulong(wy) * ulong(W) + ulong(wx)];
+    }
+    if (y < 0 || y >= H || x < 0 || x >= W) {
+        return 0.0f;
+    }
+    return plane[ulong(y) * ulong(W) + ulong(x)];
+}
+
+inline float waf_hodge_div(
+    const device float* h_plane,
+    const device float* v_plane,
+    int H,
+    int W,
+    int y,
+    int x,
+    int periodic
+) {
+    const float h_l = waf_load_grid_edge(h_plane, H, W, y, x - 1, periodic);
+    const float h_r = waf_load_grid_edge(h_plane, H, W, y, x, periodic);
+    const float v_u = waf_load_grid_edge(v_plane, H, W, y - 1, x, periodic);
+    const float v_d = waf_load_grid_edge(v_plane, H, W, y, x, periodic);
+    return (h_l - h_r) + (v_u - v_d);
+}
+
+inline float waf_hodge_curl(
+    const device float* h_plane,
+    const device float* v_plane,
+    int H,
+    int W,
+    int y,
+    int x,
+    int periodic
+) {
+    const float h_top = waf_load_grid_edge(h_plane, H, W, y, x, periodic);
+    const float v_rhs = waf_load_grid_edge(v_plane, H, W, y, x + 1, periodic);
+    const float h_bot = waf_load_grid_edge(h_plane, H, W, y + 1, x, periodic);
+    const float v_lhs = waf_load_grid_edge(v_plane, H, W, y, x, periodic);
+    return h_top + v_rhs - h_bot - v_lhs;
+}
+
+// 9.1 Hyperbolic Lorentz Distance Attention & Einstein Midpoint Aggregation
+kernel void lorentz_distance_attn_f32(
+    const device float* Q         [[buffer(0)]],
+    const device float* K         [[buffer(1)]],
+    const device float* V         [[buffer(2)]],
+    device float*       Out       [[buffer(3)]],
+    constant uint&      N         [[buffer(4)]],
+    constant uint&      M         [[buffer(5)]],
+    constant uint&      D_plus_1  [[buffer(6)]],
+    constant float&     curvature [[buffer(7)]],
+    constant float&     beta      [[buffer(8)]],
+    uint qi   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (N == 0u || M == 0u || D_plus_1 <= 1u || qi >= N) return;
+
+    const float c = fmax(curvature, 1e-6f);
+    const float inv_sqrt_c = rsqrt(c);
+
+    threadgroup float partial[32];
+    threadgroup float sh_w[256];
+    threadgroup float sh_q[1024];
+    threadgroup float sh_m0;
+
+    const ulong d_stride = ulong(D_plus_1);
+    const device float* q_row = Q + ulong(qi) * d_stride;
+    device float* out_row = Out + ulong(qi) * d_stride;
+
+    const bool cache_q = (D_plus_1 <= 1024u);
+    if (cache_q) {
+        for (uint d = tid; d < D_plus_1; d += tpg) {
+            sh_q[d] = q_row[d];
+        }
+    }
+    for (uint d = tid; d < D_plus_1; d += tpg) {
+        out_row[d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tile_cap = min(tpg, 256u);
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+
+    for (uint j0 = 0u; j0 < M; j0 += tile_cap) {
+        const uint tile_m = min(tile_cap, M - j0);
+
+        float logit = -INFINITY;
+        if (tid < tile_m) {
+            const device float* k_row = K + ulong(j0 + tid) * d_stride;
+            const float q0 = cache_q ? sh_q[0] : q_row[0];
+            float mink = -q0 * k_row[0];
+            if (cache_q) {
+                for (uint d = 1u; d < D_plus_1; ++d) {
+                    mink = fma(sh_q[d], k_row[d], mink);
+                }
+            } else {
+                for (uint d = 1u; d < D_plus_1; ++d) {
+                    mink = fma(q_row[d], k_row[d], mink);
+                }
+            }
+            const float dist = inv_sqrt_c * mv_acosh(-c * mink);
+            logit = -beta * dist;
+        }
+
+        const float tile_max = al_tg_reduce_max(logit, partial, lane, sg, tpg);
+        float new_max = fmax(running_max, tile_max);
+        if (!isfinite(new_max)) {
+            new_max = 0.0f;
+        }
+        const float rescale = isfinite(running_max) ? exp(running_max - new_max) : 0.0f;
+
+        const float w_unnorm = (tid < tile_m && isfinite(logit))
+            ? exp(logit - new_max)
+            : 0.0f;
+        if (tid < tile_m) {
+            sh_w[tid] = w_unnorm;
+        }
+        const float tile_sum = al_tg_reduce_sum(w_unnorm, partial, lane, sg, tpg);
+        running_sum = running_sum * rescale + tile_sum;
+        running_max = new_max;
+
+        for (uint d = tid; d < D_plus_1; d += tpg) {
+            float acc = out_row[d] * rescale;
+            for (uint jj = 0u; jj < tile_m; ++jj) {
+                acc = fma(sh_w[jj], V[ulong(j0 + jj) * d_stride + ulong(d)], acc);
+            }
+            out_row[d] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_sum = 1.0f / fmax(running_sum, 1e-38f);
+    float local_space_sq = 0.0f;
+    for (uint d = tid; d < D_plus_1; d += tpg) {
+        const float md = out_row[d] * inv_sum;
+        out_row[d] = md;
+        if (d == 0u) {
+            sh_m0 = md;
+        } else {
+            local_space_sq = fma(md, md, local_space_sq);
+        }
+    }
+    const float space_sq = al_tg_reduce_sum(local_space_sq, partial, lane, sg, tpg);
+    const float m0 = sh_m0;
+    const float neg_mink = fmax(m0 * m0 - space_sq, 1e-12f);
+    const float proj_scale = rsqrt(c * neg_mink);
+
+    for (uint d = tid; d < D_plus_1; d += tpg) {
+        out_row[d] *= proj_scale;
+    }
+}
+
+// 9.2 Matrix-Free 2D Normalized Grid Laplacian Chebyshev Wavelet Recurrence Step
+kernel void chebyshev_wavelet_step_2d_f32(
+    const device float* t_prev     [[buffer(0)]],
+    const device float* t_curr     [[buffer(1)]],
+    device float*       t_next     [[buffer(2)]],
+    device float*       accum      [[buffer(3)]],
+    constant float&     coeff_next [[buffer(4)]],
+    constant uint&      C          [[buffer(5)]],
+    constant uint&      H          [[buffer(6)]],
+    constant uint&      W          [[buffer(7)]],
+    constant uint&      flags      [[buffer(8)]], // bit0=is_first_step, bit1=write_accum
+    uint idx [[thread_position_in_grid]]
+) {
+    if (C == 0u || H == 0u || W == 0u) return;
+    const ulong hw = ulong(H) * ulong(W);
+    const ulong total = ulong(C) * hw;
+    const ulong u_idx = ulong(idx);
+    if (u_idx >= total) return;
+
+    const ulong c = u_idx / hw;
+    const ulong rem = u_idx - c * hw;
+    const int y = int(rem / ulong(W));
+    const int x = int(rem - ulong(y) * ulong(W));
+    const int Hi = int(H);
+    const int Wi = int(W);
+    const ulong plane_off = c * hw;
+
+    const float inv_sdeg = mv_grid_inv_sqrt_deg(y, x, Hi, Wi);
+    float lt_val;
+    if (inv_sdeg == 0.0f) {
+        lt_val = -t_curr[u_idx];
+    } else {
+        float nbr_sum = 0.0f;
+        if (y > 0) {
+            nbr_sum = fma(
+                t_curr[plane_off + ulong(y - 1) * ulong(W) + ulong(x)],
+                mv_grid_inv_sqrt_deg(y - 1, x, Hi, Wi),
+                nbr_sum
+            );
+        }
+        if (y + 1 < Hi) {
+            nbr_sum = fma(
+                t_curr[plane_off + ulong(y + 1) * ulong(W) + ulong(x)],
+                mv_grid_inv_sqrt_deg(y + 1, x, Hi, Wi),
+                nbr_sum
+            );
+        }
+        if (x > 0) {
+            nbr_sum = fma(
+                t_curr[plane_off + ulong(y) * ulong(W) + ulong(x - 1)],
+                mv_grid_inv_sqrt_deg(y, x - 1, Hi, Wi),
+                nbr_sum
+            );
+        }
+        if (x + 1 < Wi) {
+            nbr_sum = fma(
+                t_curr[plane_off + ulong(y) * ulong(W) + ulong(x + 1)],
+                mv_grid_inv_sqrt_deg(y, x + 1, Hi, Wi),
+                nbr_sum
+            );
+        }
+        lt_val = -inv_sdeg * nbr_sum;
+    }
+
+    const bool is_first = (flags & 1u) != 0u;
+    const bool write_accum = (flags & 2u) != 0u;
+    const float next_val = is_first ? lt_val : fma(2.0f, lt_val, -t_prev[u_idx]);
+    t_next[u_idx] = next_val;
+    if (write_accum) {
+        accum[u_idx] = fma(coeff_next, next_val, accum[u_idx]);
+    }
+}
+
+// Auxiliary elementwise helpers for zero-readback GPU Chebyshev Wavelet & Training
+kernel void scale_copy_f32(
+    const device float* src   [[buffer(0)]],
+    device float*       dst   [[buffer(1)]],
+    constant float&     scale [[buffer(2)]],
+    constant uint&      n     [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx < n) dst[idx] = scale * src[idx];
+}
+
+kernel void axpy_f32(
+    device float*       dst   [[buffer(0)]],
+    const device float* src   [[buffer(1)]],
+    constant float&     alpha [[buffer(2)]],
+    constant uint&      n     [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx < n) dst[idx] = fma(alpha, src[idx], dst[idx]);
+}
+
+kernel void wavelet_soft_thresh_residual_f32(
+    device float*   x   [[buffer(0)]],
+    constant float& tau [[buffer(1)]],
+    constant uint&  n   [[buffer(2)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    const float orig = x[idx];
+    const float mag = fabs(orig);
+    const float shrunk = (mag <= tau) ? 0.0f : copysign(mag - tau, orig);
+    x[idx] = shrunk - orig;
+}
+
+// 9.3 Batched Tensor-Train Core Contraction
+kernel void tt_core_contract_f32(
+    const device float* X       [[buffer(0)]],
+    const device float* Core    [[buffer(1)]],
+    device float*       Y       [[buffer(2)]],
+    constant uint&      B       [[buffer(3)]],
+    constant uint&      r_left  [[buffer(4)]],
+    constant uint&      n_out   [[buffer(5)]],
+    constant uint&      n_in    [[buffer(6)]],
+    constant uint&      r_right [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (B == 0u || r_left == 0u || n_out == 0u || n_in == 0u || r_right == 0u) return;
+    const ulong out_stride = ulong(n_out) * ulong(r_right);
+    const ulong total = ulong(B) * out_stride;
+    const ulong u_idx = ulong(idx);
+    if (u_idx >= total) return;
+
+    const ulong b = u_idx / out_stride;
+    const ulong rem = u_idx - b * out_stride;
+    const ulong o = rem / ulong(r_right);
+    const ulong rr = rem - o * ulong(r_right);
+
+    const ulong x_b_off = b * ulong(r_left) * ulong(n_in);
+    float acc = 0.0f;
+    for (uint rl = 0u; rl < r_left; ++rl) {
+        const ulong x_row = x_b_off + ulong(rl) * ulong(n_in);
+        const ulong c_base = (ulong(rl) * ulong(n_out) + o) * ulong(n_in);
+        for (uint i = 0u; i < n_in; ++i) {
+            const float xv = X[x_row + ulong(i)];
+            const float cv = Core[(c_base + ulong(i)) * ulong(r_right) + rr];
+            acc = fma(xv, cv, acc);
+        }
+    }
+    Y[u_idx] = acc;
+}
+
+// 9.4 Parallel Associative Depth-2 Chen Path Signature Multiplication
+kernel void signature_chen_combine_f32(
+    const device float* A1    [[buffer(0)]],
+    const device float* A2    [[buffer(1)]],
+    const device float* B1    [[buffer(2)]],
+    const device float* B2    [[buffer(3)]],
+    device float*       C1    [[buffer(4)]],
+    device float*       C2    [[buffer(5)]],
+    constant uint&      count [[buffer(6)]],
+    constant uint&      D     [[buffer(7)]],
+    uint k   [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (count == 0u || D == 0u || k >= count) return;
+    const ulong d_u64 = ulong(D);
+    const ulong dd = d_u64 * d_u64;
+    const ulong off1 = ulong(k) * d_u64;
+    const ulong off2 = ulong(k) * dd;
+
+    for (ulong ij = ulong(tid); ij < dd; ij += ulong(tpg)) {
+        const ulong i = ij / d_u64;
+        const ulong j = ij - i * d_u64;
+        const float a1_i = A1[off1 + i];
+        const float b1_j = B1[off1 + j];
+        C2[off2 + ij] = fma(a1_i, b1_j, A2[off2 + ij] + B2[off2 + ij]);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (ulong i = ulong(tid); i < d_u64; i += ulong(tpg)) {
+        C1[off1 + i] = A1[off1 + i] + B1[off1 + i];
+    }
+}
+
+// 9.5 Fused Low-Rank Port-Hamiltonian Midpoint RK2 Step
+kernel void port_hamiltonian_step_f32(
+    const device float* X        [[buffer(0)]],
+    const device float* U_j      [[buffer(1)]],
+    const device float* V_j      [[buffer(2)]],
+    const device float* L_r      [[buffer(3)]],
+    const device float* h_diag   [[buffer(4)]],
+    const device float* alpha_h  [[buffer(5)]],
+    const device float* B_port   [[buffer(6)]],
+    const device float* u_ctrl   [[buffer(7)]],
+    device float*       X_out    [[buffer(8)]],
+    constant uint&      B        [[buffer(9)]],
+    constant uint&      D        [[buffer(10)]],
+    constant uint&      r_skew   [[buffer(11)]],
+    constant uint&      r_diss   [[buffer(12)]],
+    constant uint&      port_dim [[buffer(13)]],
+    constant float&     dt       [[buffer(14)]],
+    constant uint&      flags    [[buffer(15)]], // bit0=has_alpha, bit1=has_port
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (B == 0u || D == 0u || b >= B) return;
+
+    const ulong x_off = ulong(b) * ulong(D);
+    const ulong u_off = ulong(b) * ulong(port_dim);
+    const bool has_skew  = (r_skew > 0u);
+    const bool has_diss  = (r_diss > 0u);
+    const bool has_alpha = (flags & 1u) != 0u;
+    const bool has_port  = (port_dim > 0u) && ((flags & 2u) != 0u);
+
+    threadgroup float partial[32];
+    threadgroup float sh_a[64];
+    threadgroup float sh_b[64];
+    threadgroup float sh_c[64];
+    threadgroup float sh_x[1024];
+    threadgroup float sh_state[1024];
+    threadgroup float sh_k[1024];
+
+    if (D <= 1024u) {
+        for (uint i = tid; i < D; i += tpg) {
+            const float xi = X[x_off + ulong(i)];
+            sh_x[i] = xi;
+            sh_state[i] = xi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stage = 0u; stage < 2u; ++stage) {
+            const float step_dt = (stage == 0u) ? (0.5f * dt) : dt;
+
+            for (uint i = tid; i < D; i += tpg) {
+                float acc = 0.0f;
+                if (has_port) {
+                    const ulong b_row = ulong(i) * ulong(port_dim);
+                    for (uint p = 0u; p < port_dim; ++p) {
+                        acc = fma(B_port[b_row + ulong(p)], u_ctrl[u_off + ulong(p)], acc);
+                    }
+                }
+                sh_k[i] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (has_skew) {
+                for (uint r0 = 0u; r0 < r_skew; r0 += 64u) {
+                    const uint r_tile = min(64u, r_skew - r0);
+                    for (uint rl = 0u; rl < r_tile; ++rl) {
+                        const uint r = r0 + rl;
+                        float la = 0.0f;
+                        float lb = 0.0f;
+                        for (uint i = tid; i < D; i += tpg) {
+                            const float st = sh_state[i];
+                            const float g = has_alpha
+                                ? fma(h_diag[i], st, alpha_h[i] * waf_sigmoid(st))
+                                : (h_diag[i] * st);
+                            const ulong idx = ulong(i) * ulong(r_skew) + ulong(r);
+                            la = fma(V_j[idx], g, la);
+                            lb = fma(U_j[idx], g, lb);
+                        }
+                        const float a_r = al_tg_reduce_sum(la, partial, lane, sg, tpg);
+                        const float b_r = al_tg_reduce_sum(lb, partial, lane, sg, tpg);
+                        if (tid == 0u) {
+                            sh_a[rl] = a_r;
+                            sh_b[rl] = b_r;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (uint i = tid; i < D; i += tpg) {
+                        float acc = sh_k[i];
+                        const ulong row = ulong(i) * ulong(r_skew) + ulong(r0);
+                        for (uint rl = 0u; rl < r_tile; ++rl) {
+                            acc = fma(U_j[row + ulong(rl)], sh_a[rl], acc);
+                            acc = fma(-V_j[row + ulong(rl)], sh_b[rl], acc);
+                        }
+                        sh_k[i] = acc;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (has_diss) {
+                for (uint r0 = 0u; r0 < r_diss; r0 += 64u) {
+                    const uint r_tile = min(64u, r_diss - r0);
+                    for (uint rl = 0u; rl < r_tile; ++rl) {
+                        const uint r = r0 + rl;
+                        float lc = 0.0f;
+                        for (uint i = tid; i < D; i += tpg) {
+                            const float st = sh_state[i];
+                            const float g = has_alpha
+                                ? fma(h_diag[i], st, alpha_h[i] * waf_sigmoid(st))
+                                : (h_diag[i] * st);
+                            const ulong idx = ulong(i) * ulong(r_diss) + ulong(r);
+                            lc = fma(L_r[idx], g, lc);
+                        }
+                        const float c_r = al_tg_reduce_sum(lc, partial, lane, sg, tpg);
+                        if (tid == 0u) {
+                            sh_c[rl] = c_r;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (uint i = tid; i < D; i += tpg) {
+                        float acc = sh_k[i];
+                        const ulong row = ulong(i) * ulong(r_diss) + ulong(r0);
+                        for (uint rl = 0u; rl < r_tile; ++rl) {
+                            acc = fma(-L_r[row + ulong(rl)], sh_c[rl], acc);
+                        }
+                        sh_k[i] = acc;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            if (stage == 0u) {
+                for (uint i = tid; i < D; i += tpg) {
+                    sh_state[i] = fma(step_dt, sh_k[i], sh_x[i]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                for (uint i = tid; i < D; i += tpg) {
+                    X_out[x_off + ulong(i)] = fma(step_dt, sh_k[i], sh_x[i]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Arbitrary-D fallback (Euler step when D > 1024; matches mv_kernels.cu).
+    for (uint i = tid; i < D; i += tpg) {
+        float acc = 0.0f;
+        if (has_port) {
+            const ulong b_row = ulong(i) * ulong(port_dim);
+            for (uint p = 0u; p < port_dim; ++p) {
+                acc = fma(B_port[b_row + ulong(p)], u_ctrl[u_off + ulong(p)], acc);
+            }
+        }
+        X_out[x_off + ulong(i)] = fma(dt, acc, X[x_off + ulong(i)]);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (has_skew) {
+        for (uint r0 = 0u; r0 < r_skew; r0 += 64u) {
+            const uint r_tile = min(64u, r_skew - r0);
+            for (uint rl = 0u; rl < r_tile; ++rl) {
+                const uint r = r0 + rl;
+                float la = 0.0f;
+                float lb = 0.0f;
+                for (uint i = tid; i < D; i += tpg) {
+                    const float st = X[x_off + ulong(i)];
+                    const float g = has_alpha
+                        ? fma(h_diag[i], st, alpha_h[i] * waf_sigmoid(st))
+                        : (h_diag[i] * st);
+                    const ulong idx = ulong(i) * ulong(r_skew) + ulong(r);
+                    la = fma(V_j[idx], g, la);
+                    lb = fma(U_j[idx], g, lb);
+                }
+                const float a_r = al_tg_reduce_sum(la, partial, lane, sg, tpg);
+                const float b_r = al_tg_reduce_sum(lb, partial, lane, sg, tpg);
+                if (tid == 0u) {
+                    sh_a[rl] = a_r;
+                    sh_b[rl] = b_r;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint i = tid; i < D; i += tpg) {
+                float delta = 0.0f;
+                const ulong row = ulong(i) * ulong(r_skew) + ulong(r0);
+                for (uint rl = 0u; rl < r_tile; ++rl) {
+                    delta = fma(U_j[row + ulong(rl)], sh_a[rl], delta);
+                    delta = fma(-V_j[row + ulong(rl)], sh_b[rl], delta);
+                }
+                X_out[x_off + ulong(i)] = fma(dt, delta, X_out[x_off + ulong(i)]);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+        }
+    }
+
+    if (has_diss) {
+        for (uint r0 = 0u; r0 < r_diss; r0 += 64u) {
+            const uint r_tile = min(64u, r_diss - r0);
+            for (uint rl = 0u; rl < r_tile; ++rl) {
+                const uint r = r0 + rl;
+                float lc = 0.0f;
+                for (uint i = tid; i < D; i += tpg) {
+                    const float st = X[x_off + ulong(i)];
+                    const float g = has_alpha
+                        ? fma(h_diag[i], st, alpha_h[i] * waf_sigmoid(st))
+                        : (h_diag[i] * st);
+                    const ulong idx = ulong(i) * ulong(r_diss) + ulong(r);
+                    lc = fma(L_r[idx], g, lc);
+                }
+                const float c_r = al_tg_reduce_sum(lc, partial, lane, sg, tpg);
+                if (tid == 0u) {
+                    sh_c[rl] = c_r;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint i = tid; i < D; i += tpg) {
+                float delta = 0.0f;
+                const ulong row = ulong(i) * ulong(r_diss) + ulong(r0);
+                for (uint rl = 0u; rl < r_tile; ++rl) {
+                    delta = fma(-L_r[row + ulong(rl)], sh_c[rl], delta);
+                }
+                X_out[x_off + ulong(i)] = fma(dt, delta, X_out[x_off + ulong(i)]);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+        }
+    }
+}
+
+// 9.6 Batched Potter Square-Root Cholesky Scalar-Observation Kalman Update
+kernel void kalman_rank1_update_f32(
+    device float*       S     [[buffer(0)]],
+    device float*       mean  [[buffer(1)]],
+    const device float* h_row [[buffer(2)]],
+    constant float&     y_obs [[buffer(3)]],
+    constant float&     r_var [[buffer(4)]],
+    constant uint&      B     [[buffer(5)]],
+    constant uint&      D     [[buffer(6)]],
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (B == 0u || D == 0u || D > 2048u || b >= B) return;
+
+    const ulong d_u64 = ulong(D);
+    const ulong dd = d_u64 * d_u64;
+    device float* S_b = S + ulong(b) * dd;
+    device float* mu_b = mean + ulong(b) * d_u64;
+
+    threadgroup float partial[32];
+    threadgroup float sh_f[2048];
+    threadgroup float sh_k[2048];
+
+    float local_ff = 0.0f;
+    float local_hmu = 0.0f;
+    for (uint j = tid; j < D; j += tpg) {
+        float fj = 0.0f;
+        for (uint i = 0u; i < D; ++i) {
+            fj = fma(S_b[ulong(i) * d_u64 + ulong(j)], h_row[i], fj);
+        }
+        sh_f[j] = fj;
+        local_ff = fma(fj, fj, local_ff);
+        local_hmu = fma(h_row[j], mu_b[j], local_hmu);
+    }
+    const float ff = al_tg_reduce_sum(local_ff, partial, lane, sg, tpg);
+    const float hmu = al_tg_reduce_sum(local_hmu, partial, lane, sg, tpg);
+
+    const float r_safe = fmax(r_var, 0.0f);
+    const float alpha_innov = fmax(ff + r_safe, 1e-12f);
+    const float a = 1.0f / alpha_innov;
+    const float gamma = 1.0f / (1.0f + sqrt(r_safe * a));
+    const float mean_scale = a * (y_obs - hmu);
+    const float s_scale = a * gamma;
+
+    for (uint i = tid; i < D; i += tpg) {
+        float ki = 0.0f;
+        const ulong row = ulong(i) * d_u64;
+        for (uint j = 0u; j < D; ++j) {
+            ki = fma(S_b[row + ulong(j)], sh_f[j], ki);
+        }
+        sh_k[i] = ki;
+        mu_b[i] = fma(mean_scale, ki, mu_b[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (ulong ij = ulong(tid); ij < dd; ij += ulong(tpg)) {
+        const ulong i = ij / d_u64;
+        const ulong j = ij - i * d_u64;
+        S_b[ij] = fma(-s_scale * sh_k[i], sh_f[j], S_b[ij]);
+    }
+}
+
+// 9.7 Log-Domain Birkhoff Sinkhorn-Knopp Doubly Stochastic Projection
+kernel void birkhoff_sinkhorn_log_f32(
+    const device float* S         [[buffer(0)]],
+    device float*       P         [[buffer(1)]],
+    device float*       log_u     [[buffer(2)]],
+    device float*       log_v     [[buffer(3)]],
+    constant uint&      B         [[buffer(4)]],
+    constant uint&      N         [[buffer(5)]],
+    constant float&     tau       [[buffer(6)]],
+    constant uint&      max_iters [[buffer(7)]],
+    uint b   [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (B == 0u || N == 0u || b >= B) return;
+
+    const ulong n_u64 = ulong(N);
+    const ulong nn = n_u64 * n_u64;
+    const device float* S_b = S + ulong(b) * nn;
+    device float* P_b = P + ulong(b) * nn;
+    device float* lu_g = log_u + ulong(b) * n_u64;
+    device float* lv_g = log_v + ulong(b) * n_u64;
+
+    const float inv_tau = 1.0f / fmax(tau, 1e-6f);
+    threadgroup float sh_u[1024];
+    threadgroup float sh_v[1024];
+
+    if (N <= 1024u) {
+        for (uint i = tid; i < N; i += tpg) {
+            sh_u[i] = 0.0f;
+            sh_v[i] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint it = 0u; it < max_iters; ++it) {
+            for (uint i = tid; i < N; i += tpg) {
+                const device float* row = S_b + ulong(i) * n_u64;
+                float row_max = -INFINITY;
+                for (uint j = 0u; j < N; ++j) {
+                    const float val = fma(row[j], inv_tau, sh_v[j]);
+                    row_max = fmax(row_max, val);
+                }
+                float sum_exp = 0.0f;
+                for (uint j = 0u; j < N; ++j) {
+                    const float val = fma(row[j], inv_tau, sh_v[j]);
+                    sum_exp += exp(val - row_max);
+                }
+                sh_u[i] = -(row_max + log(fmax(sum_exp, 1e-30f)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint j = tid; j < N; j += tpg) {
+                float col_max = -INFINITY;
+                for (uint i = 0u; i < N; ++i) {
+                    const float val = fma(S_b[ulong(i) * n_u64 + ulong(j)], inv_tau, sh_u[i]);
+                    col_max = fmax(col_max, val);
+                }
+                float sum_exp = 0.0f;
+                for (uint i = 0u; i < N; ++i) {
+                    const float val = fma(S_b[ulong(i) * n_u64 + ulong(j)], inv_tau, sh_u[i]);
+                    sum_exp += exp(val - col_max);
+                }
+                sh_v[j] = -(col_max + log(fmax(sum_exp, 1e-30f)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint i = tid; i < N; i += tpg) {
+            lu_g[i] = sh_u[i];
+            lv_g[i] = sh_v[i];
+        }
+        for (ulong ij = ulong(tid); ij < nn; ij += ulong(tpg)) {
+            const ulong i = ij / n_u64;
+            const ulong j = ij - i * n_u64;
+            const float log_p = fma(S_b[ij], inv_tau, sh_u[i] + sh_v[j]);
+            P_b[ij] = exp(fmin(log_p, 80.0f));
+        }
+        return;
+    }
+
+    // Arbitrary-N global-memory fallback (N > 1024).
+    for (uint i = tid; i < N; i += tpg) {
+        lu_g[i] = 0.0f;
+        lv_g[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (uint it = 0u; it < max_iters; ++it) {
+        for (uint i = tid; i < N; i += tpg) {
+            const device float* row = S_b + ulong(i) * n_u64;
+            float row_max = -INFINITY;
+            for (uint j = 0u; j < N; ++j) {
+                const float val = fma(row[j], inv_tau, lv_g[j]);
+                row_max = fmax(row_max, val);
+            }
+            float sum_exp = 0.0f;
+            for (uint j = 0u; j < N; ++j) {
+                const float val = fma(row[j], inv_tau, lv_g[j]);
+                sum_exp += exp(val - row_max);
+            }
+            lu_g[i] = -(row_max + log(fmax(sum_exp, 1e-30f)));
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+
+        for (uint j = tid; j < N; j += tpg) {
+            float col_max = -INFINITY;
+            for (uint i = 0u; i < N; ++i) {
+                const float val = fma(S_b[ulong(i) * n_u64 + ulong(j)], inv_tau, lu_g[i]);
+                col_max = fmax(col_max, val);
+            }
+            float sum_exp = 0.0f;
+            for (uint i = 0u; i < N; ++i) {
+                const float val = fma(S_b[ulong(i) * n_u64 + ulong(j)], inv_tau, lu_g[i]);
+                sum_exp += exp(val - col_max);
+            }
+            lv_g[j] = -(col_max + log(fmax(sum_exp, 1e-30f)));
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    for (ulong ij = ulong(tid); ij < nn; ij += ulong(tpg)) {
+        const ulong i = ij / n_u64;
+        const ulong j = ij - i * n_u64;
+        const float log_p = fma(S_b[ij], inv_tau, lu_g[i] + lv_g[j]);
+        P_b[ij] = exp(fmin(log_p, 80.0f));
+    }
+}
+
+// 9.8 Discrete Exterior Calculus 2D 1-Form Hodge Laplacian
+kernel void hodge_laplacian_1form_2d_f32(
+    const device float* in_h     [[buffer(0)]],
+    const device float* in_v     [[buffer(1)]],
+    device float*       out_h    [[buffer(2)]],
+    device float*       out_v    [[buffer(3)]],
+    constant uint&      C        [[buffer(4)]],
+    constant uint&      H        [[buffer(5)]],
+    constant uint&      W        [[buffer(6)]],
+    constant uint&      periodic [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (C == 0u || H == 0u || W == 0u) return;
+    const ulong hw = ulong(H) * ulong(W);
+    const ulong total = ulong(C) * hw;
+    const ulong u_idx = ulong(idx);
+    if (u_idx >= total) return;
+
+    const ulong c = u_idx / hw;
+    const ulong rem = u_idx - c * hw;
+    const int y = int(rem / ulong(W));
+    const int x = int(rem - ulong(y) * ulong(W));
+    const int Hi = int(H);
+    const int Wi = int(W);
+    const int per = int(periodic);
+
+    const device float* h_plane = in_h + c * hw;
+    const device float* v_plane = in_v + c * hw;
+
+    const float div_c = waf_hodge_div(h_plane, v_plane, Hi, Wi, y, x, per);
+    const float div_r = waf_hodge_div(h_plane, v_plane, Hi, Wi, y, x + 1, per);
+    const float div_d = waf_hodge_div(h_plane, v_plane, Hi, Wi, y + 1, x, per);
+
+    const float curl_c = waf_hodge_curl(h_plane, v_plane, Hi, Wi, y, x, per);
+    const float curl_u = waf_hodge_curl(h_plane, v_plane, Hi, Wi, y - 1, x, per);
+    const float curl_l = waf_hodge_curl(h_plane, v_plane, Hi, Wi, y, x - 1, per);
+
+    out_h[u_idx] = (div_r - div_c) + (curl_c - curl_u);
+    out_v[u_idx] = (div_d - div_c) + (curl_l - curl_c);
+}
+
+// 9.9 Randomly Pivoted Cholesky (RPCholesky) Schur Column & Diagonal Residual Update
+kernel void rpcholesky_residual_update_f32(
+    const device float* col_a          [[buffer(0)]],
+    const device float* F              [[buffer(1)]],
+    device float*       F_new_col      [[buffer(2)]],
+    device float*       diag_res       [[buffer(3)]],
+    constant uint&      N              [[buffer(4)]],
+    constant uint&      r_curr         [[buffer(5)]],
+    constant uint&      pivot          [[buffer(6)]],
+    constant float&     inv_sqrt_pivot [[buffer(7)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (N == 0u || pivot >= N || i >= N) return;
+
+    const ulong n_u64 = ulong(N);
+    float g = col_a[i];
+    for (uint k = 0u; k < r_curr; ++k) {
+        const ulong col_off = ulong(k) * n_u64;
+        g = fma(-F[col_off + ulong(i)], F[col_off + ulong(pivot)], g);
+    }
+
+    const float f_val = g * inv_sqrt_pivot;
+    F_new_col[i] = f_val;
+    const float next_d = fma(-f_val, f_val, diag_res[i]);
+    diag_res[i] = (i == pivot) ? 0.0f : fmax(next_d, 0.0f);
+}
+
+// 9.10 Fractional Caputo Sum-of-Exponentials (SOE) SSM Pole Step & History Readout
+kernel void fractional_soe_step_f32(
+    device float*       H_poles     [[buffer(0)]],
+    const device float* x_drive     [[buffer(1)]],
+    const device float* exp_s_dt    [[buffer(2)]],
+    const device float* weights     [[buffer(3)]],
+    device float*       history_out [[buffer(4)]],
+    constant uint&      B           [[buffer(5)]],
+    constant uint&      D           [[buffer(6)]],
+    constant uint&      M           [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    if (B == 0u || D == 0u || M == 0u) return;
+
+    threadgroup float sh_decay[256];
+    threadgroup float sh_weights[256];
+
+    const bool cache_poles = (M <= 256u);
+    if (cache_poles) {
+        for (uint m = tid; m < M; m += tpg) {
+            sh_decay[m] = exp_s_dt[m];
+            sh_weights[m] = weights[m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong total_bd = ulong(B) * ulong(D);
+    const ulong bd = ulong(tgid) * ulong(tpg) + ulong(tid);
+    if (bd >= total_bd) return;
+
+    const float x_val = x_drive[bd];
+    device float* h_row = H_poles + bd * ulong(M);
+    float acc = 0.0f;
+
+    if (cache_poles) {
+        for (uint m = 0u; m < M; ++m) {
+            const float h_next = fma(sh_decay[m], h_row[m], x_val);
+            h_row[m] = h_next;
+            acc = fma(sh_weights[m], h_next, acc);
+        }
+    } else {
+        for (uint m = 0u; m < M; ++m) {
+            const float h_next = fma(exp_s_dt[m], h_row[m], x_val);
+            h_row[m] = h_next;
+            acc = fma(weights[m], h_next, acc);
+        }
+    }
+
+    history_out[bd] = acc;
+}
+
+// 9.11 Dual-Flat Bregman Mirror Geodesic Interpolation (5 Generators)
+kernel void bregman_mirror_geodesic_f32(
+    const device float* x0       [[buffer(0)]],
+    const device float* x1       [[buffer(1)]],
+    device float*       xt       [[buffer(2)]],
+    constant uint&      B        [[buffer(3)]],
+    constant uint&      D        [[buffer(4)]],
+    constant float&     t        [[buffer(5)]],
+    constant uint&      gen_kind [[buffer(6)]],
+    constant float&     p_or_eps [[buffer(7)]],
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (B == 0u || D == 0u || b >= B) return;
+
+    const ulong row_off = ulong(b) * ulong(D);
+    const device float* r0 = x0 + row_off;
+    const device float* r1 = x1 + row_off;
+    device float* rout = xt + row_off;
+    const float omt = 1.0f - t;
+
+    if (gen_kind == 1u) {
+        threadgroup float partial[32];
+        const float eps = fmax(p_or_eps, 1e-7f);
+
+        float local_max = -INFINITY;
+        for (uint d = tid; d < D; d += tpg) {
+            const float eta0 = log(fmax(r0[d], eps));
+            const float eta1 = log(fmax(r1[d], eps));
+            const float eta_t = fma(t, eta1, omt * eta0);
+            rout[d] = eta_t;
+            local_max = fmax(local_max, eta_t);
+        }
+        const float row_max = al_tg_reduce_max(local_max, partial, lane, sg, tpg);
+
+        float local_sum = 0.0f;
+        for (uint d = tid; d < D; d += tpg) {
+            const float w = exp(rout[d] - row_max);
+            rout[d] = w;
+            local_sum += w;
+        }
+        const float row_sum = al_tg_reduce_sum(local_sum, partial, lane, sg, tpg);
+        const float inv_sum = 1.0f / fmax(row_sum, 1e-30f);
+
+        for (uint d = tid; d < D; d += tpg) {
+            rout[d] *= inv_sum;
+        }
+        return;
+    }
+
+    for (uint d = tid; d < D; d += tpg) {
+        const float a = r0[d];
+        const float bv = r1[d];
+        float out = 0.0f;
+
+        if (gen_kind == 0u) {
+            out = fma(t, bv, omt * a);
+        } else if (gen_kind == 2u) {
+            const float eps = fmax(p_or_eps, 1e-7f);
+            const float eta0 = -1.0f / fmax(a, eps);
+            const float eta1 = -1.0f / fmax(bv, eps);
+            const float eta_t = fma(t, eta1, omt * eta0);
+            out = -1.0f / fmin(eta_t, -1e-12f);
+        } else if (gen_kind == 3u) {
+            const float p = fmax(p_or_eps, 1.01f);
+            const float pm1 = p - 1.0f;
+            const float inv_pm1 = 1.0f / pm1;
+            const float eta0 = waf_signed_pow(a, pm1);
+            const float eta1 = waf_signed_pow(bv, pm1);
+            const float eta_t = fma(t, eta1, omt * eta0);
+            out = waf_signed_pow(eta_t, inv_pm1);
+        } else {
+            const float eps = clamp(p_or_eps, 1e-7f, 0.25f);
+            const float ca = clamp(a, eps, 1.0f - eps);
+            const float cb = clamp(bv, eps, 1.0f - eps);
+            const float eta0 = log(ca / (1.0f - ca));
+            const float eta1 = log(cb / (1.0f - cb));
+            const float eta_t = fma(t, eta1, omt * eta0);
+            out = waf_sigmoid(eta_t);
+        }
+
+        rout[d] = out;
+    }
+}
+
+// 9.12 Inverse-Multiquadric (IMQ) MMD Particle Gradient Flow
+kernel void mmd_imq_grad_flow_f32(
+    const device float* X        [[buffer(0)]],
+    const device float* Y        [[buffer(1)]],
+    device float*       grad_X   [[buffer(2)]],
+    constant uint&      N_x      [[buffer(3)]],
+    constant uint&      N_y      [[buffer(4)]],
+    constant uint&      D        [[buffer(5)]],
+    constant float&     scale_sq [[buffer(6)]],
+    uint xi  [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (N_x == 0u || N_y == 0u || D == 0u || xi >= N_x) return;
+
+    const ulong d_u64 = ulong(D);
+    const device float* x_row = X + ulong(xi) * d_u64;
+    device float* g_row = grad_X + ulong(xi) * d_u64;
+
+    threadgroup float sh_xi[1024];
+    threadgroup float sh_w[256];
+
+    const bool cache_x = (D <= 1024u);
+    if (cache_x) {
+        for (uint d = tid; d < D; d += tpg) {
+            sh_xi[d] = x_row[d];
+        }
+    }
+    for (uint d = tid; d < D; d += tpg) {
+        g_row[d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_c2 = 1.0f / fmax(scale_sq, 1e-6f);
+    const float rep_scale = -inv_c2 / float(N_x);
+    const float att_scale =  inv_c2 / float(N_y);
+    const uint tile_cap = min(tpg, 256u);
+
+    // Pass 1: Repulsive self-interaction within X
+    for (uint j0 = 0u; j0 < N_x; j0 += tile_cap) {
+        const uint tile_n = min(tile_cap, N_x - j0);
+
+        if (tid < tile_n) {
+            const device float* xj_row = X + ulong(j0 + tid) * d_u64;
+            float dist_sq = 0.0f;
+            if (cache_x) {
+                for (uint d = 0u; d < D; ++d) {
+                    const float diff = sh_xi[d] - xj_row[d];
+                    dist_sq = fma(diff, diff, dist_sq);
+                }
+            } else {
+                for (uint d = 0u; d < D; ++d) {
+                    const float diff = x_row[d] - xj_row[d];
+                    dist_sq = fma(diff, diff, dist_sq);
+                }
+            }
+            const float inv_r = rsqrt(fma(dist_sq, inv_c2, 1.0f));
+            sh_w[tid] = rep_scale * inv_r * inv_r * inv_r;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < D; d += tpg) {
+            const float xi_d = cache_x ? sh_xi[d] : x_row[d];
+            float acc = g_row[d];
+            for (uint l = 0u; l < tile_n; ++l) {
+                const float xj_d = X[ulong(j0 + l) * d_u64 + ulong(d)];
+                acc = fma(sh_w[l], xi_d - xj_d, acc);
+            }
+            g_row[d] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Pass 2: Attractive cross-interaction with target Y
+    for (uint j0 = 0u; j0 < N_y; j0 += tile_cap) {
+        const uint tile_n = min(tile_cap, N_y - j0);
+
+        if (tid < tile_n) {
+            const device float* yj_row = Y + ulong(j0 + tid) * d_u64;
+            float dist_sq = 0.0f;
+            if (cache_x) {
+                for (uint d = 0u; d < D; ++d) {
+                    const float diff = sh_xi[d] - yj_row[d];
+                    dist_sq = fma(diff, diff, dist_sq);
+                }
+            } else {
+                for (uint d = 0u; d < D; ++d) {
+                    const float diff = x_row[d] - yj_row[d];
+                    dist_sq = fma(diff, diff, dist_sq);
+                }
+            }
+            const float inv_r = rsqrt(fma(dist_sq, inv_c2, 1.0f));
+            sh_w[tid] = att_scale * inv_r * inv_r * inv_r;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d = tid; d < D; d += tpg) {
+            const float xi_d = cache_x ? sh_xi[d] : x_row[d];
+            float acc = g_row[d];
+            for (uint l = 0u; l < tile_n; ++l) {
+                const float yj_d = Y[ulong(j0 + l) * d_u64 + ulong(d)];
+                acc = fma(sh_w[l], xi_d - yj_d, acc);
+            }
+            g_row[d] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
+// 10. Core Metal GPU Training / Autograd & Optimizer Kernels (FP32)
+//     Native Apple7 simdgroup_float8x8 MMA GEMMs (NN, NT, TN) + Backward Ops
+//     + Losses + Port-Hamiltonian Backward + Fused AdamW + Zolotarev-Muon + WY
+// ============================================================================
+
+// 10.1 FP32 NN GEMM: C[M, N] = alpha * A[M, K] @ B[K, N] + beta * C[M, N]
+kernel void sgemm_f32_nn(
+    const device float* A        [[buffer(0)]],
+    const device float* B        [[buffer(1)]],
+    device float*       C        [[buffer(2)]],
+    constant uint&      M        [[buffer(3)]],
+    constant uint&      N        [[buffer(4)]],
+    constant uint&      K        [[buffer(5)]],
+    constant float&     alpha    [[buffer(6)]],
+    constant float&     beta     [[buffer(7)]],
+    constant uint&      align_ok [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BK + 4u, LDB = BN + 4u;
+    threadgroup float As[BM * LDA];
+    threadgroup float Bs[BK * LDB];
+
+    const uint flat = tgid.y * ntg.x + tgid.x;
+    const uint grp  = flat / (8u * ntg.y);
+    const uint rem  = flat % (8u * ntg.y);
+    const uint fx   = grp * 8u;
+    const uint cw   = min(8u, ntg.x - fx);
+    const uint m0   = (rem / cw) * BM;
+    const uint n0   = (fx + rem % cw) * BN;
+    const uint sm   = (sgid >> 1u) * 16u;
+    const uint sn   = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint ar = tid >> 2u, ac = (tid & 3u) << 2u;
+    const uint br = tid >> 4u, bc = (tid & 15u) << 2u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N)
+                         && ((K & 15u) == 0u) && ((N & 3u) == 0u);
+
+    if (fast_tile) {
+        const device float* Ap = A + ulong(m0 + ar) * K + ac;
+        const device float* Bp = B + ulong(br) * N + n0 + bc;
+        threadgroup float4* As_dst = (threadgroup float4*)(As + ar * LDA + ac);
+        threadgroup float4* Bs_dst = (threadgroup float4*)(Bs + br * LDB + bc);
+        for (uint k0 = 0u; k0 < K; k0 += BK) {
+            *As_dst = *(const device float4*)(Ap + k0);
+            *Bs_dst = *(const device float4*)(Bp + ulong(k0) * N);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 0u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 8u), LDB);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 16u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 24u), LDB);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (uint k0 = 0u; k0 < K; k0 += BK) {
+            const uint gr = m0 + ar;
+            const uint bk = k0 + br;
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint ak = k0 + ac + u;
+                const uint bn = n0 + bc + u;
+                As[ar * LDA + ac + u] = (gr < M && ak < K) ? A[ulong(gr) * K + ak] : 0.0f;
+                Bs[br * LDB + bc + u] = (bk < K && bn < N) ? B[ulong(bk) * N + bn] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 0u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 8u), LDB);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 16u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 24u), LDB);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    const bool use_beta = (beta != 0.0f);
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            const ulong row_base = ulong(gr) * N;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    const float v0 = alpha * acc[i][j].thread_elements()[0];
+                    C[row_base + gc] = use_beta ? fma(beta, C[row_base + gc], v0) : v0;
+                }
+                if (gc + 1u < N) {
+                    const float v1 = alpha * acc[i][j].thread_elements()[1];
+                    C[row_base + gc + 1u] = use_beta ? fma(beta, C[row_base + gc + 1u], v1) : v1;
+                }
+            }
+        }
+    }
+}
+
+// 10.2 FP32 NT GEMM: C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]
+kernel void sgemm_f32_nt(
+    const device float* A        [[buffer(0)]],
+    const device float* B        [[buffer(1)]],
+    device float*       C        [[buffer(2)]],
+    constant uint&      M        [[buffer(3)]],
+    constant uint&      N        [[buffer(4)]],
+    constant uint&      K        [[buffer(5)]],
+    constant float&     alpha    [[buffer(6)]],
+    constant float&     beta     [[buffer(7)]],
+    constant uint&      align_ok [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BK + 4u, LDB = BK + 4u;
+    threadgroup float As[BM * LDA];
+    threadgroup float Bs[BN * LDB];
+
+    const uint flat = tgid.y * ntg.x + tgid.x;
+    const uint grp  = flat / (8u * ntg.y);
+    const uint rem  = flat % (8u * ntg.y);
+    const uint fx   = grp * 8u;
+    const uint cw   = min(8u, ntg.x - fx);
+    const uint m0   = (rem / cw) * BM;
+    const uint n0   = (fx + rem % cw) * BN;
+    const uint sm   = (sgid >> 1u) * 16u;
+    const uint sn   = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint lr = tid >> 2u, lc = (tid & 3u) << 2u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N) && ((K & 15u) == 0u);
+
+    if (fast_tile) {
+        const device float* Ap = A + ulong(m0 + lr) * K + lc;
+        const device float* Bp = B + ulong(n0 + lr) * K + lc;
+        threadgroup float4* As_dst = (threadgroup float4*)(As + lr * LDA + lc);
+        threadgroup float4* Bs_dst = (threadgroup float4*)(Bs + lr * LDB + lc);
+        for (uint k0 = 0u; k0 < K; k0 += BK) {
+            *As_dst = *(const device float4*)(Ap + k0);
+            *Bs_dst = *(const device float4*)(Bp + k0);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + (sn + 0u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + (sn + 16u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 24u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        const uint gr = m0 + lr;
+        const uint br = n0 + lr;
+        for (uint k0 = 0u; k0 < K; k0 += BK) {
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint gc = k0 + lc + u;
+                As[lr * LDA + lc + u] = (gr < M && gc < K) ? A[ulong(gr) * K + gc] : 0.0f;
+                Bs[lr * LDB + lc + u] = (br < N && gc < K) ? B[ulong(br) * K + gc] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + (sm + 0u) * LDA + kk, LDA);
+                simdgroup_load(af[1], As + (sm + 8u) * LDA + kk, LDA);
+                simdgroup_load(bf[0], Bs + (sn + 0u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 8u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + (sn + 16u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_load(bf[1], Bs + (sn + 24u) * LDB + kk, LDB, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    const bool use_beta = (beta != 0.0f);
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            const ulong row_base = ulong(gr) * N;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    const float v0 = alpha * acc[i][j].thread_elements()[0];
+                    C[row_base + gc] = use_beta ? fma(beta, C[row_base + gc], v0) : v0;
+                }
+                if (gc + 1u < N) {
+                    const float v1 = alpha * acc[i][j].thread_elements()[1];
+                    C[row_base + gc + 1u] = use_beta ? fma(beta, C[row_base + gc + 1u], v1) : v1;
+                }
+            }
+        }
+    }
+}
+
+// 10.3 FP32 TN GEMM (for dW accumulation): C[M, N] = alpha * A[K, M]^T @ B[K, N] + beta * C[M, N]
+kernel void sgemm_f32_tn(
+    const device float* A        [[buffer(0)]],
+    const device float* B        [[buffer(1)]],
+    device float*       C        [[buffer(2)]],
+    constant uint&      M        [[buffer(3)]],
+    constant uint&      N        [[buffer(4)]],
+    constant uint&      K        [[buffer(5)]],
+    constant float&     alpha    [[buffer(6)]],
+    constant float&     beta     [[buffer(7)]],
+    constant uint&      align_ok [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ntg  [[threadgroups_per_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sgid [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64u, BN = 64u, BK = 16u;
+    constexpr uint LDA = BM + 4u, LDB = BN + 4u;
+    threadgroup float As[BK * LDA];
+    threadgroup float Bs[BK * LDB];
+
+    const uint flat = tgid.y * ntg.x + tgid.x;
+    const uint grp  = flat / (8u * ntg.y);
+    const uint rem  = flat % (8u * ntg.y);
+    const uint fx   = grp * 8u;
+    const uint cw   = min(8u, ntg.x - fx);
+    const uint m0   = (rem / cw) * BM;
+    const uint n0   = (fx + rem % cw) * BN;
+    const uint sm   = (sgid >> 1u) * 16u;
+    const uint sn   = (sgid & 1u) * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i)
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint ar = tid >> 4u, ac = (tid & 15u) << 2u;
+    const uint br = tid >> 4u, bc = (tid & 15u) << 2u;
+    const bool fast_tile = (align_ok != 0u) && (m0 + BM <= M) && (n0 + BN <= N)
+                         && ((K & 15u) == 0u) && ((M & 3u) == 0u) && ((N & 3u) == 0u);
+
+    if (fast_tile) {
+        const device float* Ap = A + ulong(ar) * M + m0 + ac;
+        const device float* Bp = B + ulong(br) * N + n0 + bc;
+        threadgroup float4* As_dst = (threadgroup float4*)(As + ar * LDA + ac);
+        threadgroup float4* Bs_dst = (threadgroup float4*)(Bs + br * LDB + bc);
+        for (uint k0 = 0u; k0 < K; k0 += BK) {
+            *As_dst = *(const device float4*)(Ap + ulong(k0) * M);
+            *Bs_dst = *(const device float4*)(Bp + ulong(k0) * N);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + kk * LDA + (sm + 0u), LDA, ulong2(0, 0), true);
+                simdgroup_load(af[1], As + kk * LDA + (sm + 8u), LDA, ulong2(0, 0), true);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 0u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 8u), LDB);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 16u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 24u), LDB);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (uint k0 = 0u; k0 < K; k0 += BK) {
+            const uint ak = k0 + ar;
+            const uint bk = k0 + br;
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                const uint am = m0 + ac + u;
+                const uint bn = n0 + bc + u;
+                As[ar * LDA + ac + u] = (ak < K && am < M) ? A[ulong(ak) * M + am] : 0.0f;
+                Bs[br * LDB + bc + u] = (bk < K && bn < N) ? B[ulong(bk) * N + bn] : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < BK; kk += 8u) {
+                simdgroup_float8x8 af[2], bf[2];
+                simdgroup_load(af[0], As + kk * LDA + (sm + 0u), LDA, ulong2(0, 0), true);
+                simdgroup_load(af[1], As + kk * LDA + (sm + 8u), LDA, ulong2(0, 0), true);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 0u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 8u), LDB);
+                simdgroup_multiply_accumulate(acc[0][0], af[0], bf[0], acc[0][0]);
+                simdgroup_multiply_accumulate(acc[1][0], af[1], bf[0], acc[1][0]);
+                simdgroup_multiply_accumulate(acc[0][1], af[0], bf[1], acc[0][1]);
+                simdgroup_multiply_accumulate(acc[1][1], af[1], bf[1], acc[1][1]);
+                simdgroup_load(bf[0], Bs + kk * LDB + (sn + 16u), LDB);
+                simdgroup_load(bf[1], Bs + kk * LDB + (sn + 24u), LDB);
+                simdgroup_multiply_accumulate(acc[0][2], af[0], bf[0], acc[0][2]);
+                simdgroup_multiply_accumulate(acc[1][2], af[1], bf[0], acc[1][2]);
+                simdgroup_multiply_accumulate(acc[0][3], af[0], bf[1], acc[0][3]);
+                simdgroup_multiply_accumulate(acc[1][3], af[1], bf[1], acc[1][3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint lane = tid & 31u, qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = ((qid & 2u) << 1u) + ((lane & 1u) << 1u);
+    const bool use_beta = (beta != 0.0f);
+    #pragma unroll
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint gr = m0 + sm + i * 8u + fm;
+        if (gr < M) {
+            const ulong row_base = ulong(gr) * N;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint gc = n0 + sn + j * 8u + fn;
+                if (gc < N) {
+                    const float v0 = alpha * acc[i][j].thread_elements()[0];
+                    C[row_base + gc] = use_beta ? fma(beta, C[row_base + gc], v0) : v0;
+                }
+                if (gc + 1u < N) {
+                    const float v1 = alpha * acc[i][j].thread_elements()[1];
+                    C[row_base + gc + 1u] = use_beta ? fma(beta, C[row_base + gc + 1u], v1) : v1;
+                }
+            }
+        }
+    }
+}
+
+// 10.4 FP32 Bias Forward & Column Sum Backward
+kernel void add_bias_rows_f32(
+    device float*       x    [[buffer(0)]],
+    const device float* bias [[buffer(1)]],
+    constant uint&      rows [[buffer(2)]],
+    constant uint&      cols [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(rows) * ulong(cols);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    x[u] += bias[u % ulong(cols)];
+}
+
+kernel void col_sum_accum_f32(
+    const device float* x    [[buffer(0)]],
+    device float*       out  [[buffer(1)]],
+    constant uint&      rows [[buffer(2)]],
+    constant uint&      cols [[buffer(3)]],
+    constant float&     beta [[buffer(4)]],
+    uint col  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (col >= cols) return;
+    threadgroup float partial[32];
+    float acc = 0.0f;
+    for (uint r = tid; r < rows; r += tpg) {
+        acc += x[ulong(r) * ulong(cols) + ulong(col)];
+    }
+    const float total = al_tg_reduce_sum(acc, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        out[col] = (beta != 0.0f) ? fma(beta, out[col], total) : total;
+    }
+}
+
+// 10.5 FP32 RMSNorm Forward + Exact Analytical Backward (dX + dGamma)
+kernel void rms_norm_f32_out(
+    const device float* src        [[buffer(0)]],
+    const device float* weight     [[buffer(1)]],
+    device float*       dst        [[buffer(2)]],
+    constant uint&      dim        [[buffer(3)]],
+    constant float&     eps        [[buffer(4)]],
+    constant uint&      has_weight [[buffer(5)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    const ulong base = ulong(row) * ulong(dim);
+    float ss = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        const float v = src[base + i];
+        ss = fma(v, v, ss);
+    }
+    const float total = al_tg_reduce_sum(ss, partial, lane, sg, tpg);
+    const float inv = rsqrt(total / float(dim) + eps);
+    for (uint i = tid; i < dim; i += tpg) {
+        const float g = (has_weight != 0u) ? weight[i] : 1.0f;
+        dst[base + i] = src[base + i] * inv * g;
+    }
+}
+
+kernel void rmsnorm_bwd_dx_f32(
+    const device float* x          [[buffer(0)]],
+    const device float* weight     [[buffer(1)]],
+    const device float* dy         [[buffer(2)]],
+    device float*       dx         [[buffer(3)]],
+    device float*       inv_rms    [[buffer(4)]],
+    constant uint&      dim        [[buffer(5)]],
+    constant float&     eps        [[buffer(6)]],
+    constant uint&      has_weight [[buffer(7)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32];
+    const ulong base = ulong(row) * ulong(dim);
+    float ss = 0.0f;
+    float dot = 0.0f;
+    for (uint i = tid; i < dim; i += tpg) {
+        const float xv = x[base + i];
+        const float g  = (has_weight != 0u) ? weight[i] : 1.0f;
+        ss  = fma(xv, xv, ss);
+        dot = fma(dy[base + i] * g, xv, dot);
+    }
+    const float sum_sq = al_tg_reduce_sum(ss, partial, lane, sg, tpg);
+    const float dot_all = al_tg_reduce_sum(dot, partial, lane, sg, tpg);
+    const float inv = rsqrt(sum_sq / float(dim) + eps);
+    if (tid == 0u) {
+        inv_rms[row] = inv;
+    }
+    const float coef = dot_all * inv * inv * inv / float(dim);
+    for (uint i = tid; i < dim; i += tpg) {
+        const float g = (has_weight != 0u) ? weight[i] : 1.0f;
+        dx[base + i] = inv * g * dy[base + i] - x[base + i] * coef;
+    }
+}
+
+kernel void rmsnorm_bwd_dgamma_f32(
+    const device float* x       [[buffer(0)]],
+    const device float* dy      [[buffer(1)]],
+    const device float* inv_rms [[buffer(2)]],
+    device float*       dgamma  [[buffer(3)]],
+    constant uint&      rows    [[buffer(4)]],
+    constant uint&      dim     [[buffer(5)]],
+    uint j    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (j >= dim) return;
+    threadgroup float partial[32];
+    float acc = 0.0f;
+    for (uint r = tid; r < rows; r += tpg) {
+        const ulong idx = ulong(r) * ulong(dim) + ulong(j);
+        acc = fma(dy[idx] * x[idx], inv_rms[r], acc);
+    }
+    const float sum = al_tg_reduce_sum(acc, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        dgamma[j] += sum;
+    }
+}
+
+// 10.6 FP32 SiLU / SwiGLU Forward & Exact Backward
+kernel void swiglu_f32_out(
+    const device float* gate      [[buffer(0)]],
+    const device float* up        [[buffer(1)]],
+    device float*       out       [[buffer(2)]],
+    constant uint&      n         [[buffer(3)]],
+    constant uint&      is_swiglu [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    const float g = gate[idx];
+    const float s = waf_sigmoid(g);
+    const float u = (is_swiglu != 0u) ? up[idx] : 1.0f;
+    out[idx] = (g * s) * u;
+}
+
+kernel void silu_swiglu_bwd_f32(
+    const device float* gate      [[buffer(0)]],
+    const device float* up        [[buffer(1)]],
+    const device float* dy        [[buffer(2)]],
+    device float*       dgate     [[buffer(3)]],
+    device float*       dup       [[buffer(4)]],
+    constant uint&      n         [[buffer(5)]],
+    constant uint&      is_swiglu [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    const float g = gate[idx];
+    const float sig = waf_sigmoid(g);
+    const float silu_g = g * sig;
+    const float silu_prime = sig * (1.0f + g * (1.0f - sig));
+    const float dyv = dy[idx];
+    if (is_swiglu != 0u) {
+        dgate[idx] = dyv * up[idx] * silu_prime;
+        dup[idx]   = dyv * silu_g;
+    } else {
+        dgate[idx] = dyv * silu_prime;
+    }
+}
+
+// 10.7 FP32 AdaLN Modulate Forward & Exact Fused Backward
+// h[b, t, j] = u[b, t, j] * (1 + scale[b, j]) + shift[b, j]
+kernel void adaln_modulate_f32_out(
+    const device float* u     [[buffer(0)]],
+    const device float* scale [[buffer(1)]],
+    const device float* shift [[buffer(2)]],
+    device float*       out   [[buffer(3)]],
+    constant uint&      B     [[buffer(4)]],
+    constant uint&      S     [[buffer(5)]],
+    constant uint&      D     [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(S) * ulong(D);
+    const ulong u_idx = ulong(idx);
+    if (u_idx >= total) return;
+    const ulong sd = ulong(S) * ulong(D);
+    const ulong b = u_idx / sd;
+    const ulong j = u_idx % ulong(D);
+    const ulong bj = b * ulong(D) + j;
+    out[u_idx] = fma(u[u_idx], 1.0f + scale[bj], shift[bj]);
+}
+
+kernel void adaln_modulate_bwd_f32(
+    const device float* u            [[buffer(0)]],
+    const device float* scale        [[buffer(1)]],
+    const device float* dh           [[buffer(2)]],
+    device float*       du           [[buffer(3)]],
+    device float*       dscale       [[buffer(4)]],
+    device float*       dshift       [[buffer(5)]],
+    constant uint&      B            [[buffer(6)]],
+    constant uint&      S            [[buffer(7)]],
+    constant uint&      D            [[buffer(8)]],
+    constant uint&      accum_params [[buffer(9)]],
+    uint bj_idx [[thread_position_in_grid]]
+) {
+    const ulong bd = ulong(B) * ulong(D);
+    const ulong u_bj = ulong(bj_idx);
+    if (u_bj >= bd) return;
+    const ulong b = u_bj / ulong(D);
+    const ulong j = u_bj - b * ulong(D);
+    const float one_p_scale = 1.0f + scale[u_bj];
+
+    float gs = 0.0f;
+    float gf = 0.0f;
+    const ulong base_b = b * ulong(S) * ulong(D) + j;
+    for (uint t = 0u; t < S; ++t) {
+        const ulong off = base_b + ulong(t) * ulong(D);
+        const float dhv = dh[off];
+        du[off] = dhv * one_p_scale;
+        gf += dhv;
+        gs = fma(dhv, u[off], gs);
+    }
+    if (accum_params != 0u) {
+        dscale[u_bj] += gs;
+        dshift[u_bj] += gf;
+    } else {
+        dscale[u_bj] = gs;
+        dshift[u_bj] = gf;
+    }
+}
+
+// 10.8 FP32 Adaptive MeanFlow MSE Loss & Backward
+kernel void mse_adaptive_meanflow_bwd_f32(
+    const device float* u_pred      [[buffer(0)]],
+    const device float* u_tgt       [[buffer(1)]],
+    device float*       d_u_pred    [[buffer(2)]],
+    device float*       losses      [[buffer(3)]],
+    device float*       raw_mses    [[buffer(4)]],
+    constant uint&      B           [[buffer(5)]],
+    constant uint&      N_item      [[buffer(6)]],
+    constant float&     adaptive_p  [[buffer(7)]],
+    constant float&     adaptive_c  [[buffer(8)]],
+    constant float&     inv_b_scale [[buffer(9)]],
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (b >= B || N_item == 0u) return;
+    threadgroup float partial[32];
+    const ulong base = ulong(b) * ulong(N_item);
+
+    float lsq = 0.0f;
+    for (uint i = tid; i < N_item; i += tpg) {
+        const float diff = u_pred[base + i] - u_tgt[base + i];
+        lsq = fma(diff, diff, lsq);
+    }
+    const float delta_sq = al_tg_reduce_sum(lsq, partial, lane, sg, tpg);
+    const float inv_n = 1.0f / float(N_item);
+    const float raw_mse = delta_sq * inv_n;
+    const float c_safe = fmax(adaptive_c, 1e-12f);
+    const float p_safe = fmax(adaptive_p, 0.0f);
+    const float weight = (p_safe == 0.0f) ? 1.0f : pow(delta_sq + c_safe, -p_safe);
+
+    if (tid == 0u) {
+        losses[b]   = weight * raw_mse;
+        raw_mses[b] = raw_mse;
+    }
+    const float g_scale = weight * 2.0f * inv_n * inv_b_scale;
+    for (uint i = tid; i < N_item; i += tpg) {
+        d_u_pred[base + i] = g_scale * (u_pred[base + i] - u_tgt[base + i]);
+    }
+}
+
+// 10.9 FP32 Cross-Entropy / Bregman Simplex KL Loss & Backward
+kernel void cross_entropy_bregman_bwd_f32(
+    const device float* logits          [[buffer(0)]],
+    const device uint*  targets         [[buffer(1)]],
+    device float*       d_logits        [[buffer(2)]],
+    device float*       losses          [[buffer(3)]],
+    constant uint&      N               [[buffer(4)]],
+    constant uint&      V               [[buffer(5)]],
+    constant float&     label_smoothing [[buffer(6)]],
+    constant float&     tau             [[buffer(7)]],
+    constant float&     grad_scale      [[buffer(8)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= N || V == 0u) return;
+    threadgroup float partial[32];
+    const ulong base = ulong(row) * ulong(V);
+    const uint tgt = targets[row];
+
+    if (tgt >= V) {
+        if (tid == 0u) losses[row] = 0.0f;
+        for (uint j = tid; j < V; j += tpg) {
+            d_logits[base + j] = 0.0f;
+        }
+        return;
+    }
+
+    const float inv_tau = 1.0f / fmax(tau, 1e-6f);
+    float lmax = -INFINITY;
+    for (uint j = tid; j < V; j += tpg) {
+        lmax = fmax(lmax, logits[base + j] * inv_tau);
+    }
+    const float rmax = al_tg_reduce_max(lmax, partial, lane, sg, tpg);
+
+    float lsum = 0.0f;
+    for (uint j = tid; j < V; j += tpg) {
+        lsum += exp(logits[base + j] * inv_tau - rmax);
+    }
+    const float rsum = al_tg_reduce_sum(lsum, partial, lane, sg, tpg);
+    const float log_z = rmax + log(fmax(rsum, 1e-38f));
+    const float inv_sum = 1.0f / fmax(rsum, 1e-38f);
+
+    const float smooth = clamp(label_smoothing, 0.0f, 1.0f);
+    const float q_unif = smooth / float(V);
+    const float q_tgt_add = 1.0f - smooth;
+    const float g_mul = grad_scale * inv_tau;
+
+    float lloss = 0.0f;
+    for (uint j = tid; j < V; j += tpg) {
+        const float z = logits[base + j] * inv_tau;
+        const float p = exp(z - rmax) * inv_sum;
+        const float q = q_unif + ((j == tgt) ? q_tgt_add : 0.0f);
+        if (q > 0.0f) {
+            lloss -= q * (z - log_z);
+        }
+        d_logits[base + j] = g_mul * (p - q);
+    }
+    const float row_loss = al_tg_reduce_sum(lloss, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        losses[row] = row_loss;
+    }
+}
+
+// 10.10 FP32 Port-Hamiltonian Energy & Backward Helpers
+kernel void ph_h_diag_f32(
+    const device float* h_raw  [[buffer(0)]],
+    device float*       h_diag [[buffer(1)]],
+    constant uint&      D      [[buffer(2)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx < D) h_diag[idx] = waf_softplus(h_raw[idx]) + 1e-4f;
+}
+
+kernel void ph_grad_h_f32(
+    const device float* x       [[buffer(0)]],
+    const device float* h_diag  [[buffer(1)]],
+    const device float* alpha   [[buffer(2)]],
+    device float*       sig_out [[buffer(3)]],
+    device float*       g_out   [[buffer(4)]],
+    constant uint&      B       [[buffer(5)]],
+    constant uint&      D       [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(D);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint j = uint(u % ulong(D));
+    const float xv = x[u];
+    const float s = waf_sigmoid(xv);
+    sig_out[u] = s;
+    g_out[u] = fma(h_diag[j], xv, alpha[j] * s);
+}
+
+kernel void ph_bwd_energy_dx_f32(
+    const device float* dg       [[buffer(0)]],
+    const device float* sig      [[buffer(1)]],
+    const device float* h_diag   [[buffer(2)]],
+    const device float* alpha    [[buffer(3)]],
+    device float*       dx_accum [[buffer(4)]],
+    constant uint&      B        [[buffer(5)]],
+    constant uint&      D        [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(D);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint j = uint(u % ulong(D));
+    const float s = sig[u];
+    const float hess_jj = fma(alpha[j], s * (1.0f - s), h_diag[j]);
+    dx_accum[u] = fma(dg[u], hess_jj, dx_accum[u]);
+}
+
+kernel void ph_bwd_energy_params_f32(
+    const device float* dg      [[buffer(0)]],
+    const device float* x       [[buffer(1)]],
+    const device float* sig     [[buffer(2)]],
+    const device float* h_raw   [[buffer(3)]],
+    device float*       d_h_raw [[buffer(4)]],
+    device float*       d_alpha [[buffer(5)]],
+    constant uint&      B       [[buffer(6)]],
+    constant uint&      D       [[buffer(7)]],
+    uint j    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (j >= D) return;
+    threadgroup float partial[32];
+    float acc_h = 0.0f;
+    float acc_a = 0.0f;
+    for (uint b = tid; b < B; b += tpg) {
+        const ulong off = ulong(b) * ulong(D) + ulong(j);
+        const float dgj = dg[off];
+        acc_h = fma(dgj, x[off], acc_h);
+        acc_a = fma(dgj, sig[off], acc_a);
+    }
+    const float sh = al_tg_reduce_sum(acc_h, partial, lane, sg, tpg);
+    const float sa = al_tg_reduce_sum(acc_a, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        d_h_raw[j] += sh * waf_sigmoid(h_raw[j]);
+        d_alpha[j] += sa;
+    }
+}
+
+// 10.11 Fused Decoupled AdamW Optimizer Kernel (FP32)
+kernel void adamw_fused_f32(
+    device float*       param     [[buffer(0)]],
+    const device float* grad      [[buffer(1)]],
+    device float*       m         [[buffer(2)]],
+    device float*       v         [[buffer(3)]],
+    constant uint&      n         [[buffer(4)]],
+    constant float&     beta1     [[buffer(5)]],
+    constant float&     beta2     [[buffer(6)]],
+    constant float&     lr_t      [[buffer(7)]],
+    constant float&     eps_hat   [[buffer(8)]],
+    constant float&     decay_mul [[buffer(9)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    const float g  = grad[idx];
+    const float mi = fma(beta1, m[idx], (1.0f - beta1) * g);
+    const float vi = fma(beta2, v[idx], (1.0f - beta2) * g * g);
+    m[idx] = mi;
+    v[idx] = vi;
+    param[idx] = param[idx] * decay_mul - lr_t * mi / (sqrt(vi) + eps_hat);
+}
+
+// 10.12 GPU Zolotarev-Muon Polar Factor & Nesterov Update Kernels
+kernel void muon_nesterov_prep_f32(
+    const device float* grad     [[buffer(0)]],
+    device float*       m        [[buffer(1)]],
+    device float*       u_out    [[buffer(2)]],
+    constant uint&      n        [[buffer(3)]],
+    constant float&     momentum [[buffer(4)]],
+    constant uint&      nesterov [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    const float g  = grad[idx];
+    const float mi = fma(momentum, m[idx], g);
+    m[idx] = mi;
+    u_out[idx] = (nesterov != 0u) ? fma(momentum, mi, g) : mi;
+}
+
+kernel void muon_apply_update_f32(
+    device float*       param      [[buffer(0)]],
+    const device float* orth       [[buffer(1)]],
+    constant uint&      n          [[buffer(2)]],
+    constant float&     decay_mul  [[buffer(3)]],
+    constant float&     step_scale [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= n) return;
+    param[idx] = fma(-step_scale, orth[idx], param[idx] * decay_mul);
+}
+
+// Power iteration spectral-norm estimator on symmetric PSD Gram matrix S[p, p]:
+// writes scale_out[0] = inv_alpha, scale_out[1] = inv_alpha^2 (0 if matrix is zero).
+kernel void gram_spectral_norm_f32(
+    const device float* S         [[buffer(0)]],
+    device float*       vec_v     [[buffer(1)]],
+    device float*       vec_w     [[buffer(2)]],
+    device float*       scale_out [[buffer(3)]],
+    constant uint&      p         [[buffer(4)]],
+    uint b_tg [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (b_tg != 0u || p == 0u) return;
+    threadgroup float partial[32];
+    threadgroup float sh_max_diag;
+    threadgroup uint  sh_best_row;
+
+    // Find max diagonal entry and compute trace
+    float local_tr = 0.0f;
+    float local_md = -1.0f;
+    uint  local_mr = 0u;
+    for (uint i = tid; i < p; i += tpg) {
+        const float d = fmax(S[ulong(i) * ulong(p) + ulong(i)], 0.0f);
+        local_tr += d;
+        if (d > local_md) {
+            local_md = d;
+            local_mr = i;
+        }
+    }
+    const float trace = al_tg_reduce_sum(local_tr, partial, lane, sg, tpg);
+    const float max_d = al_tg_reduce_max(local_md, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        sh_max_diag = max_d;
+        sh_best_row = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local_md == sh_max_diag && local_md > 0.0f) {
+        sh_best_row = local_mr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (trace <= 1e-30f || max_d <= 1e-30f) {
+        if (tid == 0u) {
+            scale_out[0] = 0.0f;
+            scale_out[1] = 0.0f;
+        }
+        return;
+    }
+
+    // Initialize v = S[best_row, :] normalized
+    const ulong brow = ulong(sh_best_row) * ulong(p);
+    float v_nsq = 0.0f;
+    for (uint j = tid; j < p; j += tpg) {
+        const float val = S[brow + j];
+        vec_v[j] = val;
+        v_nsq = fma(val, val, v_nsq);
+    }
+    const float vn2 = al_tg_reduce_sum(v_nsq, partial, lane, sg, tpg);
+    const float inv_vn = (vn2 > 1e-30f) ? rsqrt(vn2) : rsqrt(float(p));
+    for (uint j = tid; j < p; j += tpg) {
+        vec_v[j] = (vn2 > 1e-30f) ? (vec_v[j] * inv_vn) : inv_vn;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    float lam = max_d;
+    for (uint it = 0u; it < 20u; ++it) {
+        float w_nsq = 0.0f;
+        for (uint i = tid; i < p; i += tpg) {
+            const ulong row_i = ulong(i) * ulong(p);
+            float acc = 0.0f;
+            for (uint j = 0u; j < p; ++j) {
+                acc = fma(S[row_i + j], vec_v[j], acc);
+            }
+            vec_w[i] = acc;
+            w_nsq = fma(acc, acc, w_nsq);
+        }
+        const float wn2 = al_tg_reduce_sum(w_nsq, partial, lane, sg, tpg);
+        if (wn2 <= 1e-30f) {
+            lam = 0.0f;
+            break;
+        }
+        lam = sqrt(wn2);
+        const float inv_n = 1.0f / lam;
+        for (uint i = tid; i < p; i += tpg) {
+            vec_v[i] = vec_w[i] * inv_n;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    if (tid == 0u) {
+        const float lam_bound = fmin(lam * 1.005f, fmax(trace, lam));
+        if (lam_bound <= 1e-30f) {
+            scale_out[0] = 0.0f;
+            scale_out[1] = 0.0f;
+        } else {
+            const float inv_a = rsqrt(lam_bound);
+            scale_out[0] = inv_a;
+            scale_out[1] = inv_a * inv_a;
+        }
+    }
+}
+
+kernel void scale_inplace_by_buf_f32(
+    device float*       data      [[buffer(0)]],
+    const device float* scale_buf [[buffer(1)]],
+    constant uint&      scale_idx [[buffer(2)]],
+    constant uint&      n         [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx < n) data[idx] *= scale_buf[scale_idx];
+}
+
+// Fast 8 KB threadgroup-SRAM SPD inverse A_inv = (A + c_shift * I)^{-1} for p <= 32,
+// with Gill-Murray safe pivot floor so rank-deficient FP32 Gram matrices never overflow.
+kernel void spd_inv_small_f32(
+    const device float* A       [[buffer(0)]],
+    device float*       A_inv   [[buffer(1)]],
+    constant uint&      p       [[buffer(2)]],
+    constant float&     c_shift [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (p == 0u || p > 32u) return;
+    threadgroup float L[1024];
+    threadgroup float Linv[1024];
+    threadgroup uint  sh_zero_col;
+    const uint pp = p * p;
+    const float diag_floor = fmax(c_shift * 0.25f, 1e-7f);
+
+    for (uint idx = tid; idx < pp; idx += tpg) {
+        const uint r = idx / p;
+        const uint c = idx - r * p;
+        L[idx] = A[idx] + ((r == c) ? c_shift : 0.0f);
+        Linv[idx] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 0u; k < p; ++k) {
+        if (tid == 0u) {
+            const float raw_d = L[k * p + k];
+            sh_zero_col = (raw_d < 0.5f * diag_floor) ? 1u : 0u;
+            L[k * p + k] = sqrt(fmax(raw_d, diag_floor));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv_d = 1.0f / L[k * p + k];
+        const bool zc = (sh_zero_col != 0u);
+        for (uint i = k + 1u + tid; i < p; i += tpg) {
+            L[i * p + k] = zc ? 0.0f : (L[i * p + k] * inv_d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_rem = p - 1u - k;
+        const uint sq = m_rem * m_rem;
+        for (uint t = tid; t < sq; t += tpg) {
+            const uint ro = t / m_rem;
+            const uint co = t - ro * m_rem;
+            if (co <= ro) {
+                const uint i = k + 1u + ro;
+                const uint c = k + 1u + co;
+                L[i * p + c] = fma(-L[i * p + k], L[c * p + k], L[i * p + c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < p) {
+        const uint col = tid;
+        Linv[col * p + col] = 1.0f / L[col * p + col];
+        for (uint i = col + 1u; i < p; ++i) {
+            float sum = 0.0f;
+            for (uint kk = col; kk < i; ++kk) {
+                sum = fma(L[i * p + kk], Linv[kk * p + col], sum);
+            }
+            Linv[i * p + col] = -sum / L[i * p + i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < pp; idx += tpg) {
+        const uint r = idx / p;
+        const uint c = idx - r * p;
+        const uint start_k = max(r, c);
+        float acc = 0.0f;
+        for (uint kk = start_k; kk < p; ++kk) {
+            acc = fma(Linv[kk * p + r], Linv[kk * p + c], acc);
+        }
+        A_inv[idx] = acc;
+    }
+}
+
+// Copy A[p, p] + c_shift * I into M[p, p] for right-looking Blocked Cholesky.
+kernel void mat_copy_shift_f32(
+    const device float* A       [[buffer(0)]],
+    device float*       M       [[buffer(1)]],
+    constant uint&      p       [[buffer(2)]],
+    constant float&     c_shift [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong pp = ulong(p) * ulong(p);
+    const ulong u = ulong(idx);
+    if (u >= pp) return;
+    const uint r = uint(u / ulong(p));
+    const uint c = uint(u - ulong(r) * ulong(p));
+    M[u] = A[u] + ((r == c) ? c_shift : 0.0f);
+}
+
+// Panel diagonal Cholesky POTRF in 4 KB SRAM on M[kb..kb+nb, kb..kb+nb] (nb <= 32).
+kernel void chol_panel_potrf_32_f32(
+    device float*   M          [[buffer(0)]],
+    constant uint&  p          [[buffer(1)]],
+    constant uint&  kb         [[buffer(2)]],
+    constant uint&  nb         [[buffer(3)]],
+    constant float& diag_floor [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]]
+) {
+    if (nb == 0u || nb > 32u) return;
+    threadgroup float L[1024];
+    threadgroup uint  sh_zero_col;
+    const uint n2 = nb * nb;
+    for (uint idx = tid; idx < n2; idx += tpg) {
+        const uint r = idx / nb;
+        const uint c = idx - r * nb;
+        L[idx] = M[ulong(kb + r) * ulong(p) + ulong(kb + c)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 0u; k < nb; ++k) {
+        if (tid == 0u) {
+            const float raw_d = L[k * nb + k];
+            sh_zero_col = (raw_d < 0.5f * diag_floor) ? 1u : 0u;
+            L[k * nb + k] = sqrt(fmax(raw_d, diag_floor));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float inv_d = 1.0f / L[k * nb + k];
+        const bool zc = (sh_zero_col != 0u);
+        for (uint i = k + 1u + tid; i < nb; i += tpg) {
+            L[i * nb + k] = zc ? 0.0f : (L[i * nb + k] * inv_d);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_rem = nb - 1u - k;
+        const uint sq = m_rem * m_rem;
+        for (uint t = tid; t < sq; t += tpg) {
+            const uint ro = t / m_rem;
+            const uint co = t - ro * m_rem;
+            if (co <= ro) {
+                const uint i = k + 1u + ro;
+                const uint c = k + 1u + co;
+                L[i * nb + c] = fma(-L[i * nb + k], L[c * nb + k], L[i * nb + c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint idx = tid; idx < n2; idx += tpg) {
+        const uint r = idx / nb;
+        const uint c = idx - r * nb;
+        M[ulong(kb + r) * ulong(p) + ulong(kb + c)] = (r >= c) ? L[idx] : 0.0f;
+    }
+}
+
+// Backward-stable panel TRSM: solve L21 @ L11^T = M[kb+nb..p, kb..kb+nb] in registers;
+// writes L21 back to M[kb+nb..p, kb..kb+nb] AND contiguous panel_l21[rem, nb].
+kernel void chol_panel_trsm_32_f32(
+    device float*  M         [[buffer(0)]],
+    device float*  panel_l21 [[buffer(1)]],
+    constant uint& p         [[buffer(2)]],
+    constant uint& kb        [[buffer(3)]],
+    constant uint& nb        [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    if (nb == 0u || nb > 32u || kb + nb >= p) return;
+    threadgroup float sh_L[1024];
+    const uint n2 = nb * nb;
+    for (uint idx = tid; idx < n2; idx += tpg) {
+        const uint r = idx / nb;
+        const uint c = idx - r * nb;
+        sh_L[idx] = M[ulong(kb + r) * ulong(p) + ulong(kb + c)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint rem = p - (kb + nb);
+    const uint row = tgid * tpg + tid;
+    if (row >= rem) return;
+
+    const ulong g_row = ulong(kb + nb + row) * ulong(p) + ulong(kb);
+    const ulong p_row = ulong(row) * ulong(nb);
+    float r_buf[32];
+    for (uint c = 0u; c < nb; ++c) {
+        float s = M[g_row + ulong(c)];
+        for (uint j = 0u; j < c; ++j) {
+            s = fma(-r_buf[j], sh_L[c * nb + j], s);
+        }
+        const float v = s / sh_L[c * nb + c];
+        r_buf[c] = v;
+        M[g_row + ulong(c)] = v;
+        panel_l21[p_row + ulong(c)] = v;
+    }
+}
+
+// Subtract trailing Schur update upd[rem, rem] from lower triangle of M[start..p, start..p].
+kernel void mat_sub_trailing_f32(
+    device float*       M     [[buffer(0)]],
+    const device float* upd   [[buffer(1)]],
+    constant uint&      p     [[buffer(2)]],
+    constant uint&      start [[buffer(3)]],
+    constant uint&      rem   [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(rem) * ulong(rem);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint r = uint(u / ulong(rem));
+    const uint c = uint(u - ulong(r) * ulong(rem));
+    if (r >= c) {
+        M[ulong(start + r) * ulong(p) + ulong(start + c)] -= upd[u];
+    }
+}
+
+// Invert every 32x32 diagonal block L_{bb} of lower-triangular L[p, p] in parallel into Linv[p, p].
+kernel void chol_trtri_diag_32_f32(
+    const device float* L    [[buffer(0)]],
+    device float*       Linv [[buffer(1)]],
+    constant uint&      p    [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    const uint kb = tgid * 32u;
+    if (kb >= p) return;
+    const uint nb = min(32u, p - kb);
+    const uint n2 = nb * nb;
+    threadgroup float sh_L[1024];
+    threadgroup float sh_Linv[1024];
+    for (uint idx = tid; idx < n2; idx += tpg) {
+        const uint r = idx / nb;
+        const uint c = idx - r * nb;
+        sh_L[idx] = L[ulong(kb + r) * ulong(p) + ulong(kb + c)];
+        sh_Linv[idx] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < nb) {
+        const uint col = tid;
+        sh_Linv[col * nb + col] = 1.0f / sh_L[col * nb + col];
+        for (uint i = col + 1u; i < nb; ++i) {
+            float sum = 0.0f;
+            for (uint kk = col; kk < i; ++kk) {
+                sum = fma(sh_L[i * nb + kk], sh_Linv[kk * nb + col], sum);
+            }
+            sh_Linv[i * nb + col] = -sum / sh_L[i * nb + i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < n2; idx += tpg) {
+        const uint r = idx / nb;
+        const uint c = idx - r * nb;
+        Linv[ulong(kb + r) * ulong(p) + ulong(kb + c)] = (r >= c) ? sh_Linv[idx] : 0.0f;
+    }
+}
+
+// Extract contiguous submatrix dst[rows, cols] = src[r0..r0+rows, c0..c0+cols] (stride ld_src).
+kernel void mat_extract_rect_f32(
+    const device float* src    [[buffer(0)]],
+    device float*       dst    [[buffer(1)]],
+    constant uint&      ld_src [[buffer(2)]],
+    constant uint&      r0     [[buffer(3)]],
+    constant uint&      c0     [[buffer(4)]],
+    constant uint&      rows   [[buffer(5)]],
+    constant uint&      cols   [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(rows) * ulong(cols);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint r = uint(u / ulong(cols));
+    const uint c = uint(u - ulong(r) * ulong(cols));
+    dst[u] = src[ulong(r0 + r) * ulong(ld_src) + ulong(c0 + c)];
+}
+
+// Backward-stable left TRSM: solve L[kb..kb+nb, kb..kb+nb] @ X = rhs[nb, kb]
+// and write X into Linv[kb..kb+nb, 0..kb].
+kernel void chol_trsm_left_32_f32(
+    const device float* L    [[buffer(0)]],
+    const device float* rhs  [[buffer(1)]],
+    device float*       Linv [[buffer(2)]],
+    constant uint&      p    [[buffer(3)]],
+    constant uint&      kb   [[buffer(4)]],
+    constant uint&      nb   [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    if (nb == 0u || nb > 32u || kb == 0u) return;
+    threadgroup float sh_L[1024];
+    const uint n2 = nb * nb;
+    for (uint idx = tid; idx < n2; idx += tpg) {
+        const uint r = idx / nb;
+        const uint c = idx - r * nb;
+        sh_L[idx] = L[ulong(kb + r) * ulong(p) + ulong(kb + c)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col = tgid * tpg + tid;
+    if (col >= kb) return;
+
+    float x_buf[32];
+    for (uint r = 0u; r < nb; ++r) {
+        float s = rhs[ulong(r) * ulong(kb) + ulong(col)];
+        for (uint j = 0u; j < r; ++j) {
+            s = fma(-sh_L[r * nb + j], x_buf[j], s);
+        }
+        const float v = s / sh_L[r * nb + r];
+        x_buf[r] = v;
+        Linv[ulong(kb + r) * ulong(p) + ulong(col)] = v;
+    }
+}
+
+// 10.13 Compact WY Null-Space Prefix Column Zero Mask (FP32)
+kernel void wy_zero_prefix_cols_f32(
+    device float*  mat    [[buffer(0)]],
+    constant uint& rows   [[buffer(1)]],
+    constant uint& cols   [[buffer(2)]],
+    constant uint& k_zero [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(rows) * ulong(cols);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint c = uint(u % ulong(cols));
+    if (c < k_zero) {
+        mat[u] = 0.0f;
+    }
+}
+
+// 10.14 FlashAttention-2 FP32 Forward (+ Exact LSE) & Exact Backward (dQ, dK, dV)
+// Supports bidirectional (mask_mode=0), causal (mask_mode=1), prefix-causal (mask_mode=2), and GQA.
+kernel void flash_attn_fwd_lse_f32(
+    const device float* Q             [[buffer(0)]],
+    const device float* K             [[buffer(1)]],
+    const device float* V             [[buffer(2)]],
+    device float*       O             [[buffer(3)]],
+    device float*       LSE           [[buffer(4)]],
+    constant uint&      L_q           [[buffer(5)]],
+    constant uint&      L_kv          [[buffer(6)]],
+    constant uint&      n_q_heads     [[buffer(7)]],
+    constant uint&      n_kv_heads    [[buffer(8)]],
+    constant uint&      D             [[buffer(9)]],
+    constant float&     scale         [[buffer(10)]],
+    constant uint&      mask_mode     [[buffer(11)]],
+    constant uint&      causal_offset [[buffer(12)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint n_q_blocks = (L_q + 7u) >> 3u;
+    if (n_q_blocks == 0u || L_kv == 0u || D == 0u) return;
+    const uint qh = tgid / n_q_blocks;
+    if (qh >= n_q_heads) return;
+    const uint qb = tgid - qh * n_q_blocks;
+    const uint q_row = qb * 8u + sg;
+    const uint gqa_ratio = max(1u, n_q_heads / max(1u, n_kv_heads));
+    const uint kvh = qh / gqa_ratio;
+
+    const ulong q_off = ulong(qh * L_q + min(q_row, L_q - 1u)) * ulong(D);
+    const ulong kv_head_off = ulong(kvh) * ulong(L_kv) * ulong(D);
+
+    uint my_kv_end = L_kv;
+    if (mask_mode == 1u) {
+        my_kv_end = min(causal_offset + q_row + 1u, L_kv);
+    } else if (mask_mode == 2u && q_row < causal_offset) {
+        my_kv_end = min(q_row + 1u, L_kv);
+    }
+
+    if (D <= 128u) {
+        threadgroup float Ks[16u * 128u];
+        threadgroup float Vs[16u * 128u];
+
+        float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (q_row < L_q) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < D) q_reg[r] = Q[q_off + d] * scale;
+            }
+        }
+
+        uint block_kv_end = L_kv;
+        if (mask_mode == 1u) {
+            const uint q_max = min(qb * 8u + 7u, L_q - 1u);
+            block_kv_end = min(causal_offset + q_max + 1u, L_kv);
+        }
+
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+
+        for (uint k0 = 0u; k0 < block_kv_end; k0 += 16u) {
+            const uint bk = min(16u, block_kv_end - k0);
+            const uint tile_elems = bk * D;
+            const ulong src_base = kv_head_off + ulong(k0) * ulong(D);
+            for (uint idx = tid; idx < tile_elems; idx += 256u) {
+                Ks[idx] = K[src_base + idx];
+                Vs[idx] = V[src_base + idx];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (q_row < L_q) {
+                for (uint jl = 0u; jl < bk; ++jl) {
+                    const uint j = k0 + jl;
+                    if (j >= my_kv_end) break;
+                    const uint row_off = jl * D;
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < D) dot = fma(q_reg[r], Ks[row_off + d], dot);
+                    }
+                    const float s = simd_sum(dot);
+                    const float m_new = max(m_run, s);
+                    const float factor = (m_run == -INFINITY) ? 0.0f : exp(m_run - m_new);
+                    const float p = exp(s - m_new);
+                    l_run = fma(l_run, factor, p);
+                    m_run = m_new;
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < D) o_reg[r] = fma(o_reg[r], factor, p * Vs[row_off + d]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (q_row < L_q) {
+            const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < D) O[q_off + d] = o_reg[r] * inv_l;
+            }
+            if (lane == 0u) {
+                LSE[ulong(qh) * ulong(L_q) + ulong(q_row)] =
+                    (l_run > 0.0f) ? (m_run + log(fmax(l_run, 1e-38f))) : -INFINITY;
+            }
+        }
+    } else {
+        if (q_row >= L_q) return;
+        for (uint d = lane; d < D; d += 32u) {
+            O[q_off + d] = 0.0f;
+        }
+        float m_run = -INFINITY;
+        float l_run = 0.0f;
+        for (uint j = 0u; j < my_kv_end; ++j) {
+            const ulong kv_off = kv_head_off + ulong(j) * ulong(D);
+            float dot = 0.0f;
+            for (uint d = lane; d < D; d += 32u) {
+                dot = fma(Q[q_off + d] * scale, K[kv_off + d], dot);
+            }
+            const float s = simd_sum(dot);
+            const float m_new = max(m_run, s);
+            const float factor = (m_run == -INFINITY) ? 0.0f : exp(m_run - m_new);
+            const float p = exp(s - m_new);
+            l_run = fma(l_run, factor, p);
+            m_run = m_new;
+            for (uint d = lane; d < D; d += 32u) {
+                O[q_off + d] = fma(O[q_off + d], factor, p * V[kv_off + d]);
+            }
+        }
+        const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+        for (uint d = lane; d < D; d += 32u) {
+            O[q_off + d] *= inv_l;
+        }
+        if (lane == 0u) {
+            LSE[ulong(qh) * ulong(L_q) + ulong(q_row)] =
+                (l_run > 0.0f) ? (m_run + log(fmax(l_run, 1e-38f))) : -INFINITY;
+        }
+    }
+}
+
+// FlashAttention-2 Backward Pass 1: Delta[row] = dot(dO[row], O[row])
+kernel void flash_attn_bwd_prep_d_f32(
+    const device float* O     [[buffer(0)]],
+    const device float* dO    [[buffer(1)]],
+    device float*       Delta [[buffer(2)]],
+    constant uint&      rows  [[buffer(3)]],
+    constant uint&      D     [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint row = tgid * 8u + sg;
+    if (row >= rows) return;
+    const ulong off = ulong(row) * ulong(D);
+    float acc = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+        acc = fma(dO[off + d], O[off + d], acc);
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        Delta[row] = total;
+    }
+}
+
+// FlashAttention-2 Backward Pass 2 (Zero Atomics): dQ[qh, i, :]
+kernel void flash_attn_bwd_dq_f32(
+    const device float* Q             [[buffer(0)]],
+    const device float* K             [[buffer(1)]],
+    const device float* V             [[buffer(2)]],
+    const device float* dO            [[buffer(3)]],
+    const device float* LSE           [[buffer(4)]],
+    const device float* Delta         [[buffer(5)]],
+    device float*       dQ            [[buffer(6)]],
+    constant uint&      L_q           [[buffer(7)]],
+    constant uint&      L_kv          [[buffer(8)]],
+    constant uint&      n_q_heads     [[buffer(9)]],
+    constant uint&      n_kv_heads    [[buffer(10)]],
+    constant uint&      D             [[buffer(11)]],
+    constant float&     scale         [[buffer(12)]],
+    constant uint&      mask_mode     [[buffer(13)]],
+    constant uint&      causal_offset [[buffer(14)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint n_q_blocks = (L_q + 7u) >> 3u;
+    if (n_q_blocks == 0u || L_kv == 0u || D == 0u) return;
+    const uint qh = tgid / n_q_blocks;
+    if (qh >= n_q_heads) return;
+    const uint qb = tgid - qh * n_q_blocks;
+    const uint q_row = qb * 8u + sg;
+    const uint gqa_ratio = max(1u, n_q_heads / max(1u, n_kv_heads));
+    const uint kvh = qh / gqa_ratio;
+
+    const ulong q_off = ulong(qh * L_q + min(q_row, L_q - 1u)) * ulong(D);
+    const ulong kv_head_off = ulong(kvh) * ulong(L_kv) * ulong(D);
+    const ulong lse_idx = ulong(qh) * ulong(L_q) + ulong(min(q_row, L_q - 1u));
+
+    uint my_kv_end = L_kv;
+    if (mask_mode == 1u) {
+        my_kv_end = min(causal_offset + q_row + 1u, L_kv);
+    } else if (mask_mode == 2u && q_row < causal_offset) {
+        my_kv_end = min(q_row + 1u, L_kv);
+    }
+
+    if (D <= 128u) {
+        threadgroup float Ks[16u * 128u];
+        threadgroup float Vs[16u * 128u];
+
+        float q_reg[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+        float do_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float dq_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float lse_i = 0.0f;
+        float delta_i = 0.0f;
+        if (q_row < L_q) {
+            lse_i = LSE[lse_idx];
+            delta_i = Delta[lse_idx];
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < D) {
+                    q_reg[r]  = Q[q_off + d] * scale;
+                    do_reg[r] = dO[q_off + d];
+                }
+            }
+        }
+
+        uint block_kv_end = L_kv;
+        if (mask_mode == 1u) {
+            const uint q_max = min(qb * 8u + 7u, L_q - 1u);
+            block_kv_end = min(causal_offset + q_max + 1u, L_kv);
+        }
+
+        for (uint k0 = 0u; k0 < block_kv_end; k0 += 16u) {
+            const uint bk = min(16u, block_kv_end - k0);
+            const uint tile_elems = bk * D;
+            const ulong src_base = kv_head_off + ulong(k0) * ulong(D);
+            for (uint idx = tid; idx < tile_elems; idx += 256u) {
+                Ks[idx] = K[src_base + idx];
+                Vs[idx] = V[src_base + idx];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (q_row < L_q) {
+                for (uint jl = 0u; jl < bk; ++jl) {
+                    const uint j = k0 + jl;
+                    if (j >= my_kv_end) break;
+                    const uint row_off = jl * D;
+                    float dot_qk = 0.0f;
+                    float dot_dov = 0.0f;
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < D) {
+                            dot_qk  = fma(q_reg[r],  Ks[row_off + d], dot_qk);
+                            dot_dov = fma(do_reg[r], Vs[row_off + d], dot_dov);
+                        }
+                    }
+                    const float s = simd_sum(dot_qk);
+                    const float dp = simd_sum(dot_dov);
+                    const float p = exp(s - lse_i);
+                    const float sds = scale * p * (dp - delta_i);
+                    #pragma unroll
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const uint d = lane + r * 32u;
+                        if (d < D) dq_reg[r] = fma(sds, Ks[row_off + d], dq_reg[r]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (q_row < L_q) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < D) dQ[q_off + d] = dq_reg[r];
+            }
+        }
+    } else {
+        if (q_row >= L_q) return;
+        const float lse_i = LSE[lse_idx];
+        const float delta_i = Delta[lse_idx];
+        for (uint d = lane; d < D; d += 32u) {
+            dQ[q_off + d] = 0.0f;
+        }
+        for (uint j = 0u; j < my_kv_end; ++j) {
+            const ulong kv_off = kv_head_off + ulong(j) * ulong(D);
+            float dot_qk = 0.0f;
+            float dot_dov = 0.0f;
+            for (uint d = lane; d < D; d += 32u) {
+                dot_qk  = fma(Q[q_off + d] * scale, K[kv_off + d], dot_qk);
+                dot_dov = fma(dO[q_off + d], V[kv_off + d], dot_dov);
+            }
+            const float s = simd_sum(dot_qk);
+            const float dp = simd_sum(dot_dov);
+            const float p = exp(s - lse_i);
+            const float sds = scale * p * (dp - delta_i);
+            for (uint d = lane; d < D; d += 32u) {
+                dQ[q_off + d] = fma(sds, K[kv_off + d], dQ[q_off + d]);
+            }
+        }
+    }
+}
+
+// FlashAttention-2 Backward Pass 3 (Zero Atomics, GQA-Native): dK[kvh, j, :], dV[kvh, j, :]
+kernel void flash_attn_bwd_dkv_f32(
+    const device float* Q             [[buffer(0)]],
+    const device float* K             [[buffer(1)]],
+    const device float* V             [[buffer(2)]],
+    const device float* dO            [[buffer(3)]],
+    const device float* LSE           [[buffer(4)]],
+    const device float* Delta         [[buffer(5)]],
+    device float*       dK            [[buffer(6)]],
+    device float*       dV            [[buffer(7)]],
+    constant uint&      L_q           [[buffer(8)]],
+    constant uint&      L_kv          [[buffer(9)]],
+    constant uint&      n_q_heads     [[buffer(10)]],
+    constant uint&      n_kv_heads    [[buffer(11)]],
+    constant uint&      D             [[buffer(12)]],
+    constant float&     scale         [[buffer(13)]],
+    constant uint&      mask_mode     [[buffer(14)]],
+    constant uint&      causal_offset [[buffer(15)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    const uint n_kv_blocks = (L_kv + 7u) >> 3u;
+    if (n_kv_blocks == 0u || L_q == 0u || D == 0u) return;
+    const uint kvh = tgid / n_kv_blocks;
+    if (kvh >= n_kv_heads) return;
+    const uint kb = tgid - kvh * n_kv_blocks;
+    const uint kv_row = kb * 8u + sg;
+    const uint gqa_ratio = max(1u, n_q_heads / max(1u, n_kv_heads));
+
+    const ulong kv_off = ulong(kvh * L_kv + min(kv_row, L_kv - 1u)) * ulong(D);
+
+    uint q_start_tile = 0u;
+    if (mask_mode == 1u) {
+        const uint kv_min = kb * 8u;
+        if (kv_min > causal_offset) {
+            q_start_tile = (kv_min - causal_offset) & ~15u;
+        }
+    }
+
+    if (D <= 128u) {
+        threadgroup float Qs[16u * 128u];
+        threadgroup float dOs[16u * 128u];
+        threadgroup float LSEs[16u];
+        threadgroup float Deltas[16u];
+
+        float k_reg[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+        float v_reg[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+        float dk_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float dv_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (kv_row < L_kv) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < D) {
+                    k_reg[r] = K[kv_off + d] * scale;
+                    v_reg[r] = V[kv_off + d];
+                }
+            }
+        }
+
+        for (uint g = 0u; g < gqa_ratio; ++g) {
+            const uint qh = kvh * gqa_ratio + g;
+            if (qh >= n_q_heads) break;
+            const ulong q_head_off = ulong(qh) * ulong(L_q) * ulong(D);
+            const ulong lse_head_off = ulong(qh) * ulong(L_q);
+
+            for (uint q0 = q_start_tile; q0 < L_q; q0 += 16u) {
+                const uint bq = min(16u, L_q - q0);
+                const uint tile_elems = bq * D;
+                const ulong q_src = q_head_off + ulong(q0) * ulong(D);
+                for (uint idx = tid; idx < tile_elems; idx += 256u) {
+                    Qs[idx]  = Q[q_src + idx];
+                    dOs[idx] = dO[q_src + idx];
+                }
+                if (tid < bq) {
+                    LSEs[tid]   = LSE[lse_head_off + ulong(q0 + tid)];
+                    Deltas[tid] = Delta[lse_head_off + ulong(q0 + tid)];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (kv_row < L_kv) {
+                    for (uint il = 0u; il < bq; ++il) {
+                        const uint i = q0 + il;
+                        const bool valid = (mask_mode == 0u)
+                            || (mask_mode == 1u && kv_row <= causal_offset + i)
+                            || (mask_mode == 2u && (i >= causal_offset || kv_row <= i));
+                        if (!valid) continue;
+                        const uint row_off = il * D;
+                        float dot_qk = 0.0f;
+                        float dot_dov = 0.0f;
+                        #pragma unroll
+                        for (uint r = 0u; r < 4u; ++r) {
+                            const uint d = lane + r * 32u;
+                            if (d < D) {
+                                dot_qk  = fma(Qs[row_off + d],  k_reg[r], dot_qk);
+                                dot_dov = fma(dOs[row_off + d], v_reg[r], dot_dov);
+                            }
+                        }
+                        const float s = simd_sum(dot_qk);
+                        const float dp = simd_sum(dot_dov);
+                        const float p = exp(s - LSEs[il]);
+                        const float sds = scale * p * (dp - Deltas[il]);
+                        #pragma unroll
+                        for (uint r = 0u; r < 4u; ++r) {
+                            const uint d = lane + r * 32u;
+                            if (d < D) {
+                                dv_reg[r] = fma(p,   dOs[row_off + d], dv_reg[r]);
+                                dk_reg[r] = fma(sds, Qs[row_off + d],  dk_reg[r]);
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (kv_row < L_kv) {
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint d = lane + r * 32u;
+                if (d < D) {
+                    dK[kv_off + d] = dk_reg[r];
+                    dV[kv_off + d] = dv_reg[r];
+                }
+            }
+        }
+    } else {
+        if (kv_row >= L_kv) return;
+        for (uint d = lane; d < D; d += 32u) {
+            dK[kv_off + d] = 0.0f;
+            dV[kv_off + d] = 0.0f;
+        }
+        for (uint g = 0u; g < gqa_ratio; ++g) {
+            const uint qh = kvh * gqa_ratio + g;
+            if (qh >= n_q_heads) break;
+            const ulong q_head_off = ulong(qh) * ulong(L_q) * ulong(D);
+            const ulong lse_head_off = ulong(qh) * ulong(L_q);
+            for (uint i = q_start_tile; i < L_q; ++i) {
+                const bool valid = (mask_mode == 0u)
+                    || (mask_mode == 1u && kv_row <= causal_offset + i)
+                    || (mask_mode == 2u && (i >= causal_offset || kv_row <= i));
+                if (!valid) continue;
+                const ulong q_off = q_head_off + ulong(i) * ulong(D);
+                float dot_qk = 0.0f;
+                float dot_dov = 0.0f;
+                for (uint d = lane; d < D; d += 32u) {
+                    dot_qk  = fma(Q[q_off + d],  K[kv_off + d] * scale, dot_qk);
+                    dot_dov = fma(dO[q_off + d], V[kv_off + d],         dot_dov);
+                }
+                const float s = simd_sum(dot_qk);
+                const float dp = simd_sum(dot_dov);
+                const float p = exp(s - LSE[lse_head_off + i]);
+                const float sds = scale * p * (dp - Delta[lse_head_off + i]);
+                for (uint d = lane; d < D; d += 32u) {
+                    dV[kv_off + d] = fma(p,   dO[q_off + d], dV[kv_off + d]);
+                    dK[kv_off + d] = fma(sds, Q[q_off + d],  dK[kv_off + d]);
+                }
+            }
+        }
+    }
+}
+
+// 10.15 Exact 2D/3D RoPE FP32 Forward & Inverse Backward
+// flags: bit0=head_major, bit1=split_half, bit2=inverse(bwd), bit3=separate_cos_sin
+kernel void rope_2d_f32(
+    const device float* src      [[buffer(0)]],
+    const device float* cos_buf  [[buffer(1)]],
+    const device float* sin_buf  [[buffer(2)]],
+    device float*       dst      [[buffer(3)]],
+    constant uint&      seq      [[buffer(4)]],
+    constant uint&      n_heads  [[buffer(5)]],
+    constant uint&      head_dim [[buffer(6)]],
+    constant uint&      flags    [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint hd2 = head_dim >> 1u;
+    const ulong total_pairs = ulong(n_heads) * ulong(seq) * ulong(hd2);
+    const ulong u_gid = ulong(gid);
+    if (u_gid >= total_pairs || hd2 == 0u) return;
+
+    const bool head_major = (flags & 1u) != 0u;
+    const bool split_half = ((flags >> 1u) & 1u) != 0u;
+    const bool inverse    = ((flags >> 2u) & 1u) != 0u;
+    const bool sep_cs     = ((flags >> 3u) & 1u) != 0u;
+
+    const uint k = uint(u_gid % ulong(hd2));
+    const ulong rem = u_gid / ulong(hd2);
+    uint t, h;
+    ulong base;
+    if (head_major) {
+        t = uint(rem % ulong(seq));
+        h = uint(rem / ulong(seq));
+        base = (ulong(h) * ulong(seq) + ulong(t)) * ulong(head_dim);
+    } else {
+        h = uint(rem % ulong(n_heads));
+        t = uint(rem / ulong(n_heads));
+        base = (ulong(t) * ulong(n_heads) + ulong(h)) * ulong(head_dim);
+    }
+
+    const ulong i0 = split_half ? (base + ulong(k)) : (base + ulong(2u * k));
+    const ulong i1 = split_half ? (base + ulong(hd2 + k)) : (base + ulong(2u * k + 1u));
+    const ulong cs_off = ulong(t) * ulong(head_dim) + ulong(2u * k);
+    const float c = cos_buf[cs_off];
+    const float s = sep_cs ? sin_buf[cs_off] : cos_buf[cs_off + 1u];
+
+    const float a = src[i0];
+    const float b = src[i1];
+    if (inverse) {
+        dst[i0] = fma(a, c, b * s);
+        dst[i1] = fma(-a, s, b * c);
+    } else {
+        dst[i0] = fma(a, c, -b * s);
+        dst[i1] = fma(a, s, b * c);
+    }
+}
+
+// 10.16 Birkhoff-Sinkhorn O(1)-Memory Implicit CG / Schur-Complement Backward (FP32)
+// Solves (I - P^T P + (1/N) 1 1^T + 1e-6 I) beta = P^T r - c, alpha = -r - P beta,
+// dS = (P / tau) * (dP + alpha_i + beta_j).
+kernel void birkhoff_sinkhorn_ift_bwd_f32(
+    const device float* P            [[buffer(0)]],
+    const device float* dP           [[buffer(1)]],
+    device float*       dS           [[buffer(2)]],
+    device float*       scratch      [[buffer(3)]],
+    constant uint&      B            [[buffer(4)]],
+    constant uint&      N            [[buffer(5)]],
+    constant float&     tau          [[buffer(6)]],
+    constant uint&      cg_max_iters [[buffer(7)]],
+    constant float&     cg_tol       [[buffer(8)]],
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (b >= B || N == 0u) return;
+    const ulong n_u64 = ulong(N);
+    const ulong nn = n_u64 * n_u64;
+    const device float* Pb  = P  + ulong(b) * nn;
+    const device float* dPb = dP + ulong(b) * nn;
+    device float*       dSb = dS + ulong(b) * nn;
+
+    if (N == 1u) {
+        if (tid == 0u) dSb[0] = 0.0f;
+        return;
+    }
+
+    const float inv_tau = 1.0f / fmax(tau, 1e-6f);
+    const float inv_n = 1.0f / float(N);
+    const uint max_it = max(cg_max_iters, 1u);
+    threadgroup float partial[32];
+
+    if (N <= 512u) {
+        threadgroup float sh_r[512];
+        threadgroup float sh_res[512];
+        threadgroup float sh_pv[512];
+        threadgroup float sh_beta[512];
+        threadgroup float sh_tmp[512];
+        threadgroup float sh_ap[512];
+
+        // 1. r_i = sum_j P_{ij} dP_{ij}, c_j = sum_i P_{ij} dP_{ij} (stored in sh_ap)
+        for (uint i = tid; i < N; i += tpg) {
+            const device float* pr = Pb + ulong(i) * n_u64;
+            const device float* dr = dPb + ulong(i) * n_u64;
+            float ri = 0.0f;
+            for (uint j = 0u; j < N; ++j) {
+                ri = fma(pr[j], dr[j], ri);
+            }
+            sh_r[i] = ri;
+        }
+        for (uint j = tid; j < N; j += tpg) {
+            float cj = 0.0f;
+            for (uint i = 0u; i < N; ++i) {
+                const ulong idx = ulong(i) * n_u64 + ulong(j);
+                cj = fma(Pb[idx], dPb[idx], cj);
+            }
+            sh_ap[j] = cj;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. rhs = P^T r - c, zero-mean centered
+        float local_sum = 0.0f;
+        for (uint j = tid; j < N; j += tpg) {
+            float ptr = 0.0f;
+            for (uint i = 0u; i < N; ++i) {
+                ptr = fma(Pb[ulong(i) * n_u64 + ulong(j)], sh_r[i], ptr);
+            }
+            const float val = ptr - sh_ap[j];
+            sh_res[j] = val;
+            local_sum += val;
+        }
+        const float res_mean = al_tg_reduce_sum(local_sum, partial, lane, sg, tpg) * inv_n;
+
+        float local_rr = 0.0f;
+        for (uint j = tid; j < N; j += tpg) {
+            const float rv = sh_res[j] - res_mean;
+            sh_res[j] = rv;
+            sh_pv[j] = rv;
+            sh_beta[j] = 0.0f;
+            local_rr = fma(rv, rv, local_rr);
+        }
+        float rr = al_tg_reduce_sum(local_rr, partial, lane, sg, tpg);
+        const float tol_sq = fmax(cg_tol * cg_tol * fmax(rr, 1.0f), 1e-24f);
+
+        // 3. Matrix-free Conjugate Gradient on (I - P^T P + (1/N) 1 1^T + 1e-6 I) beta = rhs
+        for (uint it = 0u; it < max_it; ++it) {
+            if (rr <= tol_sq) break;
+
+            for (uint i = tid; i < N; i += tpg) {
+                const device float* pr = Pb + ulong(i) * n_u64;
+                float acc = 0.0f;
+                for (uint j = 0u; j < N; ++j) {
+                    acc = fma(pr[j], sh_pv[j], acc);
+                }
+                sh_tmp[i] = acc;
+            }
+            float local_p = 0.0f;
+            for (uint j = tid; j < N; j += tpg) {
+                local_p += sh_pv[j];
+            }
+            const float p_mean = al_tg_reduce_sum(local_p, partial, lane, sg, tpg) * inv_n;
+
+            float local_pap = 0.0f;
+            for (uint j = tid; j < N; j += tpg) {
+                float pt_tp = 0.0f;
+                for (uint i = 0u; i < N; ++i) {
+                    pt_tp = fma(Pb[ulong(i) * n_u64 + ulong(j)], sh_tmp[i], pt_tp);
+                }
+                const float apj = fma(1.0f + 1e-6f, sh_pv[j], p_mean - pt_tp);
+                sh_ap[j] = apj;
+                local_pap = fma(sh_pv[j], apj, local_pap);
+            }
+            const float pap = al_tg_reduce_sum(local_pap, partial, lane, sg, tpg);
+            if (pap <= 1e-30f) break;
+
+            const float alpha_cg = rr / pap;
+            float local_rr_new = 0.0f;
+            for (uint j = tid; j < N; j += tpg) {
+                sh_beta[j] = fma(alpha_cg, sh_pv[j], sh_beta[j]);
+                const float r_next = fma(-alpha_cg, sh_ap[j], sh_res[j]);
+                sh_res[j] = r_next;
+                local_rr_new = fma(r_next, r_next, local_rr_new);
+            }
+            const float rr_new = al_tg_reduce_sum(local_rr_new, partial, lane, sg, tpg);
+            const float beta_cg = rr_new / fmax(rr, 1e-30f);
+            for (uint j = tid; j < N; j += tpg) {
+                sh_pv[j] = fma(beta_cg, sh_pv[j], sh_res[j]);
+            }
+            rr = rr_new;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 4. alpha_i = -r_i - (P beta)_i (stored in sh_tmp)
+        for (uint i = tid; i < N; i += tpg) {
+            const device float* pr = Pb + ulong(i) * n_u64;
+            float pb = 0.0f;
+            for (uint j = 0u; j < N; ++j) {
+                pb = fma(pr[j], sh_beta[j], pb);
+            }
+            sh_tmp[i] = -sh_r[i] - pb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 5. dS_{ij} = (P_{ij} / tau) * (dP_{ij} + alpha_i + beta_j)
+        for (ulong ij = ulong(tid); ij < nn; ij += ulong(tpg)) {
+            const uint i = uint(ij / n_u64);
+            const uint j = uint(ij - ulong(i) * n_u64);
+            dSb[ij] = Pb[ij] * inv_tau * (dPb[ij] + sh_tmp[i] + sh_beta[j]);
+        }
+        return;
+    }
+
+    // Arbitrary-N global-memory fallback (N > 512)
+    device float* g_base = scratch + ulong(b) * 6u * n_u64;
+    device float* g_r    = g_base + 0u * n_u64;
+    device float* g_res  = g_base + 1u * n_u64;
+    device float* g_pv   = g_base + 2u * n_u64;
+    device float* g_beta = g_base + 3u * n_u64;
+    device float* g_tmp  = g_base + 4u * n_u64;
+    device float* g_ap   = g_base + 5u * n_u64;
+
+    for (uint i = tid; i < N; i += tpg) {
+        const device float* pr = Pb + ulong(i) * n_u64;
+        const device float* dr = dPb + ulong(i) * n_u64;
+        float ri = 0.0f;
+        for (uint j = 0u; j < N; ++j) ri = fma(pr[j], dr[j], ri);
+        g_r[i] = ri;
+    }
+    for (uint j = tid; j < N; j += tpg) {
+        float cj = 0.0f;
+        for (uint i = 0u; i < N; ++i) {
+            const ulong idx = ulong(i) * n_u64 + ulong(j);
+            cj = fma(Pb[idx], dPb[idx], cj);
+        }
+        g_ap[j] = cj;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    float local_sum = 0.0f;
+    for (uint j = tid; j < N; j += tpg) {
+        float ptr = 0.0f;
+        for (uint i = 0u; i < N; ++i) ptr = fma(Pb[ulong(i) * n_u64 + ulong(j)], g_r[i], ptr);
+        const float val = ptr - g_ap[j];
+        g_res[j] = val;
+        local_sum += val;
+    }
+    const float res_mean = al_tg_reduce_sum(local_sum, partial, lane, sg, tpg) * inv_n;
+
+    float local_rr = 0.0f;
+    for (uint j = tid; j < N; j += tpg) {
+        const float rv = g_res[j] - res_mean;
+        g_res[j] = rv;
+        g_pv[j] = rv;
+        g_beta[j] = 0.0f;
+        local_rr = fma(rv, rv, local_rr);
+    }
+    float rr = al_tg_reduce_sum(local_rr, partial, lane, sg, tpg);
+    const float tol_sq = fmax(cg_tol * cg_tol * fmax(rr, 1.0f), 1e-24f);
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (uint it = 0u; it < max_it; ++it) {
+        if (rr <= tol_sq) break;
+        for (uint i = tid; i < N; i += tpg) {
+            const device float* pr = Pb + ulong(i) * n_u64;
+            float acc = 0.0f;
+            for (uint j = 0u; j < N; ++j) acc = fma(pr[j], g_pv[j], acc);
+            g_tmp[i] = acc;
+        }
+        float local_p = 0.0f;
+        for (uint j = tid; j < N; j += tpg) local_p += g_pv[j];
+        const float p_mean = al_tg_reduce_sum(local_p, partial, lane, sg, tpg) * inv_n;
+        threadgroup_barrier(mem_flags::mem_device);
+
+        float local_pap = 0.0f;
+        for (uint j = tid; j < N; j += tpg) {
+            float pt_tp = 0.0f;
+            for (uint i = 0u; i < N; ++i) pt_tp = fma(Pb[ulong(i) * n_u64 + ulong(j)], g_tmp[i], pt_tp);
+            const float apj = fma(1.0f + 1e-6f, g_pv[j], p_mean - pt_tp);
+            g_ap[j] = apj;
+            local_pap = fma(g_pv[j], apj, local_pap);
+        }
+        const float pap = al_tg_reduce_sum(local_pap, partial, lane, sg, tpg);
+        if (pap <= 1e-30f) break;
+
+        const float alpha_cg = rr / pap;
+        float local_rr_new = 0.0f;
+        for (uint j = tid; j < N; j += tpg) {
+            g_beta[j] = fma(alpha_cg, g_pv[j], g_beta[j]);
+            const float r_next = fma(-alpha_cg, g_ap[j], g_res[j]);
+            g_res[j] = r_next;
+            local_rr_new = fma(r_next, r_next, local_rr_new);
+        }
+        const float rr_new = al_tg_reduce_sum(local_rr_new, partial, lane, sg, tpg);
+        const float beta_cg = rr_new / fmax(rr, 1e-30f);
+        for (uint j = tid; j < N; j += tpg) {
+            g_pv[j] = fma(beta_cg, g_pv[j], g_res[j]);
+        }
+        rr = rr_new;
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+
+    for (uint i = tid; i < N; i += tpg) {
+        const device float* pr = Pb + ulong(i) * n_u64;
+        float pb = 0.0f;
+        for (uint j = 0u; j < N; ++j) pb = fma(pr[j], g_beta[j], pb);
+        g_tmp[i] = -g_r[i] - pb;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (ulong ij = ulong(tid); ij < nn; ij += ulong(tpg)) {
+        const uint i = uint(ij / n_u64);
+        const uint j = uint(ij - ulong(i) * n_u64);
+        dSb[ij] = Pb[ij] * inv_tau * (dPb[ij] + g_tmp[i] + g_beta[j]);
+    }
+}
+
+// 10.17 Fractional Caputo SOE Scan Forward & Exact Reverse-Time Adjoint Backward (FP32)
+kernel void fractional_soe_scan_fwd_f32(
+    const device float* x_drive    [[buffer(0)]],
+    const device float* exp_s_dt   [[buffer(1)]],
+    const device float* weights    [[buffer(2)]],
+    const device float* h_init     [[buffer(3)]],
+    device float*       y_out      [[buffer(4)]],
+    device float*       h_final    [[buffer(5)]],
+    constant uint&      B          [[buffer(6)]],
+    constant uint&      S          [[buffer(7)]],
+    constant uint&      D          [[buffer(8)]],
+    constant uint&      M          [[buffer(9)]],
+    constant uint&      has_h_init [[buffer(10)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    if (B == 0u || S == 0u || D == 0u || M == 0u) return;
+    threadgroup float sh_dec[256];
+    threadgroup float sh_w[256];
+    const bool cache_p = (M <= 256u);
+    if (cache_p) {
+        for (uint m = tid; m < M; m += tpg) {
+            sh_dec[m] = exp_s_dt[m];
+            sh_w[m]   = weights[m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong bd = ulong(tgid) * ulong(tpg) + ulong(tid);
+    const ulong total_bd = ulong(B) * ulong(D);
+    if (bd >= total_bd) return;
+
+    const ulong b = bd / ulong(D);
+    const ulong ch = bd - b * ulong(D);
+    const ulong h_off = bd * ulong(M);
+
+    if (M <= 64u) {
+        float h[64];
+        for (uint m = 0u; m < M; ++m) {
+            h[m] = (has_h_init != 0u) ? h_init[h_off + m] : 0.0f;
+        }
+        for (uint t = 0u; t < S; ++t) {
+            const ulong idx = (b * ulong(S) + ulong(t)) * ulong(D) + ch;
+            const float xv = x_drive[idx];
+            float acc = 0.0f;
+            for (uint m = 0u; m < M; ++m) {
+                const float hm = fma(sh_dec[m], h[m], xv);
+                h[m] = hm;
+                acc = fma(sh_w[m], hm, acc);
+            }
+            y_out[idx] = acc;
+        }
+        for (uint m = 0u; m < M; ++m) {
+            h_final[h_off + m] = h[m];
+        }
+    } else {
+        for (uint m = 0u; m < M; ++m) {
+            h_final[h_off + m] = (has_h_init != 0u) ? h_init[h_off + m] : 0.0f;
+        }
+        for (uint t = 0u; t < S; ++t) {
+            const ulong idx = (b * ulong(S) + ulong(t)) * ulong(D) + ch;
+            const float xv = x_drive[idx];
+            float acc = 0.0f;
+            for (uint m = 0u; m < M; ++m) {
+                const float dec = cache_p ? sh_dec[m] : exp_s_dt[m];
+                const float wm  = cache_p ? sh_w[m]   : weights[m];
+                const float hm  = fma(dec, h_final[h_off + m], xv);
+                h_final[h_off + m] = hm;
+                acc = fma(wm, hm, acc);
+            }
+            y_out[idx] = acc;
+        }
+    }
+}
+
+kernel void fractional_soe_scan_bwd_dx_f32(
+    const device float* dy           [[buffer(0)]],
+    const device float* dh_final     [[buffer(1)]],
+    const device float* exp_s_dt     [[buffer(2)]],
+    const device float* weights      [[buffer(3)]],
+    device float*       dx           [[buffer(4)]],
+    device float*       dh_init      [[buffer(5)]],
+    constant uint&      B            [[buffer(6)]],
+    constant uint&      S            [[buffer(7)]],
+    constant uint&      D            [[buffer(8)]],
+    constant uint&      M            [[buffer(9)]],
+    constant uint&      has_dh_final [[buffer(10)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    if (B == 0u || S == 0u || D == 0u || M == 0u) return;
+    threadgroup float sh_dec[256];
+    threadgroup float sh_w[256];
+    const bool cache_p = (M <= 256u);
+    if (cache_p) {
+        for (uint m = tid; m < M; m += tpg) {
+            sh_dec[m] = exp_s_dt[m];
+            sh_w[m]   = weights[m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong bd = ulong(tgid) * ulong(tpg) + ulong(tid);
+    const ulong total_bd = ulong(B) * ulong(D);
+    if (bd >= total_bd) return;
+
+    const ulong b = bd / ulong(D);
+    const ulong ch = bd - b * ulong(D);
+    const ulong h_off = bd * ulong(M);
+
+    if (M <= 64u) {
+        float carry[64];
+        for (uint m = 0u; m < M; ++m) {
+            carry[m] = (has_dh_final != 0u) ? dh_final[h_off + m] : 0.0f;
+        }
+        for (uint step = 0u; step < S; ++step) {
+            const uint t = S - 1u - step;
+            const ulong idx = (b * ulong(S) + ulong(t)) * ulong(D) + ch;
+            const float dyv = dy[idx];
+            float dx_acc = 0.0f;
+            for (uint m = 0u; m < M; ++m) {
+                const float bar_h = fma(sh_w[m], dyv, carry[m]);
+                dx_acc += bar_h;
+                carry[m] = sh_dec[m] * bar_h;
+            }
+            dx[idx] = dx_acc;
+        }
+        for (uint m = 0u; m < M; ++m) {
+            dh_init[h_off + m] = carry[m];
+        }
+    } else {
+        for (uint m = 0u; m < M; ++m) {
+            dh_init[h_off + m] = (has_dh_final != 0u) ? dh_final[h_off + m] : 0.0f;
+        }
+        for (uint step = 0u; step < S; ++step) {
+            const uint t = S - 1u - step;
+            const ulong idx = (b * ulong(S) + ulong(t)) * ulong(D) + ch;
+            const float dyv = dy[idx];
+            float dx_acc = 0.0f;
+            for (uint m = 0u; m < M; ++m) {
+                const float dec = cache_p ? sh_dec[m] : exp_s_dt[m];
+                const float wm  = cache_p ? sh_w[m]   : weights[m];
+                const float bar_h = fma(wm, dyv, dh_init[h_off + m]);
+                dx_acc += bar_h;
+                dh_init[h_off + m] = dec * bar_h;
+            }
+            dx[idx] = dx_acc;
+        }
+    }
+}
+
+// Zero-atomic per-pole reduction for dweights[m] = sum_{b,d,t} h_{b,d,t,m} * dy_{b,t,d}
+kernel void fractional_soe_scan_bwd_dweights_f32(
+    const device float* x_drive    [[buffer(0)]],
+    const device float* dy         [[buffer(1)]],
+    const device float* h_init     [[buffer(2)]],
+    const device float* exp_s_dt   [[buffer(3)]],
+    device float*       dweights   [[buffer(4)]],
+    constant uint&      B          [[buffer(5)]],
+    constant uint&      S          [[buffer(6)]],
+    constant uint&      D          [[buffer(7)]],
+    constant uint&      M          [[buffer(8)]],
+    constant uint&      has_h_init [[buffer(9)]],
+    constant uint&      accum      [[buffer(10)]],
+    uint m    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (m >= M) return;
+    threadgroup float partial[32];
+    const float dec = exp_s_dt[m];
+    const ulong total_bd = ulong(B) * ulong(D);
+    float local_dw = 0.0f;
+    for (ulong bd = ulong(tid); bd < total_bd; bd += ulong(tpg)) {
+        const ulong b = bd / ulong(D);
+        const ulong ch = bd - b * ulong(D);
+        float h = (has_h_init != 0u) ? h_init[bd * ulong(M) + ulong(m)] : 0.0f;
+        for (uint t = 0u; t < S; ++t) {
+            const ulong idx = (b * ulong(S) + ulong(t)) * ulong(D) + ch;
+            h = fma(dec, h, x_drive[idx]);
+            local_dw = fma(h, dy[idx], local_dw);
+        }
+    }
+    const float total_dw = al_tg_reduce_sum(local_dw, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        dweights[m] = (accum != 0u) ? (dweights[m] + total_dw) : total_dw;
+    }
+}
+
+// 10.18 SIGReg-ETF Kerdock FWHT Analysis & Synthesis (FP32, D power-of-2 <= 1024, zero atomics)
+kernel void etf_fwht_analysis_f32(
+    const device float* x          [[buffer(0)]],
+    const device uint*  sign_masks [[buffer(1)]],
+    device float*       proj       [[buffer(2)]],
+    constant uint&      B          [[buffer(3)]],
+    constant uint&      D          [[buffer(4)]],
+    constant uint&      num_bases  [[buffer(5)]],
+    constant uint&      has_masks  [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    const uint total_tg = B * num_bases;
+    if (tgid >= total_tg || D == 0u || D > 1024u) return;
+    const uint b = tgid / num_bases;
+    const uint k = tgid - b * num_bases;
+    const uint wpb = (D + 31u) >> 5u;
+
+    threadgroup float smem[1024];
+    const ulong x_base = ulong(b) * ulong(D);
+    for (uint i = tid; i < D; i += tpg) {
+        float sgn = 1.0f;
+        if (has_masks != 0u) {
+            const uint word = sign_masks[k * wpb + (i >> 5u)];
+            sgn = (((word >> (i & 31u)) & 1u) != 0u) ? -1.0f : 1.0f;
+        }
+        smem[i] = sgn * x[x_base + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint half_d = D >> 1u;
+    for (uint half_len = 1u; half_len < D; half_len <<= 1u) {
+        const uint step = half_len << 1u;
+        for (uint idx = tid; idx < half_d; idx += tpg) {
+            const uint blk = idx / half_len;
+            const uint off = idx - blk * half_len;
+            const uint i0 = blk * step + off;
+            const uint i1 = i0 + half_len;
+            const float a = smem[i0];
+            const float bv = smem[i1];
+            smem[i0] = a + bv;
+            smem[i1] = a - bv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv_sqrt_d = rsqrt(float(D));
+    const ulong dst_base = ulong(b) * ulong(num_bases * D) + ulong(k) * ulong(D);
+    for (uint i = tid; i < D; i += tpg) {
+        proj[dst_base + i] = smem[i] * inv_sqrt_d;
+    }
+}
+
+kernel void etf_fwht_synthesis_f32(
+    const device float* grad_proj  [[buffer(0)]],
+    const device uint*  sign_masks [[buffer(1)]],
+    device float*       dx         [[buffer(2)]],
+    constant uint&      B          [[buffer(3)]],
+    constant uint&      D          [[buffer(4)]],
+    constant uint&      num_bases  [[buffer(5)]],
+    constant uint&      has_masks  [[buffer(6)]],
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]]
+) {
+    if (b >= B || D == 0u || D > 1024u) return;
+    const uint wpb = (D + 31u) >> 5u;
+    const uint half_d = D >> 1u;
+    const float inv_sqrt_d = rsqrt(float(D));
+
+    threadgroup float acc[1024];
+    threadgroup float work[1024];
+    for (uint i = tid; i < D; i += tpg) {
+        acc[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong row_base = ulong(b) * ulong(num_bases * D);
+    for (uint k = 0u; k < num_bases; ++k) {
+        const ulong src_base = row_base + ulong(k) * ulong(D);
+        for (uint i = tid; i < D; i += tpg) {
+            work[i] = grad_proj[src_base + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint half_len = 1u; half_len < D; half_len <<= 1u) {
+            const uint step = half_len << 1u;
+            for (uint idx = tid; idx < half_d; idx += tpg) {
+                const uint blk = idx / half_len;
+                const uint off = idx - blk * half_len;
+                const uint i0 = blk * step + off;
+                const uint i1 = i0 + half_len;
+                const float a = work[i0];
+                const float bv = work[i1];
+                work[i0] = a + bv;
+                work[i1] = a - bv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint i = tid; i < D; i += tpg) {
+            float sgn = 1.0f;
+            if (has_masks != 0u) {
+                const uint word = sign_masks[k * wpb + (i >> 5u)];
+                sgn = (((word >> (i & 31u)) & 1u) != 0u) ? -1.0f : 1.0f;
+            }
+            acc[i] = fma(sgn * inv_sqrt_d, work[i], acc[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong dx_base = ulong(b) * ulong(D);
+    for (uint i = tid; i < D; i += tpg) {
+        dx[dx_base + i] = acc[i];
+    }
+}
+
+// 10.19 Strided AdaLN Modulate & Gated Residual Helpers (FP32, for FlowImageTransformer)
+kernel void adaln_modulate_strided_f32(
+    const device float* u          [[buffer(0)]],
+    const device float* mod_buf    [[buffer(1)]],
+    device float*       out        [[buffer(2)]],
+    constant uint&      B          [[buffer(3)]],
+    constant uint&      S          [[buffer(4)]],
+    constant uint&      D          [[buffer(5)]],
+    constant uint&      mod_stride [[buffer(6)]],
+    constant uint&      shift_off  [[buffer(7)]],
+    constant uint&      scale_off  [[buffer(8)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(S) * ulong(D);
+    const ulong u_idx = ulong(idx);
+    if (u_idx >= total) return;
+    const ulong sd = ulong(S) * ulong(D);
+    const ulong b = u_idx / sd;
+    const ulong j = u_idx % ulong(D);
+    const ulong mb = b * ulong(mod_stride);
+    out[u_idx] = fma(u[u_idx], 1.0f + mod_buf[mb + ulong(scale_off) + j], mod_buf[mb + ulong(shift_off) + j]);
+}
+
+kernel void adaln_modulate_strided_bwd_f32(
+    const device float* u          [[buffer(0)]],
+    const device float* mod_buf    [[buffer(1)]],
+    const device float* dh         [[buffer(2)]],
+    device float*       du         [[buffer(3)]],
+    device float*       dmod_buf   [[buffer(4)]],
+    constant uint&      B          [[buffer(5)]],
+    constant uint&      S          [[buffer(6)]],
+    constant uint&      D          [[buffer(7)]],
+    constant uint&      mod_stride [[buffer(8)]],
+    constant uint&      shift_off  [[buffer(9)]],
+    constant uint&      scale_off  [[buffer(10)]],
+    constant uint&      accum      [[buffer(11)]],
+    uint bj_idx [[thread_position_in_grid]]
+) {
+    const ulong bd = ulong(B) * ulong(D);
+    const ulong u_bj = ulong(bj_idx);
+    if (u_bj >= bd) return;
+    const ulong b = u_bj / ulong(D);
+    const ulong j = u_bj - b * ulong(D);
+    const ulong mb = b * ulong(mod_stride);
+    const float one_p_scale = 1.0f + mod_buf[mb + ulong(scale_off) + j];
+
+    float gs = 0.0f;
+    float gf = 0.0f;
+    const ulong base_b = b * ulong(S) * ulong(D) + j;
+    for (uint t = 0u; t < S; ++t) {
+        const ulong off = base_b + ulong(t) * ulong(D);
+        const float dhv = dh[off];
+        du[off] = dhv * one_p_scale;
+        gf += dhv;
+        gs = fma(dhv, u[off], gs);
+    }
+    const ulong sh_idx = mb + ulong(shift_off) + j;
+    const ulong sc_idx = mb + ulong(scale_off) + j;
+    if (accum != 0u) {
+        dmod_buf[sh_idx] += gf;
+        dmod_buf[sc_idx] += gs;
+    } else {
+        dmod_buf[sh_idx] = gf;
+        dmod_buf[sc_idx] = gs;
+    }
+}
+
+kernel void gated_residual_add_f32(
+    const device float* x          [[buffer(0)]],
+    const device float* branch     [[buffer(1)]],
+    const device float* mod_buf    [[buffer(2)]],
+    device float*       out        [[buffer(3)]],
+    constant uint&      B          [[buffer(4)]],
+    constant uint&      S          [[buffer(5)]],
+    constant uint&      D          [[buffer(6)]],
+    constant uint&      mod_stride [[buffer(7)]],
+    constant uint&      gate_off   [[buffer(8)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(S) * ulong(D);
+    const ulong u_idx = ulong(idx);
+    if (u_idx >= total) return;
+    const ulong sd = ulong(S) * ulong(D);
+    const ulong b = u_idx / sd;
+    const ulong j = u_idx % ulong(D);
+    const float g = mod_buf[b * ulong(mod_stride) + ulong(gate_off) + j];
+    out[u_idx] = fma(g, branch[u_idx], x[u_idx]);
+}
+
+kernel void gated_residual_bwd_f32(
+    const device float* dout       [[buffer(0)]],
+    const device float* branch     [[buffer(1)]],
+    const device float* mod_buf    [[buffer(2)]],
+    device float*       dbranch    [[buffer(3)]],
+    device float*       dmod_buf   [[buffer(4)]],
+    constant uint&      B          [[buffer(5)]],
+    constant uint&      S          [[buffer(6)]],
+    constant uint&      D          [[buffer(7)]],
+    constant uint&      mod_stride [[buffer(8)]],
+    constant uint&      gate_off   [[buffer(9)]],
+    constant uint&      accum      [[buffer(10)]],
+    uint bj_idx [[thread_position_in_grid]]
+) {
+    const ulong bd = ulong(B) * ulong(D);
+    const ulong u_bj = ulong(bj_idx);
+    if (u_bj >= bd) return;
+    const ulong b = u_bj / ulong(D);
+    const ulong j = u_bj - b * ulong(D);
+    const ulong g_idx = b * ulong(mod_stride) + ulong(gate_off) + j;
+    const float g = mod_buf[g_idx];
+
+    float gg = 0.0f;
+    const ulong base_b = b * ulong(S) * ulong(D) + j;
+    for (uint t = 0u; t < S; ++t) {
+        const ulong off = base_b + ulong(t) * ulong(D);
+        const float dov = dout[off];
+        dbranch[off] = dov * g;
+        gg = fma(dov, branch[off], gg);
+    }
+    dmod_buf[g_idx] = (accum != 0u) ? (dmod_buf[g_idx] + gg) : gg;
+}
+
+// 10.20 Fused SwiGLU Split Forward & Backward ([rows, 2*M] <-> [rows, M])
+kernel void swiglu_fused_split_f32(
+    const device float* gu   [[buffer(0)]],
+    device float*       out  [[buffer(1)]],
+    constant uint&      rows [[buffer(2)]],
+    constant uint&      M    [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(rows) * ulong(M);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const ulong r = u / ulong(M);
+    const ulong k = u - r * ulong(M);
+    const ulong gu_row = r * ulong(2u * M);
+    const float g = gu[gu_row + k];
+    const float up = gu[gu_row + ulong(M) + k];
+    out[u] = (g * waf_sigmoid(g)) * up;
+}
+
+kernel void swiglu_fused_split_bwd_f32(
+    const device float* gu    [[buffer(0)]],
+    const device float* dout  [[buffer(1)]],
+    device float*       dgu   [[buffer(2)]],
+    constant uint&      rows  [[buffer(3)]],
+    constant uint&      M     [[buffer(4)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(rows) * ulong(M);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const ulong r = u / ulong(M);
+    const ulong k = u - r * ulong(M);
+    const ulong gu_row = r * ulong(2u * M);
+    const float g = gu[gu_row + k];
+    const float up = gu[gu_row + ulong(M) + k];
+    const float dy = dout[u];
+    const float sig = waf_sigmoid(g);
+    const float silu_g = g * sig;
+    const float dsilu_g = sig * (1.0f + g * (1.0f - sig));
+    dgu[gu_row + k] = dy * up * dsilu_g;
+    dgu[gu_row + ulong(M) + k] = dy * silu_g;
+}
+
+// 10.21 Head-Major QKV & Sequence Layout Kernels (FP32)
+kernel void split_qkv_head_major_f32(
+    const device float* qkv [[buffer(0)]],
+    device float*       q   [[buffer(1)]],
+    device float*       k   [[buffer(2)]],
+    device float*       v   [[buffer(3)]],
+    constant uint&      B   [[buffer(4)]],
+    constant uint&      S   [[buffer(5)]],
+    constant uint&      H   [[buffer(6)]],
+    constant uint&      dh  [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong D = ulong(H) * ulong(dh);
+    const ulong total = ulong(B) * ulong(S) * D;
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint d_i = uint(u % ulong(dh));
+    const ulong rem1 = u / ulong(dh);
+    const uint hi = uint(rem1 % ulong(H));
+    const ulong bs = rem1 / ulong(H);
+    const uint t = uint(bs % ulong(S));
+    const uint b = uint(bs / ulong(S));
+
+    const ulong src_row = bs * (3u * D) + ulong(hi) * ulong(dh) + ulong(d_i);
+    const ulong dst_off = ((ulong(b) * ulong(H) + ulong(hi)) * ulong(S) + ulong(t)) * ulong(dh) + ulong(d_i);
+    q[dst_off] = qkv[src_row];
+    k[dst_off] = qkv[src_row + D];
+    v[dst_off] = qkv[src_row + 2u * D];
+}
+
+kernel void merge_qkv_head_major_f32(
+    const device float* q   [[buffer(0)]],
+    const device float* k   [[buffer(1)]],
+    const device float* v   [[buffer(2)]],
+    device float*       qkv [[buffer(3)]],
+    constant uint&      B   [[buffer(4)]],
+    constant uint&      S   [[buffer(5)]],
+    constant uint&      H   [[buffer(6)]],
+    constant uint&      dh  [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong D = ulong(H) * ulong(dh);
+    const ulong total = ulong(B) * ulong(S) * D;
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint d_i = uint(u % ulong(dh));
+    const ulong rem1 = u / ulong(dh);
+    const uint hi = uint(rem1 % ulong(H));
+    const ulong bs = rem1 / ulong(H);
+    const uint t = uint(bs % ulong(S));
+    const uint b = uint(bs / ulong(S));
+
+    const ulong src_off = ((ulong(b) * ulong(H) + ulong(hi)) * ulong(S) + ulong(t)) * ulong(dh) + ulong(d_i);
+    const ulong dst_row = bs * (3u * D) + ulong(hi) * ulong(dh) + ulong(d_i);
+    qkv[dst_row]           = q[src_off];
+    qkv[dst_row + D]       = k[src_off];
+    qkv[dst_row + 2u * D]  = v[src_off];
+}
+
+kernel void merge_head_major_f32(
+    const device float* head_buf [[buffer(0)]],
+    device float*       flat_out [[buffer(1)]],
+    constant uint&      B        [[buffer(2)]],
+    constant uint&      S        [[buffer(3)]],
+    constant uint&      H        [[buffer(4)]],
+    constant uint&      dh       [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong D = ulong(H) * ulong(dh);
+    const ulong total = ulong(B) * ulong(S) * D;
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint d_i = uint(u % ulong(dh));
+    const ulong rem1 = u / ulong(dh);
+    const uint hi = uint(rem1 % ulong(H));
+    const ulong bs = rem1 / ulong(H);
+    const uint t = uint(bs % ulong(S));
+    const uint b = uint(bs / ulong(S));
+
+    const ulong src_off = ((ulong(b) * ulong(H) + ulong(hi)) * ulong(S) + ulong(t)) * ulong(dh) + ulong(d_i);
+    flat_out[u] = head_buf[src_off];
+}
+
+kernel void split_single_head_major_f32(
+    const device float* flat_in  [[buffer(0)]],
+    device float*       head_out [[buffer(1)]],
+    constant uint&      B        [[buffer(2)]],
+    constant uint&      S        [[buffer(3)]],
+    constant uint&      H        [[buffer(4)]],
+    constant uint&      dh       [[buffer(5)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong D = ulong(H) * ulong(dh);
+    const ulong total = ulong(B) * ulong(S) * D;
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint d_i = uint(u % ulong(dh));
+    const ulong rem1 = u / ulong(dh);
+    const uint hi = uint(rem1 % ulong(H));
+    const ulong bs = rem1 / ulong(H);
+    const uint t = uint(bs % ulong(S));
+    const uint b = uint(bs / ulong(S));
+
+    const ulong dst_off = ((ulong(b) * ulong(H) + ulong(hi)) * ulong(S) + ulong(t)) * ulong(dh) + ulong(d_i);
+    head_out[dst_off] = flat_in[u];
+}
+
+kernel void flow_cond_combine_f32(
+    const device float* t_emb       [[buffer(0)]],
+    const device float* pooled_proj [[buffer(1)]],
+    const device float* null_pooled [[buffer(2)]],
+    const device uint*  drop_mask   [[buffer(3)]],
+    device float*       c_out       [[buffer(4)]],
+    constant uint&      B           [[buffer(5)]],
+    constant uint&      D           [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(D);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint b = uint(u / ulong(D));
+    const uint j = uint(u - ulong(b) * ulong(D));
+    const float pe = (drop_mask[b] != 0u) ? null_pooled[j] : pooled_proj[u];
+    c_out[u] = t_emb[u] + pe;
+}
+
+kernel void flow_cond_combine_bwd_f32(
+    const device float* grad_c        [[buffer(0)]],
+    const device uint*  drop_mask     [[buffer(1)]],
+    device float*       grad_pooled   [[buffer(2)]],
+    device float*       grad_null_p   [[buffer(3)]],
+    constant uint&      B             [[buffer(4)]],
+    constant uint&      D             [[buffer(5)]],
+    uint j [[thread_position_in_grid]]
+) {
+    if (j >= D) return;
+    float null_acc = 0.0f;
+    for (uint b = 0u; b < B; ++b) {
+        const ulong off = ulong(b) * ulong(D) + ulong(j);
+        const float gc = grad_c[off];
+        if (drop_mask[b] != 0u) {
+            grad_pooled[off] = 0.0f;
+            null_acc += gc;
+        } else {
+            grad_pooled[off] = gc;
+        }
+    }
+    grad_null_p[j] += null_acc;
+}
+
+kernel void flow_assemble_seq_f32(
+    const device float* text_normed [[buffer(0)]],
+    const device float* null_text   [[buffer(1)]],
+    const device float* tgt_emb     [[buffer(2)]],
+    const device uint*  drop_mask   [[buffer(3)]],
+    device float*       x_out       [[buffer(4)]],
+    constant uint&      B           [[buffer(5)]],
+    constant uint&      L_t         [[buffer(6)]],
+    constant uint&      N_img       [[buffer(7)]],
+    constant uint&      D           [[buffer(8)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const uint S = L_t + N_img;
+    const ulong total = ulong(B) * ulong(S) * ulong(D);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint j = uint(u % ulong(D));
+    const ulong row = u / ulong(D);
+    const uint t = uint(row % ulong(S));
+    const uint b = uint(row / ulong(S));
+    if (t < L_t) {
+        x_out[u] = (drop_mask[b] != 0u)
+            ? null_text[j]
+            : text_normed[(ulong(b) * ulong(L_t) + ulong(t)) * ulong(D) + ulong(j)];
+    } else {
+        const uint img_i = t - L_t;
+        x_out[u] = tgt_emb[(ulong(b) * ulong(N_img) + ulong(img_i)) * ulong(D) + ulong(j)];
+    }
+}
+
+kernel void flow_text_prefix_bwd_f32(
+    const device float* grad_x       [[buffer(0)]],
+    const device uint*  drop_mask    [[buffer(1)]],
+    device float*       grad_text    [[buffer(2)]],
+    device float*       grad_null_t  [[buffer(3)]],
+    constant uint&      B            [[buffer(4)]],
+    constant uint&      S            [[buffer(5)]],
+    constant uint&      L_t          [[buffer(6)]],
+    constant uint&      D            [[buffer(7)]],
+    uint j    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (j >= D) return;
+    threadgroup float partial[32];
+    const ulong total_bt = ulong(B) * ulong(L_t);
+    float null_acc = 0.0f;
+    for (ulong bt = ulong(tid); bt < total_bt; bt += ulong(tpg)) {
+        const uint b = uint(bt / ulong(L_t));
+        const uint t = uint(bt - ulong(b) * ulong(L_t));
+        const float gx = grad_x[(ulong(b) * ulong(S) + ulong(t)) * ulong(D) + ulong(j)];
+        if (drop_mask[b] != 0u) {
+            grad_text[bt * ulong(D) + ulong(j)] = 0.0f;
+            null_acc += gx;
+        } else {
+            grad_text[bt * ulong(D) + ulong(j)] = gx;
+        }
+    }
+    const float sum = al_tg_reduce_sum(null_acc, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        grad_null_t[j] += sum;
+    }
+}
+
+kernel void extract_target_tokens_f32(
+    const device float* x_seq    [[buffer(0)]],
+    device float*       x_img    [[buffer(1)]],
+    constant uint&      B        [[buffer(2)]],
+    constant uint&      S        [[buffer(3)]],
+    constant uint&      L_prefix [[buffer(4)]],
+    constant uint&      N_img    [[buffer(5)]],
+    constant uint&      D        [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(N_img) * ulong(D);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint j = uint(u % ulong(D));
+    const ulong row = u / ulong(D);
+    const uint i = uint(row % ulong(N_img));
+    const uint b = uint(row / ulong(N_img));
+    x_img[u] = x_seq[(ulong(b) * ulong(S) + ulong(L_prefix + i)) * ulong(D) + ulong(j)];
+}
+
+kernel void scatter_target_tokens_f32(
+    const device float* x_img    [[buffer(0)]],
+    device float*       x_seq    [[buffer(1)]],
+    constant uint&      B        [[buffer(2)]],
+    constant uint&      S        [[buffer(3)]],
+    constant uint&      L_prefix [[buffer(4)]],
+    constant uint&      N_img    [[buffer(5)]],
+    constant uint&      D        [[buffer(6)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    const ulong total = ulong(B) * ulong(S) * ulong(D);
+    const ulong u = ulong(idx);
+    if (u >= total) return;
+    const uint j = uint(u % ulong(D));
+    const ulong row = u / ulong(D);
+    const uint t = uint(row % ulong(S));
+    const uint b = uint(row / ulong(S));
+    if (t >= L_prefix && t < L_prefix + N_img) {
+        const uint i = t - L_prefix;
+        x_seq[u] = x_img[(ulong(b) * ulong(N_img) + ulong(i)) * ulong(D) + ulong(j)];
+    } else {
+        x_seq[u] = 0.0f;
+    }
+}
+
+// 10.22 GPU Global Gradient Norm, Clip Scale, & MeanFlow JVP Target Assembly (FP32)
+kernel void buf_sum_sq_f32(
+    const device float* buf        [[buffer(0)]],
+    device float*       partial_sq [[buffer(1)]],
+    constant uint&      slot_idx   [[buffer(2)]],
+    constant uint&      n          [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (tgid != 0u) return;
+    threadgroup float partial[32];
+    float acc = 0.0f;
+    for (uint i = tid; i < n; i += tpg) {
+        const float v = buf[i];
+        acc = fma(v, v, acc);
+    }
+    const float total = al_tg_reduce_sum(acc, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        partial_sq[slot_idx] = total;
+    }
+}
+
+kernel void compute_clip_scale_f32(
+    const device float* partial_sq [[buffer(0)]],
+    device float*       out_stats  [[buffer(1)]],
+    constant uint&      num_slots  [[buffer(2)]],
+    constant float&     divisor    [[buffer(3)]],
+    constant float&     max_norm   [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (tgid != 0u) return;
+    threadgroup float partial[32];
+    float acc = 0.0f;
+    for (uint i = tid; i < num_slots; i += tpg) {
+        acc += partial_sq[i];
+    }
+    const float sum_sq = al_tg_reduce_sum(acc, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        const float inv_div = (divisor > 0.0f) ? (1.0f / divisor) : 1.0f;
+        const float raw_norm = sqrt(sum_sq) * inv_div;
+        float clip = 1.0f;
+        if (max_norm > 0.0f && raw_norm > max_norm && isfinite(raw_norm)) {
+            clip = max_norm / (raw_norm + 1e-6f);
+        }
+        out_stats[0] = raw_norm;
+        out_stats[1] = inv_div * clip;
+    }
+}
+
+// Assemble stop-gradient MeanFlow regression target u_tgt and per-sample jvp^2 sum on GPU.
+// plan_kind: 0=Zero, 1=Central(inv_2h), 2=Forward3Pt(inv_2h), 3=Forward1Pt(inv_h),
+//            4=Backward3Pt(inv_2h), 5=Backward1Pt(inv_h)
+kernel void meanflow_jvp_target_f32(
+    const device float* v_pred     [[buffer(0)]],
+    const device float* v_inst     [[buffer(1)]],
+    const device float* v_probe_a  [[buffer(2)]],
+    const device float* v_probe_b  [[buffer(3)]],
+    const device uint*  plan_kind  [[buffer(4)]],
+    const device float* plan_inv_h [[buffer(5)]],
+    const device float* spans      [[buffer(6)]],
+    device float*       u_tgt      [[buffer(7)]],
+    device float*       jvp_sq_out [[buffer(8)]],
+    constant uint&      B          [[buffer(9)]],
+    constant uint&      N_item     [[buffer(10)]],
+    constant uint&      is_forward [[buffer(11)]],
+    constant float&     jvp_clip   [[buffer(12)]],
+    uint b    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint tpg  [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]]
+) {
+    if (b >= B || N_item == 0u) return;
+    threadgroup float partial[32];
+    const ulong base = ulong(b) * ulong(N_item);
+    const uint kind = plan_kind[b];
+    const float inv_h = plan_inv_h[b];
+    const float span = spans[b];
+    const bool clip_on = (jvp_clip > 0.0f) && isfinite(jvp_clip);
+    const float sgn = (is_forward != 0u) ? 1.0f : -1.0f;
+
+    float local_jsq = 0.0f;
+    for (uint i = tid; i < N_item; i += tpg) {
+        const ulong off = base + ulong(i);
+        float j = 0.0f;
+        if (kind == 1u) {
+            j = (v_probe_a[off] - v_probe_b[off]) * inv_h;
+        } else if (kind == 2u) {
+            j = (-3.0f * v_pred[off] + 4.0f * v_probe_a[off] - v_probe_b[off]) * inv_h;
+        } else if (kind == 3u) {
+            j = (v_probe_a[off] - v_pred[off]) * inv_h;
+        } else if (kind == 4u) {
+            j = (3.0f * v_pred[off] - 4.0f * v_probe_a[off] + v_probe_b[off]) * inv_h;
+        } else if (kind == 5u) {
+            j = (v_pred[off] - v_probe_a[off]) * inv_h;
+        }
+        if (kind != 0u) {
+            local_jsq = fma(j, j, local_jsq);
+        }
+        const float clean_j = isfinite(j) ? j : 0.0f;
+        const float clipped_j = clip_on ? clamp(clean_j, -jvp_clip, jvp_clip) : clean_j;
+        u_tgt[off] = (span == 0.0f) ? v_inst[off] : fma(sgn * span, clipped_j, v_inst[off]);
+    }
+    const float total_jsq = al_tg_reduce_sum(local_jsq, partial, lane, sg, tpg);
+    if (tid == 0u) {
+        jvp_sq_out[b] = total_jsq;
+    }
+}
 "#;
 
 struct MetalBackend {
@@ -8433,6 +12957,93 @@ struct MetalBackend {
     gather_rows_bf16_pipe: ComputePipelineState,
     row_exp_shift_bf16_pipe: ComputePipelineState,
     fmm_far_accumulate_bf16_pipe: ComputePipelineState,
+    // Systems A–L exotic math GPU kernels.
+    sigreg_epps_pulley_f32_pipe: ComputePipelineState,
+    log_sinkhorn_row_f32_pipe: ComputePipelineState,
+    pga_sandwich_f32_pipe: ComputePipelineState,
+    schur_ssm_scan_f32_pipe: ComputePipelineState,
+    zolotarev_axpy_combine_f32_pipe: ComputePipelineState,
+    aaa_barycentric_combine_bf16_pipe: ComputePipelineState,
+    // Systems M–V & W–AF 12 exotic math GPU kernels + wavelet helpers.
+    lorentz_distance_attn_f32_pipe: ComputePipelineState,
+    chebyshev_wavelet_step_2d_f32_pipe: ComputePipelineState,
+    scale_copy_f32_pipe: ComputePipelineState,
+    axpy_f32_pipe: ComputePipelineState,
+    wavelet_soft_thresh_residual_f32_pipe: ComputePipelineState,
+    tt_core_contract_f32_pipe: ComputePipelineState,
+    signature_chen_combine_f32_pipe: ComputePipelineState,
+    port_hamiltonian_step_f32_pipe: ComputePipelineState,
+    kalman_rank1_update_f32_pipe: ComputePipelineState,
+    birkhoff_sinkhorn_log_f32_pipe: ComputePipelineState,
+    hodge_laplacian_1form_2d_f32_pipe: ComputePipelineState,
+    rpcholesky_residual_update_f32_pipe: ComputePipelineState,
+    fractional_soe_step_f32_pipe: ComputePipelineState,
+    bregman_mirror_geodesic_f32_pipe: ComputePipelineState,
+    mmd_imq_grad_flow_f32_pipe: ComputePipelineState,
+    // Core Metal GPU Training / Autograd & Optimizer pipelines (FP32).
+    sgemm_f32_nn_pipe: ComputePipelineState,
+    sgemm_f32_nt_pipe: ComputePipelineState,
+    sgemm_f32_tn_pipe: ComputePipelineState,
+    add_bias_rows_f32_pipe: ComputePipelineState,
+    col_sum_accum_f32_pipe: ComputePipelineState,
+    rms_norm_f32_out_pipe: ComputePipelineState,
+    rmsnorm_bwd_dx_f32_pipe: ComputePipelineState,
+    rmsnorm_bwd_dgamma_f32_pipe: ComputePipelineState,
+    swiglu_f32_out_pipe: ComputePipelineState,
+    silu_swiglu_bwd_f32_pipe: ComputePipelineState,
+    adaln_modulate_f32_out_pipe: ComputePipelineState,
+    adaln_modulate_bwd_f32_pipe: ComputePipelineState,
+    mse_adaptive_meanflow_bwd_f32_pipe: ComputePipelineState,
+    cross_entropy_bregman_bwd_f32_pipe: ComputePipelineState,
+    ph_h_diag_f32_pipe: ComputePipelineState,
+    ph_grad_h_f32_pipe: ComputePipelineState,
+    ph_bwd_energy_dx_f32_pipe: ComputePipelineState,
+    ph_bwd_energy_params_f32_pipe: ComputePipelineState,
+    adamw_fused_f32_pipe: ComputePipelineState,
+    muon_nesterov_prep_f32_pipe: ComputePipelineState,
+    muon_apply_update_f32_pipe: ComputePipelineState,
+    gram_spectral_norm_f32_pipe: ComputePipelineState,
+    scale_inplace_by_buf_f32_pipe: ComputePipelineState,
+    spd_inv_small_f32_pipe: ComputePipelineState,
+    mat_copy_shift_f32_pipe: ComputePipelineState,
+    chol_panel_potrf_32_f32_pipe: ComputePipelineState,
+    chol_panel_trsm_32_f32_pipe: ComputePipelineState,
+    mat_sub_trailing_f32_pipe: ComputePipelineState,
+    chol_trtri_diag_32_f32_pipe: ComputePipelineState,
+    mat_extract_rect_f32_pipe: ComputePipelineState,
+    chol_trsm_left_32_f32_pipe: ComputePipelineState,
+    wy_zero_prefix_cols_f32_pipe: ComputePipelineState,
+    // Step 2: Attention, RoPE, Birkhoff IFT, Fractional SOE, SIGReg-ETF & FlowTransformer FP32 pipelines.
+    flash_attn_fwd_lse_f32_pipe: ComputePipelineState,
+    flash_attn_bwd_prep_d_f32_pipe: ComputePipelineState,
+    flash_attn_bwd_dq_f32_pipe: ComputePipelineState,
+    flash_attn_bwd_dkv_f32_pipe: ComputePipelineState,
+    rope_2d_f32_pipe: ComputePipelineState,
+    birkhoff_sinkhorn_ift_bwd_f32_pipe: ComputePipelineState,
+    fractional_soe_scan_fwd_f32_pipe: ComputePipelineState,
+    fractional_soe_scan_bwd_dx_f32_pipe: ComputePipelineState,
+    fractional_soe_scan_bwd_dweights_f32_pipe: ComputePipelineState,
+    etf_fwht_analysis_f32_pipe: ComputePipelineState,
+    etf_fwht_synthesis_f32_pipe: ComputePipelineState,
+    adaln_modulate_strided_f32_pipe: ComputePipelineState,
+    adaln_modulate_strided_bwd_f32_pipe: ComputePipelineState,
+    gated_residual_add_f32_pipe: ComputePipelineState,
+    gated_residual_bwd_f32_pipe: ComputePipelineState,
+    swiglu_fused_split_f32_pipe: ComputePipelineState,
+    swiglu_fused_split_bwd_f32_pipe: ComputePipelineState,
+    split_qkv_head_major_f32_pipe: ComputePipelineState,
+    merge_qkv_head_major_f32_pipe: ComputePipelineState,
+    merge_head_major_f32_pipe: ComputePipelineState,
+    split_single_head_major_f32_pipe: ComputePipelineState,
+    flow_cond_combine_f32_pipe: ComputePipelineState,
+    flow_cond_combine_bwd_f32_pipe: ComputePipelineState,
+    flow_assemble_seq_f32_pipe: ComputePipelineState,
+    flow_text_prefix_bwd_f32_pipe: ComputePipelineState,
+    extract_target_tokens_f32_pipe: ComputePipelineState,
+    scatter_target_tokens_f32_pipe: ComputePipelineState,
+    buf_sum_sq_f32_pipe: ComputePipelineState,
+    compute_clip_scale_f32_pipe: ComputePipelineState,
+    meanflow_jvp_target_f32_pipe: ComputePipelineState,
 }
 
 unsafe impl Send for MetalBackend {}
@@ -8680,6 +13291,89 @@ fn get_metal() -> &'static MetalBackend {
             gather_rows_bf16_pipe: make_pipe("gather_rows_bf16"),
             row_exp_shift_bf16_pipe: make_pipe("row_exp_shift_bf16"),
             fmm_far_accumulate_bf16_pipe: make_pipe("fmm_far_accumulate_bf16"),
+            sigreg_epps_pulley_f32_pipe: make_pipe("sigreg_epps_pulley_f32"),
+            log_sinkhorn_row_f32_pipe: make_pipe("log_sinkhorn_row_f32"),
+            pga_sandwich_f32_pipe: make_pipe("pga_sandwich_f32"),
+            schur_ssm_scan_f32_pipe: make_pipe("schur_ssm_scan_f32"),
+            zolotarev_axpy_combine_f32_pipe: make_pipe("zolotarev_axpy_combine_f32"),
+            aaa_barycentric_combine_bf16_pipe: make_pipe("aaa_barycentric_combine_bf16"),
+            lorentz_distance_attn_f32_pipe: make_pipe("lorentz_distance_attn_f32"),
+            chebyshev_wavelet_step_2d_f32_pipe: make_pipe("chebyshev_wavelet_step_2d_f32"),
+            scale_copy_f32_pipe: make_pipe("scale_copy_f32"),
+            axpy_f32_pipe: make_pipe("axpy_f32"),
+            wavelet_soft_thresh_residual_f32_pipe: make_pipe("wavelet_soft_thresh_residual_f32"),
+            tt_core_contract_f32_pipe: make_pipe("tt_core_contract_f32"),
+            signature_chen_combine_f32_pipe: make_pipe("signature_chen_combine_f32"),
+            port_hamiltonian_step_f32_pipe: make_pipe("port_hamiltonian_step_f32"),
+            kalman_rank1_update_f32_pipe: make_pipe("kalman_rank1_update_f32"),
+            birkhoff_sinkhorn_log_f32_pipe: make_pipe("birkhoff_sinkhorn_log_f32"),
+            hodge_laplacian_1form_2d_f32_pipe: make_pipe("hodge_laplacian_1form_2d_f32"),
+            rpcholesky_residual_update_f32_pipe: make_pipe("rpcholesky_residual_update_f32"),
+            fractional_soe_step_f32_pipe: make_pipe("fractional_soe_step_f32"),
+            bregman_mirror_geodesic_f32_pipe: make_pipe("bregman_mirror_geodesic_f32"),
+            mmd_imq_grad_flow_f32_pipe: make_pipe("mmd_imq_grad_flow_f32"),
+            sgemm_f32_nn_pipe: make_pipe("sgemm_f32_nn"),
+            sgemm_f32_nt_pipe: make_pipe("sgemm_f32_nt"),
+            sgemm_f32_tn_pipe: make_pipe("sgemm_f32_tn"),
+            add_bias_rows_f32_pipe: make_pipe("add_bias_rows_f32"),
+            col_sum_accum_f32_pipe: make_pipe("col_sum_accum_f32"),
+            rms_norm_f32_out_pipe: make_pipe("rms_norm_f32_out"),
+            rmsnorm_bwd_dx_f32_pipe: make_pipe("rmsnorm_bwd_dx_f32"),
+            rmsnorm_bwd_dgamma_f32_pipe: make_pipe("rmsnorm_bwd_dgamma_f32"),
+            swiglu_f32_out_pipe: make_pipe("swiglu_f32_out"),
+            silu_swiglu_bwd_f32_pipe: make_pipe("silu_swiglu_bwd_f32"),
+            adaln_modulate_f32_out_pipe: make_pipe("adaln_modulate_f32_out"),
+            adaln_modulate_bwd_f32_pipe: make_pipe("adaln_modulate_bwd_f32"),
+            mse_adaptive_meanflow_bwd_f32_pipe: make_pipe("mse_adaptive_meanflow_bwd_f32"),
+            cross_entropy_bregman_bwd_f32_pipe: make_pipe("cross_entropy_bregman_bwd_f32"),
+            ph_h_diag_f32_pipe: make_pipe("ph_h_diag_f32"),
+            ph_grad_h_f32_pipe: make_pipe("ph_grad_h_f32"),
+            ph_bwd_energy_dx_f32_pipe: make_pipe("ph_bwd_energy_dx_f32"),
+            ph_bwd_energy_params_f32_pipe: make_pipe("ph_bwd_energy_params_f32"),
+            adamw_fused_f32_pipe: make_pipe("adamw_fused_f32"),
+            muon_nesterov_prep_f32_pipe: make_pipe("muon_nesterov_prep_f32"),
+            muon_apply_update_f32_pipe: make_pipe("muon_apply_update_f32"),
+            gram_spectral_norm_f32_pipe: make_pipe("gram_spectral_norm_f32"),
+            scale_inplace_by_buf_f32_pipe: make_pipe("scale_inplace_by_buf_f32"),
+            spd_inv_small_f32_pipe: make_pipe("spd_inv_small_f32"),
+            mat_copy_shift_f32_pipe: make_pipe("mat_copy_shift_f32"),
+            chol_panel_potrf_32_f32_pipe: make_pipe("chol_panel_potrf_32_f32"),
+            chol_panel_trsm_32_f32_pipe: make_pipe("chol_panel_trsm_32_f32"),
+            mat_sub_trailing_f32_pipe: make_pipe("mat_sub_trailing_f32"),
+            chol_trtri_diag_32_f32_pipe: make_pipe("chol_trtri_diag_32_f32"),
+            mat_extract_rect_f32_pipe: make_pipe("mat_extract_rect_f32"),
+            chol_trsm_left_32_f32_pipe: make_pipe("chol_trsm_left_32_f32"),
+            wy_zero_prefix_cols_f32_pipe: make_pipe("wy_zero_prefix_cols_f32"),
+            flash_attn_fwd_lse_f32_pipe: make_pipe("flash_attn_fwd_lse_f32"),
+            flash_attn_bwd_prep_d_f32_pipe: make_pipe("flash_attn_bwd_prep_d_f32"),
+            flash_attn_bwd_dq_f32_pipe: make_pipe("flash_attn_bwd_dq_f32"),
+            flash_attn_bwd_dkv_f32_pipe: make_pipe("flash_attn_bwd_dkv_f32"),
+            rope_2d_f32_pipe: make_pipe("rope_2d_f32"),
+            birkhoff_sinkhorn_ift_bwd_f32_pipe: make_pipe("birkhoff_sinkhorn_ift_bwd_f32"),
+            fractional_soe_scan_fwd_f32_pipe: make_pipe("fractional_soe_scan_fwd_f32"),
+            fractional_soe_scan_bwd_dx_f32_pipe: make_pipe("fractional_soe_scan_bwd_dx_f32"),
+            fractional_soe_scan_bwd_dweights_f32_pipe: make_pipe("fractional_soe_scan_bwd_dweights_f32"),
+            etf_fwht_analysis_f32_pipe: make_pipe("etf_fwht_analysis_f32"),
+            etf_fwht_synthesis_f32_pipe: make_pipe("etf_fwht_synthesis_f32"),
+            adaln_modulate_strided_f32_pipe: make_pipe("adaln_modulate_strided_f32"),
+            adaln_modulate_strided_bwd_f32_pipe: make_pipe("adaln_modulate_strided_bwd_f32"),
+            gated_residual_add_f32_pipe: make_pipe("gated_residual_add_f32"),
+            gated_residual_bwd_f32_pipe: make_pipe("gated_residual_bwd_f32"),
+            swiglu_fused_split_f32_pipe: make_pipe("swiglu_fused_split_f32"),
+            swiglu_fused_split_bwd_f32_pipe: make_pipe("swiglu_fused_split_bwd_f32"),
+            split_qkv_head_major_f32_pipe: make_pipe("split_qkv_head_major_f32"),
+            merge_qkv_head_major_f32_pipe: make_pipe("merge_qkv_head_major_f32"),
+            merge_head_major_f32_pipe: make_pipe("merge_head_major_f32"),
+            split_single_head_major_f32_pipe: make_pipe("split_single_head_major_f32"),
+            flow_cond_combine_f32_pipe: make_pipe("flow_cond_combine_f32"),
+            flow_cond_combine_bwd_f32_pipe: make_pipe("flow_cond_combine_bwd_f32"),
+            flow_assemble_seq_f32_pipe: make_pipe("flow_assemble_seq_f32"),
+            flow_text_prefix_bwd_f32_pipe: make_pipe("flow_text_prefix_bwd_f32"),
+            extract_target_tokens_f32_pipe: make_pipe("extract_target_tokens_f32"),
+            scatter_target_tokens_f32_pipe: make_pipe("scatter_target_tokens_f32"),
+            buf_sum_sq_f32_pipe: make_pipe("buf_sum_sq_f32"),
+            compute_clip_scale_f32_pipe: make_pipe("compute_clip_scale_f32"),
+            meanflow_jvp_target_f32_pipe: make_pipe("meanflow_jvp_target_f32"),
             device,
             queue,
         }
@@ -11044,6 +15738,62 @@ impl GpuTensor {
         out
     }
 
+    /// Read up to `max_samples` evenly strided elements from this GPU tensor into
+    /// a CPU `Vec<f32>` WITHOUT calling `flush()`.
+    ///
+    /// Caller MUST guarantee prior GPU writes to `self.buffer` have already
+    /// completed (e.g., immediately after the step's `download_to_f32()`).
+    /// Uses an odd stride coprime to power-of-2 spatial/channel dims so the
+    /// sketch uniformly covers all batches, channels, rows, and columns.
+    pub fn read_strided_sample_f32_unflushed(&self, max_samples: usize) -> Vec<f32> {
+        use half::bf16;
+        let elements = self.elements();
+        if elements == 0 || max_samples == 0 {
+            return Vec::new();
+        }
+        let stride = if elements <= max_samples {
+            1
+        } else {
+            ((elements / max_samples).max(1)) | 1
+        };
+        let cap = elements.div_ceil(stride);
+        let mut out = Vec::with_capacity(cap);
+        match self.dtype {
+            GpuDtype::F16 => unsafe {
+                let src = std::slice::from_raw_parts(self.buffer.contents() as *const bf16, elements);
+                let mut i = 0;
+                while i < elements {
+                    out.push(src[i].to_f32());
+                    i += stride;
+                }
+            },
+            GpuDtype::Half => unsafe {
+                let src = std::slice::from_raw_parts(self.buffer.contents() as *const half::f16, elements);
+                let mut i = 0;
+                while i < elements {
+                    out.push(src[i].to_f32());
+                    i += stride;
+                }
+            },
+            GpuDtype::F32 => unsafe {
+                let src = std::slice::from_raw_parts(self.buffer.contents() as *const f32, elements);
+                let mut i = 0;
+                while i < elements {
+                    out.push(src[i]);
+                    i += stride;
+                }
+            },
+        }
+        out
+    }
+
+    /// Flush pending GPU work and read up to `max_samples` evenly strided
+    /// elements from this GPU tensor into a CPU `Vec<f32>`.
+    pub fn download_strided_sample_f32(&self, max_samples: usize) -> Vec<f32> {
+        flush();
+        self.read_strided_sample_f32_unflushed(max_samples)
+    }
+
     /// Allocate with the same storage type as `like`.
     ///
     /// Helpers that allocate their own output must not hard-code bf16, or a
@@ -11086,6 +15836,16 @@ impl GpuTensor {
         let pooled = self.pooled;
         self.pooled = false;
         Self { buffer: self.buffer.clone(), shape: new_shape, dtype: self.dtype, pooled }
+    }
+
+    /// Non-owning handle alias sharing the underlying reference-counted `MTLBuffer` (zero copy).
+    pub fn alias(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            shape: self.shape.clone(),
+            dtype: self.dtype,
+            pooled: false,
+        }
     }
 }
 
@@ -15930,8 +20690,7 @@ pub fn temporal_reshape_to_f16_gpu(
     debug_assert_eq!(src.dtype, GpuDtype::F16);
     let dst = GpuTensor::new_f16(vec![batch * h * w, frames, c]);
     let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.temporal_reshape_to_pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -15945,7 +20704,6 @@ pub fn temporal_reshape_to_f16_gpu(
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         let group = MTLSize::new(256, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
@@ -15958,8 +20716,7 @@ pub fn temporal_reshape_from_f16_gpu(
     debug_assert_eq!(src.dtype, GpuDtype::F16);
     let dst = GpuTensor::new_f16(vec![batch * frames, c, h, w]);
     let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.temporal_reshape_from_pipe);
         enc.set_buffer(0, Some(&src.buffer), 0);
         enc.set_buffer(1, Some(&dst.buffer), 0);
@@ -15973,7 +20730,6 @@ pub fn temporal_reshape_from_f16_gpu(
         let grid = MTLSize::new(dst.elements() as u64, 1, 1);
         let group = MTLSize::new(256, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
     dst
 }
@@ -15984,8 +20740,7 @@ pub fn pos_embed_add_f16_gpu(
 ) {
     use metal::MTLSize;
     let backend = get_metal();
-    with_cmd(|cmd| {
-        let enc = cmd.new_compute_command_encoder();
+    with_compute_encoder(|enc| {
         enc.set_compute_pipeline_state(&backend.pos_embed_add_pipe);
         enc.set_buffer(0, Some(&x.buffer), 0);
         enc.set_buffer(1, Some(pe_buf), 0);
@@ -15996,7 +20751,6 @@ pub fn pos_embed_add_f16_gpu(
         let grid = MTLSize::new(x.elements() as u64, 1, 1);
         let group = MTLSize::new(256, 1, 1);
         enc.dispatch_threads(grid, group);
-        enc.end_encoding();
     });
 }
 
@@ -17867,6 +22621,3653 @@ pub fn fmm_attention_f16_gpu(
         });
     }
     out
+}
+
+// ============================================================================
+// Systems A–L Exotic Math Metal GPU Helpers (SIGReg, Sinkhorn, PGA, Schur SSM,
+// Zolotarev Polar, AAA/Loewner/TaylorSeer Barycentric Combine)
+// ============================================================================
+
+/// Compute Epps–Pulley empirical characteristic function loss (`[num_slices]`) and
+/// projection gradient `dL/dp_{b,m}` (`[batch, num_slices]` FP32 `GpuTensor`) on Metal GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn sigreg_epps_pulley_f32_gpu(
+    proj: &GpuTensor,
+    t_nodes: &[f32],
+    w_nodes: &[f32],
+    batch: usize,
+    num_slices: usize,
+    grad_scale: f32,
+) -> (Vec<f32>, GpuTensor) {
+    use metal::MTLSize;
+    assert_eq!(t_nodes.len(), w_nodes.len());
+    let q = t_nodes.len();
+    let grad_out = GpuTensor::new_f32(vec![batch, num_slices]);
+    if num_slices == 0 || batch == 0 || q == 0 {
+        return (vec![0.0f32; num_slices], grad_out);
+    }
+    let backend = get_metal();
+    let t_buf = upload_f32_buffer(t_nodes);
+    let w_buf = upload_f32_buffer(w_nodes);
+    let losses_gpu = GpuTensor::new_f32(vec![num_slices]);
+    let (b_u, m_u, q_u, write_grad_u) = (batch as u32, num_slices as u32, q as u32, 1u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.sigreg_epps_pulley_f32_pipe);
+        enc.set_buffer(0, Some(&proj.buffer), 0);
+        enc.set_buffer(1, Some(&t_buf), 0);
+        enc.set_buffer(2, Some(&w_buf), 0);
+        enc.set_buffer(3, Some(&losses_gpu.buffer), 0);
+        enc.set_buffer(4, Some(&grad_out.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &q_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &grad_scale as *const _ as *const _);
+        enc.set_bytes(9, 4, &write_grad_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_slices as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    let losses = losses_gpu.download_to_f32();
+    (losses, grad_out)
+}
+
+/// One stabilized log-domain Sinkhorn–Knopp row (`transpose = false`) or column
+/// (`transpose = true`) dual update on Metal GPU:
+/// `u_i <- eps * (log_marginal_i - log(sum_j exp((-C_{ij} + v_j) / eps)))`.
+#[allow(clippy::too_many_arguments)]
+pub fn log_sinkhorn_row_f32_gpu(
+    cost: &GpuTensor,
+    dual_in: &GpuTensor,
+    log_marginal: Option<&GpuTensor>,
+    n: usize,
+    m: usize,
+    eps: f32,
+    transpose: bool,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let outer = if transpose { m } else { n };
+    let out = GpuTensor::new_f32(vec![outer]);
+    if n == 0 || m == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (n_u, m_u) = (n as u32, m as u32);
+    let flags: u32 = (transpose as u32) | ((log_marginal.is_some() as u32) << 1);
+    let marg_bind = log_marginal.map(|t| &t.buffer).unwrap_or(&dual_in.buffer);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.log_sinkhorn_row_f32_pipe);
+        enc.set_buffer(0, Some(&cost.buffer), 0);
+        enc.set_buffer(1, Some(&dual_in.buffer), 0);
+        enc.set_buffer(2, Some(marg_bind), 0);
+        enc.set_buffer(3, Some(&out.buffer), 0);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &eps as *const _ as *const _);
+        enc.set_bytes(7, 4, &flags as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(outer as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    out
+}
+
+/// Exact 16-component $\mathrm{Cl}(3, 0, 1)$ PGA motor sandwich product `y = M x ~M`
+/// on Metal GPU across `batch` multivectors (`broadcast_motor = true` broadcasts a single
+/// 16-component motor across the entire batch).
+pub fn pga_sandwich_f32_gpu(
+    motors: &GpuTensor,
+    x: &GpuTensor,
+    batch: usize,
+    broadcast_motor: bool,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![batch, 16]);
+    if batch == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let batch_u = batch as u32;
+    let bcast_u = broadcast_motor as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.pga_sandwich_f32_pipe);
+        enc.set_buffer(0, Some(&motors.buffer), 0);
+        enc.set_buffer(1, Some(&x.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &batch_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &bcast_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(batch.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Banded non-normal Real-Schur $2\times 2$ oscillatory + upper-triangular transient-amplification
+/// SSM scan across `(batch, seq, dim)` on Metal GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn schur_ssm_scan_f32_gpu(
+    x: &GpuTensor,
+    diag_a: &[f32],
+    diag_b: &[f32],
+    upper: Option<&[f32]>,
+    h_init: Option<&GpuTensor>,
+    batch: usize,
+    seq: usize,
+    dim: usize,
+    bandwidth: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let pairs = dim.div_ceil(2);
+    assert_eq!(diag_a.len(), pairs);
+    assert_eq!(diag_b.len(), pairs);
+    if bandwidth > 0 {
+        assert_eq!(upper.expect("upper required when bandwidth > 0").len(), dim * bandwidth);
+    }
+    let out = GpuTensor::new_f32(vec![batch, seq, dim]);
+    if batch == 0 || seq == 0 || dim == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let a_buf = upload_f32_buffer(diag_a);
+    let b_buf = upload_f32_buffer(diag_b);
+    let u_buf_opt = if bandwidth > 0 {
+        Some(upload_f32_buffer(upper.unwrap()))
+    } else {
+        None
+    };
+    let u_bind = u_buf_opt.as_ref().unwrap_or(&a_buf);
+    let h_bind = h_init.map(|t| &t.buffer).unwrap_or(&x.buffer);
+    let (batch_u, seq_u, dim_u, bw_u, has_init_u) = (
+        batch as u32,
+        seq as u32,
+        dim as u32,
+        bandwidth as u32,
+        h_init.is_some() as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.schur_ssm_scan_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&a_buf), 0);
+        enc.set_buffer(2, Some(&b_buf), 0);
+        enc.set_buffer(3, Some(u_bind), 0);
+        enc.set_buffer(4, Some(h_bind), 0);
+        enc.set_buffer(5, Some(&out.buffer), 0);
+        enc.set_bytes(6, 4, &batch_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &seq_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &dim_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &bw_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &has_init_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    out
+}
+
+/// Fused multi-term Zolotarev rational partial-fraction accumulation
+/// `Y = scale_m * sum_{j=0}^{num_terms-1} coeffs[j] * Z_j` on Metal GPU.
+pub fn zolotarev_axpy_combine_f32_gpu(
+    z_stack: &GpuTensor,
+    coeffs: &[f32],
+    scale_m: f32,
+    num_terms: usize,
+    num_elems: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    assert_eq!(coeffs.len(), num_terms);
+    let out = GpuTensor::new_f32(vec![num_elems]);
+    if num_elems == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let c_buf = if num_terms > 0 {
+        upload_f32_buffer(coeffs)
+    } else {
+        upload_f32_buffer(&[0.0f32])
+    };
+    let (r_u, n_u) = (num_terms as u32, num_elems as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.zolotarev_axpy_combine_f32_pipe);
+        enc.set_buffer(0, Some(&z_stack.buffer), 0);
+        enc.set_buffer(1, Some(&c_buf), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &scale_m as *const _ as *const _);
+        enc.set_bytes(4, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_elems.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Fused single-pass multi-snapshot AAA / Loewner / TaylorSeer weighted combination
+/// `Y = bf16(sum_{k=0}^{num_snaps-1} weights[k] * f32(H_k))` on Metal GPU.
+pub fn aaa_barycentric_combine_bf16_gpu(
+    h_stack: &GpuTensor,
+    weights: &[f32],
+    num_snaps: usize,
+    num_elems: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    assert_eq!(weights.len(), num_snaps);
+    let out = GpuTensor::new_f16(vec![num_elems]);
+    if num_elems == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let w_buf = if num_snaps > 0 {
+        upload_f32_buffer(weights)
+    } else {
+        upload_f32_buffer(&[0.0f32])
+    };
+    let (m_u, n_u) = (num_snaps as u32, num_elems as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.aaa_barycentric_combine_bf16_pipe);
+        enc.set_buffer(0, Some(&h_stack.buffer), 0);
+        enc.set_buffer(1, Some(&w_buf), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_elems.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+// ============================================================================
+// Systems M–V & W–AF Exotic Math Metal GPU Helpers (12 Kernels + Zero-Readback
+// Band-Selective Chebyshev Wavelet Denoiser)
+// ============================================================================
+
+/// Upload an `f32` slice into a fresh FP32 `GpuTensor` without calling `flush()`,
+/// safe inside `begin_batch()` and safe for empty slices.
+pub fn upload_f32_tensor(shape: Vec<usize>, data: &[f32]) -> GpuTensor {
+    let elements: usize = shape.iter().product();
+    debug_assert_eq!(elements, data.len());
+    let backend = get_metal();
+    let bytes = (elements * 4).max(16);
+    let buffer = backend
+        .device
+        .new_buffer(bytes as u64, metal::MTLResourceOptions::StorageModeShared);
+    if !data.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                buffer.contents() as *mut f32,
+                data.len(),
+            );
+        }
+    }
+    GpuTensor {
+        buffer,
+        shape,
+        dtype: GpuDtype::F32,
+        pooled: true,
+    }
+}
+
+/// Upload a `u32` slice into a fresh `MTLBuffer` without calling `flush()`.
+pub fn upload_u32_buffer(data: &[u32]) -> Buffer {
+    let backend = get_metal();
+    let bytes = (data.len() * 4).max(16);
+    let buf = backend
+        .device
+        .new_buffer(bytes as u64, metal::MTLResourceOptions::StorageModeShared);
+    if !data.is_empty() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), buf.contents() as *mut u32, data.len());
+        }
+    }
+    buf
+}
+
+/// 1. Hyperbolic Lorentz Distance Attention & Einstein Midpoint Aggregation on Metal GPU.
+///    `q: [n, d_plus_1]`, `k: [m, d_plus_1]`, `v: [m, d_plus_1]` -> `out: [n, d_plus_1]` (FP32).
+#[allow(clippy::too_many_arguments)]
+pub fn lorentz_distance_attn_f32_metal(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    n: usize,
+    m: usize,
+    d_plus_1: usize,
+    curvature: f32,
+    beta: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![n, d_plus_1]);
+    if n == 0 || m == 0 || d_plus_1 <= 1 {
+        return out;
+    }
+    let backend = get_metal();
+    let (n_u, m_u, d_u) = (n as u32, m as u32, d_plus_1 as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.lorentz_distance_attn_f32_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(&out.buffer), 0);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &curvature as *const _ as *const _);
+        enc.set_bytes(8, 4, &beta as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    out
+}
+
+/// 2. Matrix-Free 2D Normalized Grid Laplacian Chebyshev Wavelet Recurrence Step on Metal GPU.
+///    `is_first_step = true`: `t_next = L_tilde(t_curr)`.
+///    `is_first_step = false`: `t_next = 2 * L_tilde(t_curr) - t_prev`.
+///    When `accum` is `Some`, accumulates `accum += coeff_next * t_next`.
+#[allow(clippy::too_many_arguments)]
+pub fn chebyshev_wavelet_step_2d_f32_metal(
+    t_prev: Option<&GpuTensor>,
+    t_curr: &GpuTensor,
+    t_next: &mut GpuTensor,
+    accum: Option<&mut GpuTensor>,
+    coeff_next: f32,
+    c: usize,
+    h: usize,
+    w: usize,
+    is_first_step: bool,
+) {
+    use metal::MTLSize;
+    let total = c.saturating_mul(h).saturating_mul(w);
+    if total == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let prev_buf = t_prev.map(|t| &t.buffer).unwrap_or(&t_curr.buffer);
+    let write_accum = accum.is_some();
+    let flags: u32 = ((is_first_step || t_prev.is_none()) as u32) | ((write_accum as u32) << 1);
+    let (c_u, h_u, w_u) = (c as u32, h as u32, w as u32);
+    let acc_buf: &Buffer = match accum {
+        Some(a) => &a.buffer,
+        None => &t_next.buffer,
+    };
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.chebyshev_wavelet_step_2d_f32_pipe);
+        enc.set_buffer(0, Some(prev_buf), 0);
+        enc.set_buffer(1, Some(&t_curr.buffer), 0);
+        enc.set_buffer(2, Some(&t_next.buffer), 0);
+        enc.set_buffer(3, Some(acc_buf), 0);
+        enc.set_bytes(4, 4, &coeff_next as *const _ as *const _);
+        enc.set_bytes(5, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &w_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &flags as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// Elementwise `dst[i] = scale * src[i]` on FP32 GPU tensors.
+pub fn scale_copy_f32_gpu(src: &GpuTensor, dst: &mut GpuTensor, scale: f32) {
+    use metal::MTLSize;
+    let n = src.elements();
+    if n == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let n_u = n as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.scale_copy_f32_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&dst.buffer), 0);
+        enc.set_bytes(2, 4, &scale as *const _ as *const _);
+        enc.set_bytes(3, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// In-place `dst[i] += alpha * src[i]` on FP32 GPU tensors.
+pub fn axpy_f32_gpu(dst: &mut GpuTensor, src: &GpuTensor, alpha: f32) {
+    use metal::MTLSize;
+    let n = dst.elements();
+    if n == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let n_u = n as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.axpy_f32_pipe);
+        enc.set_buffer(0, Some(&dst.buffer), 0);
+        enc.set_buffer(1, Some(&src.buffer), 0);
+        enc.set_bytes(2, 4, &alpha as *const _ as *const _);
+        enc.set_bytes(3, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+fn chebyshev_poly_apply_2d_chw_gpu(
+    src: &GpuTensor,
+    coeffs: &[f64],
+    c: usize,
+    h: usize,
+    w: usize,
+    scratch: &mut [GpuTensor; 3],
+    out: &mut GpuTensor,
+) {
+    let total = c * h * w;
+    if total == 0 || coeffs.is_empty() {
+        zero_buffer_gpu(&out.buffer, total * 4);
+        return;
+    }
+    scale_copy_f32_gpu(src, out, coeffs[0] as f32);
+    if coeffs.len() == 1 {
+        return;
+    }
+    // k = 1: T_1 = L_tilde(src) -> scratch[1]
+    chebyshev_wavelet_step_2d_f32_metal(
+        None,
+        src,
+        &mut scratch[1],
+        Some(out),
+        coeffs[1] as f32,
+        c,
+        h,
+        w,
+        true,
+    );
+    if coeffs.len() == 2 {
+        return;
+    }
+    // k = 2: T_2 = 2 * L_tilde(T_1) - src -> scratch[2]
+    {
+        let (left, right) = scratch.split_at_mut(2);
+        chebyshev_wavelet_step_2d_f32_metal(
+            Some(src),
+            &left[1],
+            &mut right[0],
+            Some(out),
+            coeffs[2] as f32,
+            c,
+            h,
+            w,
+            false,
+        );
+    }
+    // k >= 3: rotate indices (prev, curr, next) within scratch[0..3]
+    let (mut ip, mut ic, mut inx) = (1usize, 2usize, 0usize);
+    for &ck in &coeffs[3..] {
+        // Borrow three distinct elements cleanly via split_at_mut or buffer-level dispatch.
+        let prev_buf = scratch[ip].buffer.clone();
+        let curr_buf = scratch[ic].buffer.clone();
+        let prev_view = GpuTensor::from_buffer(prev_buf, vec![c, h, w], GpuDtype::F32);
+        let curr_view = GpuTensor::from_buffer(curr_buf, vec![c, h, w], GpuDtype::F32);
+        chebyshev_wavelet_step_2d_f32_metal(
+            Some(&prev_view),
+            &curr_view,
+            &mut scratch[inx],
+            Some(out),
+            ck as f32,
+            c,
+            h,
+            w,
+            false,
+        );
+        let next_p = ic;
+        let next_c = inx;
+        let next_n = ip;
+        ip = next_p;
+        ic = next_c;
+        inx = next_n;
+    }
+}
+
+/// Zero-readback GPU-resident System S residual tight-frame Chebyshev band-selective
+/// wavelet denoiser operating on a planar `[c, h, w]` `GpuTensor` (FP32 or BF16/F16).
+///
+/// Computes:
+/// `y = x + sum_{j <= cutoff} (gain - 1) * g_j(L)^2 x + sum_{j > cutoff} g_j(L) (S_tau(g_j(L) x) - g_j(L) x)`
+/// entirely inside Metal command encoders with zero intermediate CPU↔GPU synchronization.
+pub fn band_selective_wavelet_denoise_gpu(
+    src: &GpuTensor,
+    c: usize,
+    h: usize,
+    w: usize,
+    denoiser: &klearu_accel::wavelet::BandSelectiveDenoiser,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let total = c.saturating_mul(h).saturating_mul(w);
+    if total == 0 {
+        return GpuTensor::new_like(src, vec![c, h, w]);
+    }
+    let cfg = denoiser.config();
+    let fb = denoiser.filter_bank();
+    let low_delta = cfg.low_band_gain - 1.0_f32;
+    let tau = cfg.high_band_soft_threshold;
+
+    // Convert input to FP32 on GPU if needed (zero CPU readback).
+    let x_f32_owned: Option<GpuTensor> = match src.dtype {
+        GpuDtype::F32 => None,
+        GpuDtype::F16 => {
+            let tmp = GpuTensor::new_f32(vec![c, h, w]);
+            cast_bf16_to_f32_buf(&src.buffer, &tmp.buffer, total);
+            Some(tmp)
+        }
+        GpuDtype::Half => {
+            let tmp = GpuTensor::new_f32(vec![c, h, w]);
+            cast_half_to_f32_buf(&src.buffer, &tmp.buffer, total);
+            Some(tmp)
+        }
+    };
+    let x_f32 = x_f32_owned.as_ref().unwrap_or(src);
+
+    let mut out_f32 = GpuTensor::new_f32(vec![c, h, w]);
+    scale_copy_f32_gpu(x_f32, &mut out_f32, 1.0f32);
+
+    if low_delta != 0.0f32 || tau > 0.0f32 {
+        let mut scratch = [
+            GpuTensor::new_f32(vec![c, h, w]),
+            GpuTensor::new_f32(vec![c, h, w]),
+            GpuTensor::new_f32(vec![c, h, w]),
+        ];
+        let mut band_buf = GpuTensor::new_f32(vec![c, h, w]);
+        let mut proj_buf = GpuTensor::new_f32(vec![c, h, w]);
+
+        if low_delta != 0.0f32 {
+            for j in 0..=cfg.low_band_cutoff {
+                let coeffs = fb.band_coeffs(j);
+                chebyshev_poly_apply_2d_chw_gpu(x_f32, coeffs, c, h, w, &mut scratch, &mut band_buf);
+                chebyshev_poly_apply_2d_chw_gpu(
+                    &band_buf,
+                    coeffs,
+                    c,
+                    h,
+                    w,
+                    &mut scratch,
+                    &mut proj_buf,
+                );
+                axpy_f32_gpu(&mut out_f32, &proj_buf, low_delta);
+            }
+        }
+
+        if tau > 0.0f32 {
+            let backend = get_metal();
+            let n_u = total as u32;
+            for j in (cfg.low_band_cutoff + 1)..fb.num_bands() {
+                let coeffs = fb.band_coeffs(j);
+                chebyshev_poly_apply_2d_chw_gpu(x_f32, coeffs, c, h, w, &mut scratch, &mut band_buf);
+                with_compute_encoder(|enc| {
+                    enc.set_compute_pipeline_state(&backend.wavelet_soft_thresh_residual_f32_pipe);
+                    enc.set_buffer(0, Some(&band_buf.buffer), 0);
+                    enc.set_bytes(1, 4, &tau as *const _ as *const _);
+                    enc.set_bytes(2, 4, &n_u as *const _ as *const _);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+                        MTLSize::new(256, 1, 1),
+                    );
+                });
+                chebyshev_poly_apply_2d_chw_gpu(
+                    &band_buf,
+                    coeffs,
+                    c,
+                    h,
+                    w,
+                    &mut scratch,
+                    &mut proj_buf,
+                );
+                axpy_f32_gpu(&mut out_f32, &proj_buf, 1.0f32);
+            }
+        }
+    }
+
+    match src.dtype {
+        GpuDtype::F32 => out_f32,
+        GpuDtype::F16 => {
+            let out = GpuTensor::new_f16(vec![c, h, w]);
+            cast_f32_to_bf16_buf(&out_f32.buffer, &out.buffer, total);
+            out
+        }
+        GpuDtype::Half => {
+            let out = GpuTensor::new_half(vec![c, h, w]);
+            cast_f32_to_half_buf(&out_f32.buffer, &out.buffer, total);
+            out
+        }
+    }
+}
+
+/// Host-slice wrapper running the exact System S residual tight-frame wavelet denoiser
+/// in a single batched Metal command buffer (zero intermediate readbacks).
+pub fn band_selective_wavelet_denoise_metal(
+    tensor: &[f32],
+    c: usize,
+    h: usize,
+    w: usize,
+    denoiser: &klearu_accel::wavelet::BandSelectiveDenoiser,
+) -> std::result::Result<Vec<f32>, String> {
+    let total = c.saturating_mul(h).saturating_mul(w);
+    if total == 0 || tensor.len() != total {
+        return Err(format!(
+            "tensor length {} does not match C*H*W = {total}",
+            tensor.len()
+        ));
+    }
+    let x_gpu = upload_f32_tensor(vec![c, h, w], tensor);
+    begin_batch();
+    let out_gpu = band_selective_wavelet_denoise_gpu(&x_gpu, c, h, w, denoiser);
+    Ok(out_gpu.download_to_f32())
+}
+
+/// 3. Batched Tensor-Train Core Contraction on Metal GPU:
+///    `Y[b, o, rr] = sum_{rl, i} X[b, rl, i] * Core[rl, o, i, rr]`.
+#[allow(clippy::too_many_arguments)]
+pub fn tt_core_contract_f32_metal(
+    x: &GpuTensor,
+    core: &GpuTensor,
+    batch: usize,
+    r_left: usize,
+    n_out: usize,
+    n_in: usize,
+    r_right: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![batch, n_out, r_right]);
+    let total = batch
+        .saturating_mul(n_out)
+        .saturating_mul(r_right);
+    if total == 0 || r_left == 0 || n_in == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (b_u, rl_u, no_u, ni_u, rr_u) = (
+        batch as u32,
+        r_left as u32,
+        n_out as u32,
+        n_in as u32,
+        r_right as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.tt_core_contract_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&core.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &rl_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &no_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &ni_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &rr_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// 4. Parallel Associative Depth-2 Chen Path Signature Multiplication on Metal GPU.
+///    Returns `(C1 [count, d], C2 [count, d, d])`.
+pub fn signature_chen_combine_f32_metal(
+    a1: &GpuTensor,
+    a2: &GpuTensor,
+    b1: &GpuTensor,
+    b2: &GpuTensor,
+    count: usize,
+    d: usize,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let c1 = GpuTensor::new_f32(vec![count, d]);
+    let c2 = GpuTensor::new_f32(vec![count, d, d]);
+    if count == 0 || d == 0 {
+        return (c1, c2);
+    }
+    let backend = get_metal();
+    let (cnt_u, d_u) = (count as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.signature_chen_combine_f32_pipe);
+        enc.set_buffer(0, Some(&a1.buffer), 0);
+        enc.set_buffer(1, Some(&a2.buffer), 0);
+        enc.set_buffer(2, Some(&b1.buffer), 0);
+        enc.set_buffer(3, Some(&b2.buffer), 0);
+        enc.set_buffer(4, Some(&c1.buffer), 0);
+        enc.set_buffer(5, Some(&c2.buffer), 0);
+        enc.set_bytes(6, 4, &cnt_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(count as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    (c1, c2)
+}
+
+/// 5. Fused Low-Rank Port-Hamiltonian Midpoint RK2 Step on Metal GPU.
+///    Matches `mv_kernels.cu::port_hamiltonian_step_f32` identically when `alpha_h` is `None`,
+///    and supports the full nonlinear softplus Hamiltonian (`+ alpha_h * sigmoid(x)`) when `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn port_hamiltonian_step_f32_metal(
+    x: &GpuTensor,
+    u_j: Option<&GpuTensor>,
+    v_j: Option<&GpuTensor>,
+    l_r: Option<&GpuTensor>,
+    h_diag: &GpuTensor,
+    alpha_h: Option<&GpuTensor>,
+    b_port: Option<&GpuTensor>,
+    u_ctrl: Option<&GpuTensor>,
+    batch: usize,
+    d: usize,
+    r_skew: usize,
+    r_diss: usize,
+    port_dim: usize,
+    dt: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![batch, d]);
+    if batch == 0 || d == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let eff_r_skew = if u_j.is_some() && v_j.is_some() { r_skew } else { 0 };
+    let eff_r_diss = if l_r.is_some() { r_diss } else { 0 };
+    let has_alpha = alpha_h.is_some();
+    let has_port = port_dim > 0 && b_port.is_some() && u_ctrl.is_some();
+    let eff_port_dim = if has_port { port_dim } else { 0 };
+    let flags: u32 = (has_alpha as u32) | ((has_port as u32) << 1);
+
+    let uj_b = u_j.map(|t| &t.buffer).unwrap_or(&h_diag.buffer);
+    let vj_b = v_j.map(|t| &t.buffer).unwrap_or(&h_diag.buffer);
+    let lr_b = l_r.map(|t| &t.buffer).unwrap_or(&h_diag.buffer);
+    let ah_b = alpha_h.map(|t| &t.buffer).unwrap_or(&h_diag.buffer);
+    let bp_b = b_port.map(|t| &t.buffer).unwrap_or(&h_diag.buffer);
+    let uc_b = u_ctrl.map(|t| &t.buffer).unwrap_or(&x.buffer);
+
+    let (b_u, d_u, rs_u, rd_u, pd_u) = (
+        batch as u32,
+        d as u32,
+        eff_r_skew as u32,
+        eff_r_diss as u32,
+        eff_port_dim as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.port_hamiltonian_step_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(uj_b), 0);
+        enc.set_buffer(2, Some(vj_b), 0);
+        enc.set_buffer(3, Some(lr_b), 0);
+        enc.set_buffer(4, Some(&h_diag.buffer), 0);
+        enc.set_buffer(5, Some(ah_b), 0);
+        enc.set_buffer(6, Some(bp_b), 0);
+        enc.set_buffer(7, Some(uc_b), 0);
+        enc.set_buffer(8, Some(&out.buffer), 0);
+        enc.set_bytes(9, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(11, 4, &rs_u as *const _ as *const _);
+        enc.set_bytes(12, 4, &rd_u as *const _ as *const _);
+        enc.set_bytes(13, 4, &pd_u as *const _ as *const _);
+        enc.set_bytes(14, 4, &dt as *const _ as *const _);
+        enc.set_bytes(15, 4, &flags as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    out
+}
+
+/// 6. Batched Potter Square-Root Cholesky Scalar-Observation Kalman Update (in-place on Metal GPU).
+#[allow(clippy::too_many_arguments)]
+pub fn kalman_rank1_update_f32_metal(
+    s_factor: &mut GpuTensor,
+    mean: &mut GpuTensor,
+    h_row: &GpuTensor,
+    y_obs: f32,
+    r_var: f32,
+    batch: usize,
+    d: usize,
+) {
+    use metal::MTLSize;
+    if batch == 0 || d == 0 || d > 2048 {
+        return;
+    }
+    let backend = get_metal();
+    let (b_u, d_u) = (batch as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.kalman_rank1_update_f32_pipe);
+        enc.set_buffer(0, Some(&s_factor.buffer), 0);
+        enc.set_buffer(1, Some(&mean.buffer), 0);
+        enc.set_buffer(2, Some(&h_row.buffer), 0);
+        enc.set_bytes(3, 4, &y_obs as *const _ as *const _);
+        enc.set_bytes(4, 4, &r_var as *const _ as *const _);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+}
+
+/// 7. Log-Domain Birkhoff Sinkhorn-Knopp Doubly Stochastic Projection on Metal GPU.
+///    Returns `(P [B, N, N], log_u [B, N], log_v [B, N])`.
+pub fn birkhoff_sinkhorn_log_f32_metal(
+    scores: &GpuTensor,
+    batch: usize,
+    n: usize,
+    tau: f32,
+    max_iters: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let p_mat = GpuTensor::new_f32(vec![batch, n, n]);
+    let log_u = GpuTensor::new_f32(vec![batch, n]);
+    let log_v = GpuTensor::new_f32(vec![batch, n]);
+    if batch == 0 || n == 0 {
+        return (p_mat, log_u, log_v);
+    }
+    let backend = get_metal();
+    let (b_u, n_u, it_u) = (batch as u32, n as u32, max_iters as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.birkhoff_sinkhorn_log_f32_pipe);
+        enc.set_buffer(0, Some(&scores.buffer), 0);
+        enc.set_buffer(1, Some(&p_mat.buffer), 0);
+        enc.set_buffer(2, Some(&log_u.buffer), 0);
+        enc.set_buffer(3, Some(&log_v.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &tau as *const _ as *const _);
+        enc.set_bytes(7, 4, &it_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    (p_mat, log_u, log_v)
+}
+
+/// 8. Discrete Exterior Calculus 2D 1-Form Hodge Laplacian on Metal GPU.
+///    Returns `(out_h [C, H, W], out_v [C, H, W])`.
+pub fn hodge_laplacian_1form_2d_f32_metal(
+    in_h: &GpuTensor,
+    in_v: &GpuTensor,
+    c: usize,
+    h: usize,
+    w: usize,
+    periodic: bool,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let out_h = GpuTensor::new_f32(vec![c, h, w]);
+    let out_v = GpuTensor::new_f32(vec![c, h, w]);
+    let total = c.saturating_mul(h).saturating_mul(w);
+    if total == 0 {
+        return (out_h, out_v);
+    }
+    let backend = get_metal();
+    let (c_u, h_u, w_u, p_u) = (c as u32, h as u32, w as u32, periodic as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.hodge_laplacian_1form_2d_f32_pipe);
+        enc.set_buffer(0, Some(&in_h.buffer), 0);
+        enc.set_buffer(1, Some(&in_v.buffer), 0);
+        enc.set_buffer(2, Some(&out_h.buffer), 0);
+        enc.set_buffer(3, Some(&out_v.buffer), 0);
+        enc.set_bytes(4, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &w_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &p_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    (out_h, out_v)
+}
+
+/// 9. Randomly Pivoted Cholesky (RPCholesky) Schur Column & Diagonal Residual Update on Metal GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn rpcholesky_residual_update_f32_metal(
+    col_a: &GpuTensor,
+    f_prev: Option<&GpuTensor>,
+    f_new_col: &mut GpuTensor,
+    diag_res: &mut GpuTensor,
+    n: usize,
+    r_curr: usize,
+    pivot: usize,
+    inv_sqrt_pivot: f32,
+) {
+    use metal::MTLSize;
+    if n == 0 || pivot >= n {
+        return;
+    }
+    let backend = get_metal();
+    let f_bind = f_prev.map(|t| &t.buffer).unwrap_or(&col_a.buffer);
+    let (n_u, r_u, piv_u) = (n as u32, r_curr as u32, pivot as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.rpcholesky_residual_update_f32_pipe);
+        enc.set_buffer(0, Some(&col_a.buffer), 0);
+        enc.set_buffer(1, Some(f_bind), 0);
+        enc.set_buffer(2, Some(&f_new_col.buffer), 0);
+        enc.set_buffer(3, Some(&diag_res.buffer), 0);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &piv_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &inv_sqrt_pivot as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// 10. Fractional Caputo Sum-of-Exponentials (SOE) SSM Pole Step & History Readout on Metal GPU.
+///     Updates `h_poles [B, D, M]` in-place and returns `history_out [B, D]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fractional_soe_step_f32_metal(
+    h_poles: &mut GpuTensor,
+    x_drive: &GpuTensor,
+    exp_s_dt: &GpuTensor,
+    weights: &GpuTensor,
+    batch: usize,
+    d: usize,
+    m: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let history_out = GpuTensor::new_f32(vec![batch, d]);
+    let total_bd = batch.saturating_mul(d);
+    if total_bd == 0 || m == 0 {
+        return history_out;
+    }
+    let backend = get_metal();
+    let (b_u, d_u, m_u) = (batch as u32, d as u32, m as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.fractional_soe_step_f32_pipe);
+        enc.set_buffer(0, Some(&h_poles.buffer), 0);
+        enc.set_buffer(1, Some(&x_drive.buffer), 0);
+        enc.set_buffer(2, Some(&exp_s_dt.buffer), 0);
+        enc.set_buffer(3, Some(&weights.buffer), 0);
+        enc.set_buffer(4, Some(&history_out.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &m_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_bd.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    history_out
+}
+
+/// 11. Dual-Flat Bregman Mirror Geodesic Interpolation across 5 Legendre generators on Metal GPU:
+///     `gen_kind`: 0=SquaredEuclidean, 1=NegEntropy, 2=BurgLogBarrier, 3=PowerNorm, 4=FermiDirac.
+#[allow(clippy::too_many_arguments)]
+pub fn bregman_mirror_geodesic_f32_metal(
+    x0: &GpuTensor,
+    x1: &GpuTensor,
+    batch: usize,
+    d: usize,
+    t: f32,
+    gen_kind: u32,
+    p_or_eps: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let xt = GpuTensor::new_f32(vec![batch, d]);
+    if batch == 0 || d == 0 {
+        return xt;
+    }
+    let backend = get_metal();
+    let (b_u, d_u) = (batch as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.bregman_mirror_geodesic_f32_pipe);
+        enc.set_buffer(0, Some(&x0.buffer), 0);
+        enc.set_buffer(1, Some(&x1.buffer), 0);
+        enc.set_buffer(2, Some(&xt.buffer), 0);
+        enc.set_bytes(3, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &t as *const _ as *const _);
+        enc.set_bytes(6, 4, &gen_kind as *const _ as *const _);
+        enc.set_bytes(7, 4, &p_or_eps as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    xt
+}
+
+/// 12. Inverse-Multiquadric (IMQ) MMD Particle Gradient Flow on Metal GPU.
+///     Returns `grad_x [n_x, d]`.
+pub fn mmd_imq_grad_flow_f32_metal(
+    x: &GpuTensor,
+    y: &GpuTensor,
+    n_x: usize,
+    n_y: usize,
+    d: usize,
+    scale_sq: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let grad_x = GpuTensor::new_f32(vec![n_x, d]);
+    if n_x == 0 || n_y == 0 || d == 0 {
+        return grad_x;
+    }
+    let backend = get_metal();
+    let (nx_u, ny_u, d_u) = (n_x as u32, n_y as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.mmd_imq_grad_flow_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&y.buffer), 0);
+        enc.set_buffer(2, Some(&grad_x.buffer), 0);
+        enc.set_bytes(3, 4, &nx_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &ny_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &scale_sq as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n_x as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    grad_x
+}
+
+// ============================================================================
+// Core Live Metal GPU Training / Autograd & Optimizer Dispatchers (FP32)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sgemm_f32_buf(
+    pipe: &ComputePipelineState,
+    a: &Buffer,
+    a_off_bytes: usize,
+    b: &Buffer,
+    b_off_bytes: usize,
+    c: &Buffer,
+    c_off_bytes: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    beta: f32,
+) {
+    use metal::MTLSize;
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        if beta == 0.0f32 {
+            zero_range_gpu(c, c_off_bytes, m * n * 4);
+        }
+        return;
+    }
+    let (m_u, n_u, k_u) = (m as u32, n as u32, k as u32);
+    let align_ok: u32 = if (a_off_bytes & 15) == 0 && (b_off_bytes & 15) == 0 {
+        1
+    } else {
+        0
+    };
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(a), a_off_bytes as u64);
+        enc.set_buffer(1, Some(b), b_off_bytes as u64);
+        enc.set_buffer(2, Some(c), c_off_bytes as u64);
+        enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &k_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &alpha as *const _ as *const _);
+        enc.set_bytes(7, 4, &beta as *const _ as *const _);
+        enc.set_bytes(8, 4, &align_ok as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// FP32 hardware-MMA NN GEMM (`dX = dY @ W`, etc.):
+/// `C[m, n] = alpha * A[m, k] @ B[k, n] + beta * C[m, n]`.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_f32_nn_gpu(
+    c: &mut GpuTensor,
+    a: &GpuTensor,
+    b: &GpuTensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    beta: f32,
+) {
+    let backend = get_metal();
+    dispatch_sgemm_f32_buf(
+        &backend.sgemm_f32_nn_pipe,
+        &a.buffer,
+        0,
+        &b.buffer,
+        0,
+        &c.buffer,
+        0,
+        m,
+        n,
+        k,
+        alpha,
+        beta,
+    );
+}
+
+/// FP32 hardware-MMA NT GEMM (Forward Linear `Y = X @ W^T`, etc.):
+/// `C[m, n] = alpha * A[m, k] @ B[n, k]^T + beta * C[m, n]`.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_f32_nt_gpu(
+    c: &mut GpuTensor,
+    a: &GpuTensor,
+    b: &GpuTensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    beta: f32,
+) {
+    let backend = get_metal();
+    dispatch_sgemm_f32_buf(
+        &backend.sgemm_f32_nt_pipe,
+        &a.buffer,
+        0,
+        &b.buffer,
+        0,
+        &c.buffer,
+        0,
+        m,
+        n,
+        k,
+        alpha,
+        beta,
+    );
+}
+
+/// FP32 hardware-MMA TN GEMM (Weight gradient accumulation `dW += dY^T @ X`, etc.):
+/// `C[m, n] = alpha * A[k, m]^T @ B[k, n] + beta * C[m, n]`.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_f32_tn_accum_gpu(
+    c: &mut GpuTensor,
+    a: &GpuTensor,
+    b: &GpuTensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    beta: f32,
+) {
+    let backend = get_metal();
+    dispatch_sgemm_f32_buf(
+        &backend.sgemm_f32_tn_pipe,
+        &a.buffer,
+        0,
+        &b.buffer,
+        0,
+        &c.buffer,
+        0,
+        m,
+        n,
+        k,
+        alpha,
+        beta,
+    );
+}
+
+/// In-place row-broadcast bias add `x[r, c] += bias[c]` (FP32).
+pub fn add_bias_rows_f32_gpu(x: &mut GpuTensor, bias: &GpuTensor, rows: usize, cols: usize) {
+    use metal::MTLSize;
+    let total = rows.saturating_mul(cols);
+    if total == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let (r_u, c_u) = (rows as u32, cols as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.add_bias_rows_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&bias.buffer), 0);
+        enc.set_bytes(2, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &c_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// Column-sum reduction `out[c] = beta * out[c] + sum_r x[r, c]` (FP32, for bias gradients).
+pub fn col_sum_accum_f32_gpu(
+    x: &GpuTensor,
+    out: &mut GpuTensor,
+    rows: usize,
+    cols: usize,
+    beta: f32,
+) {
+    use metal::MTLSize;
+    if cols == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let (r_u, c_u) = (rows as u32, cols as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.col_sum_accum_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &beta as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(cols as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+}
+
+/// Out-of-place FP32 RMSNorm forward: `y[r, j] = x[r, j] * inv_rms[r] * gamma[j]`.
+pub fn rms_norm_f32_gpu_out(
+    src: &GpuTensor,
+    weight: Option<&GpuTensor>,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let dst = GpuTensor::new_f32(src.shape.clone());
+    if rows == 0 || dim == 0 {
+        return dst;
+    }
+    let backend = get_metal();
+    let w_buf = weight.map(|t| &t.buffer).unwrap_or(&src.buffer);
+    let (d_u, hw_u) = (dim as u32, weight.is_some() as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.rms_norm_f32_out_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(w_buf), 0);
+        enc.set_buffer(2, Some(&dst.buffer), 0);
+        enc.set_bytes(3, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &eps as *const _ as *const _);
+        enc.set_bytes(5, 4, &hw_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    dst
+}
+
+/// Exact analytical FP32 RMSNorm backward on Metal GPU.
+/// Computes `dx [rows, dim]` and accumulates `dgamma [dim]` when `dgamma` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm_bwd_f32_gpu(
+    x: &GpuTensor,
+    weight: Option<&GpuTensor>,
+    dy: &GpuTensor,
+    dgamma: Option<&mut GpuTensor>,
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let dx = GpuTensor::new_f32(vec![rows, dim]);
+    if rows == 0 || dim == 0 {
+        return dx;
+    }
+    let backend = get_metal();
+    let inv_rms = GpuTensor::new_f32(vec![rows]);
+    let w_buf = weight.map(|t| &t.buffer).unwrap_or(&x.buffer);
+    let (r_u, d_u, hw_u) = (rows as u32, dim as u32, weight.is_some() as u32);
+
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.rmsnorm_bwd_dx_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(w_buf), 0);
+        enc.set_buffer(2, Some(&dy.buffer), 0);
+        enc.set_buffer(3, Some(&dx.buffer), 0);
+        enc.set_buffer(4, Some(&inv_rms.buffer), 0);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &eps as *const _ as *const _);
+        enc.set_bytes(7, 4, &hw_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    if let Some(dg) = dgamma {
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.rmsnorm_bwd_dgamma_f32_pipe);
+            enc.set_buffer(0, Some(&x.buffer), 0);
+            enc.set_buffer(1, Some(&dy.buffer), 0);
+            enc.set_buffer(2, Some(&inv_rms.buffer), 0);
+            enc.set_buffer(3, Some(&dg.buffer), 0);
+            enc.set_bytes(4, 4, &r_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(dim as u64, 1, 1), MTLSize::new(256, 1, 1));
+        });
+    }
+
+    dx
+}
+
+/// Out-of-place FP32 SiLU (`up = None`) or SwiGLU (`up = Some`) forward on Metal GPU.
+pub fn swiglu_f32_gpu_out(gate: &GpuTensor, up: Option<&GpuTensor>) -> GpuTensor {
+    use metal::MTLSize;
+    let n = gate.elements();
+    let out = GpuTensor::new_f32(gate.shape.clone());
+    if n == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let up_buf = up.map(|t| &t.buffer).unwrap_or(&gate.buffer);
+    let (n_u, is_sw) = (n as u32, up.is_some() as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.swiglu_f32_out_pipe);
+        enc.set_buffer(0, Some(&gate.buffer), 0);
+        enc.set_buffer(1, Some(up_buf), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &is_sw as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Exact analytical FP32 SiLU (`up = None`) or SwiGLU (`up = Some`) backward on Metal GPU.
+/// Returns `(dgate, dup)` (when `up = None`, `dup` is `None`).
+pub fn silu_swiglu_bwd_f32_gpu(
+    gate: &GpuTensor,
+    up: Option<&GpuTensor>,
+    dy: &GpuTensor,
+) -> (GpuTensor, Option<GpuTensor>) {
+    use metal::MTLSize;
+    let n = gate.elements();
+    let dgate = GpuTensor::new_f32(gate.shape.clone());
+    let dup = up.map(|u| GpuTensor::new_f32(u.shape.clone()));
+    if n == 0 {
+        return (dgate, dup);
+    }
+    let backend = get_metal();
+    let up_buf = up.map(|t| &t.buffer).unwrap_or(&gate.buffer);
+    let dup_buf = dup.as_ref().map(|t| &t.buffer).unwrap_or(&dgate.buffer);
+    let (n_u, is_sw) = (n as u32, up.is_some() as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.silu_swiglu_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&gate.buffer), 0);
+        enc.set_buffer(1, Some(up_buf), 0);
+        enc.set_buffer(2, Some(&dy.buffer), 0);
+        enc.set_buffer(3, Some(&dgate.buffer), 0);
+        enc.set_buffer(4, Some(dup_buf), 0);
+        enc.set_bytes(5, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &is_sw as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    (dgate, dup)
+}
+
+/// Out-of-place FP32 AdaLN modulation forward:
+/// `out[b, t, j] = u[b, t, j] * (1 + scale[b, j]) + shift[b, j]`.
+pub fn adaln_modulate_f32_gpu_out(
+    u: &GpuTensor,
+    scale: &GpuTensor,
+    shift: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    dim: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![batch, seq, dim]);
+    let total = batch.saturating_mul(seq).saturating_mul(dim);
+    if total == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, d_u) = (batch as u32, seq as u32, dim as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.adaln_modulate_f32_out_pipe);
+        enc.set_buffer(0, Some(&u.buffer), 0);
+        enc.set_buffer(1, Some(&scale.buffer), 0);
+        enc.set_buffer(2, Some(&shift.buffer), 0);
+        enc.set_buffer(3, Some(&out.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Exact analytical FP32 AdaLN modulation backward on Metal GPU.
+/// Writes `du [B, S, D]` and writes/accumulates `dscale [B, D]` and `dshift [B, D]`.
+#[allow(clippy::too_many_arguments)]
+pub fn adaln_modulate_bwd_f32_gpu(
+    u: &GpuTensor,
+    scale: &GpuTensor,
+    dh: &GpuTensor,
+    dscale: &mut GpuTensor,
+    dshift: &mut GpuTensor,
+    batch: usize,
+    seq: usize,
+    dim: usize,
+    accum_params: bool,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let du = GpuTensor::new_f32(vec![batch, seq, dim]);
+    let bd = batch.saturating_mul(dim);
+    if bd == 0 || seq == 0 {
+        return du;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, d_u, acc_u) = (batch as u32, seq as u32, dim as u32, accum_params as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.adaln_modulate_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&u.buffer), 0);
+        enc.set_buffer(1, Some(&scale.buffer), 0);
+        enc.set_buffer(2, Some(&dh.buffer), 0);
+        enc.set_buffer(3, Some(&du.buffer), 0);
+        enc.set_buffer(4, Some(&dscale.buffer), 0);
+        enc.set_buffer(5, Some(&dshift.buffer), 0);
+        enc.set_bytes(6, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &acc_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(bd.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    du
+}
+
+/// FP32 Adaptive MeanFlow L2/MSE Loss & Exact Stop-Gradient Backward on Metal GPU.
+/// Returns `(per_sample_weighted_losses [B], per_sample_raw_mses [B], d_u_pred [B, n_item])`
+/// all as GPU tensors (zero sync/readback inside a training batch!).
+/// `inv_b_scale` scales `d_u_pred` (use `1.0 / B` for batch-mean loss, or `1.0` for `B == 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn mse_adaptive_meanflow_bwd_f32_gpu(
+    u_pred: &GpuTensor,
+    u_tgt: &GpuTensor,
+    batch: usize,
+    n_item: usize,
+    adaptive_p: f32,
+    adaptive_c: f32,
+    inv_b_scale: f32,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let losses = GpuTensor::new_f32(vec![batch]);
+    let raw_mses = GpuTensor::new_f32(vec![batch]);
+    let d_u_pred = GpuTensor::new_f32(vec![batch, n_item]);
+    if batch == 0 || n_item == 0 {
+        return (losses, raw_mses, d_u_pred);
+    }
+    let backend = get_metal();
+    let (b_u, n_u) = (batch as u32, n_item as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.mse_adaptive_meanflow_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&u_pred.buffer), 0);
+        enc.set_buffer(1, Some(&u_tgt.buffer), 0);
+        enc.set_buffer(2, Some(&d_u_pred.buffer), 0);
+        enc.set_buffer(3, Some(&losses.buffer), 0);
+        enc.set_buffer(4, Some(&raw_mses.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &adaptive_p as *const _ as *const _);
+        enc.set_bytes(8, 4, &adaptive_c as *const _ as *const _);
+        enc.set_bytes(9, 4, &inv_b_scale as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    (losses, raw_mses, d_u_pred)
+}
+
+/// FP32 Cross-Entropy / Bregman Simplex KL Loss & Exact Backward on Metal GPU.
+/// `targets_buf` holds `n` `u32` class indices (`>= vocab` is ignored with zero loss/grad).
+/// Returns `(per_row_losses [n], d_logits [n, vocab])`.
+#[allow(clippy::too_many_arguments)]
+pub fn cross_entropy_bregman_bwd_f32_gpu(
+    logits: &GpuTensor,
+    targets_buf: &Buffer,
+    n: usize,
+    vocab: usize,
+    label_smoothing: f32,
+    tau: f32,
+    grad_scale: f32,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let losses = GpuTensor::new_f32(vec![n]);
+    let d_logits = GpuTensor::new_f32(vec![n, vocab]);
+    if n == 0 || vocab == 0 {
+        return (losses, d_logits);
+    }
+    let backend = get_metal();
+    let (n_u, v_u) = (n as u32, vocab as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.cross_entropy_bregman_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&logits.buffer), 0);
+        enc.set_buffer(1, Some(targets_buf), 0);
+        enc.set_buffer(2, Some(&d_logits.buffer), 0);
+        enc.set_buffer(3, Some(&losses.buffer), 0);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &v_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &label_smoothing as *const _ as *const _);
+        enc.set_bytes(7, 4, &tau as *const _ as *const _);
+        enc.set_bytes(8, 4, &grad_scale as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(n as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    (losses, d_logits)
+}
+
+/// GPU-resident activation cache for one RK2 stage of Port-Hamiltonian forward/backward.
+pub struct PortHamiltonianStageGpuCache {
+    pub x: GpuTensor,
+    pub sig: GpuTensor,
+    pub g: GpuTensor,
+    pub a_skew: Option<GpuTensor>,
+    pub c_skew: Option<GpuTensor>,
+    pub p_diss: Option<GpuTensor>,
+}
+
+/// GPU-resident forward cache across all RK2 midpoint substeps of a Port-Hamiltonian block.
+pub struct PortHamiltonianGpuCache {
+    pub batch: usize,
+    pub d: usize,
+    pub r_skew: usize,
+    pub r_diss: usize,
+    pub port_dim: usize,
+    pub dt: f32,
+    pub h_diag: GpuTensor,
+    pub stages: Vec<(PortHamiltonianStageGpuCache, PortHamiltonianStageGpuCache)>,
+}
+
+/// GPU-resident parameter gradient accumulators for a Port-Hamiltonian block.
+pub struct PortHamiltonianGpuGrads {
+    pub d_u_j: GpuTensor,
+    pub d_v_j: GpuTensor,
+    pub d_l_r: GpuTensor,
+    pub d_h_raw: GpuTensor,
+    pub d_alpha: GpuTensor,
+    pub d_b_port: GpuTensor,
+}
+
+impl PortHamiltonianGpuGrads {
+    pub fn zeros(d: usize, r_skew: usize, r_diss: usize, port_dim: usize) -> Self {
+        let mut g = Self {
+            d_u_j: GpuTensor::new_f32(vec![d, r_skew]),
+            d_v_j: GpuTensor::new_f32(vec![d, r_skew]),
+            d_l_r: GpuTensor::new_f32(vec![d, r_diss]),
+            d_h_raw: GpuTensor::new_f32(vec![d]),
+            d_alpha: GpuTensor::new_f32(vec![d]),
+            d_b_port: GpuTensor::new_f32(vec![d, port_dim]),
+        };
+        g.zero_gpu();
+        g
+    }
+
+    pub fn zero_gpu(&mut self) {
+        for t in [
+            &self.d_u_j,
+            &self.d_v_j,
+            &self.d_l_r,
+            &self.d_h_raw,
+            &self.d_alpha,
+            &self.d_b_port,
+        ] {
+            let bytes = t.elements() * 4;
+            if bytes > 0 {
+                zero_buffer_gpu(&t.buffer, bytes);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ph_eval_rhs_f32_gpu(
+    x: &GpuTensor,
+    u_j: &GpuTensor,
+    v_j: &GpuTensor,
+    l_r: &GpuTensor,
+    h_diag: &GpuTensor,
+    alpha: &GpuTensor,
+    b_port: Option<&GpuTensor>,
+    u_ctrl: Option<&GpuTensor>,
+    batch: usize,
+    d: usize,
+    r_skew: usize,
+    r_diss: usize,
+    port_dim: usize,
+) -> (GpuTensor, PortHamiltonianStageGpuCache) {
+    use metal::MTLSize;
+    let backend = get_metal();
+    let total = batch * d;
+    let sig = GpuTensor::new_f32(vec![batch, d]);
+    let g = GpuTensor::new_f32(vec![batch, d]);
+    let (b_u, d_u) = (batch as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.ph_grad_h_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&h_diag.buffer), 0);
+        enc.set_buffer(2, Some(&alpha.buffer), 0);
+        enc.set_buffer(3, Some(&sig.buffer), 0);
+        enc.set_buffer(4, Some(&g.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    let mut k_out = GpuTensor::new_f32(vec![batch, d]);
+    let mut k_init = false;
+
+    let (a_skew, c_skew) = if r_skew > 0 {
+        let mut a = GpuTensor::new_f32(vec![batch, r_skew]);
+        let mut c = GpuTensor::new_f32(vec![batch, r_skew]);
+        sgemm_f32_nn_gpu(&mut a, &g, v_j, batch, r_skew, d, 1.0, 0.0);
+        sgemm_f32_nn_gpu(&mut c, &g, u_j, batch, r_skew, d, 1.0, 0.0);
+        sgemm_f32_nt_gpu(&mut k_out, &a, u_j, batch, d, r_skew, 1.0, 0.0);
+        sgemm_f32_nt_gpu(&mut k_out, &c, v_j, batch, d, r_skew, -1.0, 1.0);
+        k_init = true;
+        (Some(a), Some(c))
+    } else {
+        (None, None)
+    };
+
+    let p_diss = if r_diss > 0 {
+        let mut p = GpuTensor::new_f32(vec![batch, r_diss]);
+        sgemm_f32_nn_gpu(&mut p, &g, l_r, batch, r_diss, d, 1.0, 0.0);
+        sgemm_f32_nt_gpu(
+            &mut k_out,
+            &p,
+            l_r,
+            batch,
+            d,
+            r_diss,
+            -1.0,
+            if k_init { 1.0 } else { 0.0 },
+        );
+        k_init = true;
+        Some(p)
+    } else {
+        None
+    };
+
+    if port_dim > 0 {
+        if let (Some(bp), Some(uc)) = (b_port, u_ctrl) {
+            sgemm_f32_nt_gpu(
+                &mut k_out,
+                uc,
+                bp,
+                batch,
+                d,
+                port_dim,
+                1.0,
+                if k_init { 1.0 } else { 0.0 },
+            );
+            k_init = true;
+        }
+    }
+    if !k_init {
+        zero_buffer_gpu(&k_out.buffer, total * 4);
+    }
+
+    let mut x_saved = GpuTensor::new_f32(vec![batch, d]);
+    scale_copy_f32_gpu(x, &mut x_saved, 1.0f32);
+
+    (
+        k_out,
+        PortHamiltonianStageGpuCache {
+            x: x_saved,
+            sig,
+            g,
+            a_skew,
+            c_skew,
+            p_diss,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ph_backward_rhs_stage_f32_gpu(
+    stage: &PortHamiltonianStageGpuCache,
+    u_j: &GpuTensor,
+    v_j: &GpuTensor,
+    l_r: &GpuTensor,
+    h_raw: &GpuTensor,
+    h_diag: &GpuTensor,
+    alpha: &GpuTensor,
+    b_port: Option<&GpuTensor>,
+    u_ctrl: Option<&GpuTensor>,
+    dk: &GpuTensor,
+    batch: usize,
+    d: usize,
+    r_skew: usize,
+    r_diss: usize,
+    port_dim: usize,
+    dx_accum: &mut GpuTensor,
+    du_accum: Option<&mut GpuTensor>,
+    grads: &mut PortHamiltonianGpuGrads,
+) {
+    use metal::MTLSize;
+    let backend = get_metal();
+    let total = batch * d;
+
+    // 1. Control port: K += U @ B^T
+    if port_dim > 0 {
+        if let (Some(bp), Some(uc)) = (b_port, u_ctrl) {
+            if let Some(du) = du_accum {
+                sgemm_f32_nn_gpu(du, dk, bp, batch, port_dim, d, 1.0, 1.0);
+            }
+            sgemm_f32_tn_accum_gpu(&mut grads.d_b_port, dk, uc, d, port_dim, batch, 1.0, 1.0);
+        }
+    }
+
+    let mut dg = GpuTensor::new_f32(vec![batch, d]);
+    let mut dg_init = false;
+
+    // 2. Dissipation: K -= P @ L_R^T, P = G @ L_R
+    if r_diss > 0 {
+        let p_diss = stage.p_diss.as_ref().expect("missing p_diss cache");
+        let mut dp = GpuTensor::new_f32(vec![batch, r_diss]);
+        sgemm_f32_nn_gpu(&mut dp, dk, l_r, batch, r_diss, d, -1.0, 0.0);
+        sgemm_f32_tn_accum_gpu(&mut grads.d_l_r, dk, p_diss, d, r_diss, batch, -1.0, 1.0);
+        sgemm_f32_nt_gpu(&mut dg, &dp, l_r, batch, d, r_diss, 1.0, 0.0);
+        sgemm_f32_tn_accum_gpu(&mut grads.d_l_r, &stage.g, &dp, d, r_diss, batch, 1.0, 1.0);
+        dg_init = true;
+    }
+
+    // 3. Skew-symmetric: K += A @ U_J^T - C @ V_J^T, A = G @ V_J, C = G @ U_J
+    if r_skew > 0 {
+        let a_skew = stage.a_skew.as_ref().expect("missing a_skew cache");
+        let c_skew = stage.c_skew.as_ref().expect("missing c_skew cache");
+        let mut da = GpuTensor::new_f32(vec![batch, r_skew]);
+        let mut dc = GpuTensor::new_f32(vec![batch, r_skew]);
+        sgemm_f32_nn_gpu(&mut da, dk, u_j, batch, r_skew, d, 1.0, 0.0);
+        sgemm_f32_nn_gpu(&mut dc, dk, v_j, batch, r_skew, d, -1.0, 0.0);
+
+        sgemm_f32_tn_accum_gpu(&mut grads.d_u_j, dk, a_skew, d, r_skew, batch, 1.0, 1.0);
+        sgemm_f32_tn_accum_gpu(&mut grads.d_v_j, dk, c_skew, d, r_skew, batch, -1.0, 1.0);
+
+        sgemm_f32_nt_gpu(
+            &mut dg,
+            &da,
+            v_j,
+            batch,
+            d,
+            r_skew,
+            1.0,
+            if dg_init { 1.0 } else { 0.0 },
+        );
+        sgemm_f32_nt_gpu(&mut dg, &dc, u_j, batch, d, r_skew, 1.0, 1.0);
+
+        sgemm_f32_tn_accum_gpu(&mut grads.d_v_j, &stage.g, &da, d, r_skew, batch, 1.0, 1.0);
+        sgemm_f32_tn_accum_gpu(&mut grads.d_u_j, &stage.g, &dc, d, r_skew, batch, 1.0, 1.0);
+        dg_init = true;
+    }
+
+    if !dg_init {
+        return;
+    }
+
+    // 4. Energy gradient backward: dx_accum += dg * hess_diag, d_h_raw += ..., d_alpha += ...
+    let (b_u, d_u) = (batch as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.ph_bwd_energy_dx_f32_pipe);
+        enc.set_buffer(0, Some(&dg.buffer), 0);
+        enc.set_buffer(1, Some(&stage.sig.buffer), 0);
+        enc.set_buffer(2, Some(&h_diag.buffer), 0);
+        enc.set_buffer(3, Some(&alpha.buffer), 0);
+        enc.set_buffer(4, Some(&dx_accum.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.ph_bwd_energy_params_f32_pipe);
+        enc.set_buffer(0, Some(&dg.buffer), 0);
+        enc.set_buffer(1, Some(&stage.x.buffer), 0);
+        enc.set_buffer(2, Some(&stage.sig.buffer), 0);
+        enc.set_buffer(3, Some(&h_raw.buffer), 0);
+        enc.set_buffer(4, Some(&grads.d_h_raw.buffer), 0);
+        enc.set_buffer(5, Some(&grads.d_alpha.buffer), 0);
+        enc.set_bytes(6, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(d as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+}
+
+/// GPU-resident batched RK2 midpoint Port-Hamiltonian forward pass saving exact stage cache
+/// for [`port_hamiltonian_rk2_bwd_f32_gpu`]. Works for arbitrary `D`, `substeps`, and `port_dim`.
+#[allow(clippy::too_many_arguments)]
+pub fn port_hamiltonian_rk2_fwd_f32_gpu(
+    x: &GpuTensor,
+    u_j: &GpuTensor,
+    v_j: &GpuTensor,
+    l_r: &GpuTensor,
+    h_raw: &GpuTensor,
+    alpha: &GpuTensor,
+    b_port: Option<&GpuTensor>,
+    u_ctrl: Option<&GpuTensor>,
+    batch: usize,
+    d: usize,
+    r_skew: usize,
+    r_diss: usize,
+    port_dim: usize,
+    dt: f32,
+    substeps: usize,
+) -> (GpuTensor, PortHamiltonianGpuCache) {
+    use metal::MTLSize;
+    let backend = get_metal();
+    let h_diag = GpuTensor::new_f32(vec![d]);
+    if d > 0 {
+        let d_u = d as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.ph_h_diag_f32_pipe);
+            enc.set_buffer(0, Some(&h_raw.buffer), 0);
+            enc.set_buffer(1, Some(&h_diag.buffer), 0);
+            enc.set_bytes(2, 4, &d_u as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(d.div_ceil(256) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        });
+    }
+
+    let mut curr = GpuTensor::new_f32(vec![batch, d]);
+    if batch == 0 || d == 0 {
+        return (
+            curr,
+            PortHamiltonianGpuCache {
+                batch,
+                d,
+                r_skew,
+                r_diss,
+                port_dim,
+                dt,
+                h_diag,
+                stages: Vec::new(),
+            },
+        );
+    }
+    scale_copy_f32_gpu(x, &mut curr, 1.0f32);
+
+    let sub = substeps.max(1);
+    let h_step = dt / (sub as f32);
+    let half_h = 0.5f32 * h_step;
+    let mut x_mid = GpuTensor::new_f32(vec![batch, d]);
+    let mut stages = Vec::with_capacity(sub);
+
+    for _ in 0..sub {
+        let (k1, c1) = ph_eval_rhs_f32_gpu(
+            &curr, u_j, v_j, l_r, &h_diag, alpha, b_port, u_ctrl, batch, d, r_skew, r_diss,
+            port_dim,
+        );
+        scale_copy_f32_gpu(&curr, &mut x_mid, 1.0f32);
+        axpy_f32_gpu(&mut x_mid, &k1, half_h);
+
+        let (k2, c2) = ph_eval_rhs_f32_gpu(
+            &x_mid, u_j, v_j, l_r, &h_diag, alpha, b_port, u_ctrl, batch, d, r_skew, r_diss,
+            port_dim,
+        );
+        axpy_f32_gpu(&mut curr, &k2, h_step);
+        stages.push((c1, c2));
+    }
+
+    (
+        curr,
+        PortHamiltonianGpuCache {
+            batch,
+            d,
+            r_skew,
+            r_diss,
+            port_dim,
+            dt,
+            h_diag,
+            stages,
+        },
+    )
+}
+
+/// Exact analytical GPU-resident reverse-mode backpropagation through all RK2 midpoint substeps
+/// of a Port-Hamiltonian block. Accumulates parameter gradients into `grads` and returns
+/// `(dx, Option<du>)`.
+#[allow(clippy::too_many_arguments)]
+pub fn port_hamiltonian_rk2_bwd_f32_gpu(
+    cache: &PortHamiltonianGpuCache,
+    u_j: &GpuTensor,
+    v_j: &GpuTensor,
+    l_r: &GpuTensor,
+    h_raw: &GpuTensor,
+    alpha: &GpuTensor,
+    b_port: Option<&GpuTensor>,
+    u_ctrl: Option<&GpuTensor>,
+    dy: &GpuTensor,
+    grads: &mut PortHamiltonianGpuGrads,
+) -> (GpuTensor, Option<GpuTensor>) {
+    let batch = cache.batch;
+    let d = cache.d;
+    let port_dim = cache.port_dim;
+    let mut dx = GpuTensor::new_f32(vec![batch, d]);
+    let mut du = if port_dim > 0 && b_port.is_some() && u_ctrl.is_some() {
+        let t = GpuTensor::new_f32(vec![batch, port_dim]);
+        zero_buffer_gpu(&t.buffer, batch * port_dim * 4);
+        Some(t)
+    } else {
+        None
+    };
+    if batch == 0 || d == 0 {
+        return (dx, du);
+    }
+
+    scale_copy_f32_gpu(dy, &mut dx, 1.0f32);
+    let sub = cache.stages.len().max(1);
+    let h_step = cache.dt / (sub as f32);
+    let half_h = 0.5f32 * h_step;
+
+    let mut dk2 = GpuTensor::new_f32(vec![batch, d]);
+    let mut dx_mid = GpuTensor::new_f32(vec![batch, d]);
+    let mut dk1 = GpuTensor::new_f32(vec![batch, d]);
+
+    for (c1, c2) in cache.stages.iter().rev() {
+        scale_copy_f32_gpu(&dx, &mut dk2, h_step);
+        zero_buffer_gpu(&dx_mid.buffer, batch * d * 4);
+        ph_backward_rhs_stage_f32_gpu(
+            c2,
+            u_j,
+            v_j,
+            l_r,
+            h_raw,
+            &cache.h_diag,
+            alpha,
+            b_port,
+            u_ctrl,
+            &dk2,
+            batch,
+            d,
+            cache.r_skew,
+            cache.r_diss,
+            port_dim,
+            &mut dx_mid,
+            du.as_mut(),
+            grads,
+        );
+
+        axpy_f32_gpu(&mut dx, &dx_mid, 1.0f32);
+        scale_copy_f32_gpu(&dx_mid, &mut dk1, half_h);
+        ph_backward_rhs_stage_f32_gpu(
+            c1,
+            u_j,
+            v_j,
+            l_r,
+            h_raw,
+            &cache.h_diag,
+            alpha,
+            b_port,
+            u_ctrl,
+            &dk1,
+            batch,
+            d,
+            cache.r_skew,
+            cache.r_diss,
+            port_dim,
+            &mut dx,
+            du.as_mut(),
+            grads,
+        );
+    }
+
+    (dx, du)
+}
+
+/// Fused decoupled FP32 AdamW step in-place on Metal GPU.
+/// Matches `klearu_image::optim::AdamW` (`lr_t = lr * sqrt(1 - beta2^step) / (1 - beta1^step)`,
+/// `eps_hat = eps * sqrt(1 - beta2^step)`, `decay_mul = 1 - lr * wd`).
+#[allow(clippy::too_many_arguments)]
+pub fn adamw_fused_f32_gpu(
+    param: &mut GpuTensor,
+    grad: &GpuTensor,
+    m: &mut GpuTensor,
+    v: &mut GpuTensor,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    step: u64,
+) {
+    use metal::MTLSize;
+    let n = param.elements();
+    if n == 0 {
+        return;
+    }
+    let step_i = step.max(1) as i32;
+    let bc1 = 1.0f32 - beta1.powi(step_i);
+    let bc2 = 1.0f32 - beta2.powi(step_i);
+    let sqrt_bc2 = bc2.sqrt();
+    let lr_t = lr * sqrt_bc2 / bc1;
+    let eps_hat = eps * sqrt_bc2;
+    let decay_mul = 1.0f32 - lr * weight_decay;
+
+    let backend = get_metal();
+    let n_u = n as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.adamw_fused_f32_pipe);
+        enc.set_buffer(0, Some(&param.buffer), 0);
+        enc.set_buffer(1, Some(&grad.buffer), 0);
+        enc.set_buffer(2, Some(&m.buffer), 0);
+        enc.set_buffer(3, Some(&v.buffer), 0);
+        enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &beta1 as *const _ as *const _);
+        enc.set_bytes(6, 4, &beta2 as *const _ as *const _);
+        enc.set_bytes(7, 4, &lr_t as *const _ as *const _);
+        enc.set_bytes(8, 4, &eps_hat as *const _ as *const _);
+        enc.set_bytes(9, 4, &decay_mul as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// Hardware-MMA Backward-Stable Blocked Cholesky (`POTRF` + `TRSM` + `SYRK` -> `TRTRI` -> `L^{-T} L^{-1}`)
+/// SPD Matrix Inversion on Metal GPU:
+/// Computes `(A + c_shift * I)^{-1}` for any symmetric PSD `A [p, p]` (including rank-deficient
+/// transformer gradient Gram matrices!) using 4 KB SRAM `32x32` panel Cholesky + register-resident
+/// triangular solves (`TRSM`) + Apple7 `simdgroup_float8x8` FP32 GEMMs, guaranteeing `O(p * eps_f32)`
+/// backward stability with zero `1/c_shift` intermediate cancellation blowup!
+fn spd_inv_recursive_f32_gpu(a: &GpuTensor, p: usize, c_shift: f32) -> GpuTensor {
+    use metal::MTLSize;
+    let mut out = GpuTensor::new_f32(vec![p, p]);
+    if p == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    if p <= 32 {
+        let p_u = p as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.spd_inv_small_f32_pipe);
+            enc.set_buffer(0, Some(&a.buffer), 0);
+            enc.set_buffer(1, Some(&out.buffer), 0);
+            enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &c_shift as *const _ as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+        });
+        return out;
+    }
+
+    let p_u = p as u32;
+    let pp = p * p;
+    let diag_floor = (c_shift * 0.25f32).max(1e-7f32);
+
+    // 1. Copy M = A + c_shift * I
+    let m_mat = GpuTensor::new_f32(vec![p, p]);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.mat_copy_shift_f32_pipe);
+        enc.set_buffer(0, Some(&a.buffer), 0);
+        enc.set_buffer(1, Some(&m_mat.buffer), 0);
+        enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &c_shift as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(pp.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // 2. Right-looking Blocked Cholesky factorization M -> lower-triangular L (tile = 32)
+    let mut kb = 0usize;
+    while kb < p {
+        let nb = (p - kb).min(32);
+        let kb_u = kb as u32;
+        let nb_u = nb as u32;
+
+        // 2a. Diagonal 32x32 POTRF in SRAM
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.chol_panel_potrf_32_f32_pipe);
+            enc.set_buffer(0, Some(&m_mat.buffer), 0);
+            enc.set_bytes(1, 4, &p_u as *const _ as *const _);
+            enc.set_bytes(2, 4, &kb_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &nb_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &diag_floor as *const _ as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+        });
+
+        let start = kb + nb;
+        let rem = p - start;
+        if rem > 0 {
+            // 2b. Panel TRSM: L21 @ L11^T = M[start..p, kb..kb+nb]
+            let panel_l21 = GpuTensor::new_f32(vec![rem, nb]);
+            with_compute_encoder(|enc| {
+                enc.set_compute_pipeline_state(&backend.chol_panel_trsm_32_f32_pipe);
+                enc.set_buffer(0, Some(&m_mat.buffer), 0);
+                enc.set_buffer(1, Some(&panel_l21.buffer), 0);
+                enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+                enc.set_bytes(3, 4, &kb_u as *const _ as *const _);
+                enc.set_bytes(4, 4, &nb_u as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(rem.div_ceil(64) as u64, 1, 1),
+                    MTLSize::new(64, 1, 1),
+                );
+            });
+
+            // 2c. Trailing Schur update: M[start..p, start..p] -= L21 @ L21^T via hardware MMA
+            let mut upd = GpuTensor::new_f32(vec![rem, rem]);
+            sgemm_f32_nt_gpu(&mut upd, &panel_l21, &panel_l21, rem, rem, nb, 1.0, 0.0);
+            let start_u = start as u32;
+            let rem_u = rem as u32;
+            let rem2 = rem * rem;
+            with_compute_encoder(|enc| {
+                enc.set_compute_pipeline_state(&backend.mat_sub_trailing_f32_pipe);
+                enc.set_buffer(0, Some(&m_mat.buffer), 0);
+                enc.set_buffer(1, Some(&upd.buffer), 0);
+                enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+                enc.set_bytes(3, 4, &start_u as *const _ as *const _);
+                enc.set_bytes(4, 4, &rem_u as *const _ as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(rem2.div_ceil(256) as u64, 1, 1),
+                    MTLSize::new(256, 1, 1),
+                );
+            });
+        }
+        kb += nb;
+    }
+
+    // 3. Blocked lower-triangular inversion Linv = L^{-1}
+    let linv = GpuTensor::new_f32(vec![p, p]);
+    zero_buffer_gpu(&linv.buffer, pp * 4);
+
+    // 3a. Invert all 32x32 diagonal blocks in parallel
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.chol_trtri_diag_32_f32_pipe);
+        enc.set_buffer(0, Some(&m_mat.buffer), 0);
+        enc.set_buffer(1, Some(&linv.buffer), 0);
+        enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(p.div_ceil(32) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // 3b. Propagate off-diagonal block rows: L22 @ Linv21 = -(L21 @ Linv11)
+    let mut kb = 32usize;
+    while kb < p {
+        let nb = (p - kb).min(32);
+        let kb_u = kb as u32;
+        let nb_u = nb as u32;
+        let zero_u = 0u32;
+
+        let l21 = GpuTensor::new_f32(vec![nb, kb]);
+        let l21_n = nb * kb;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.mat_extract_rect_f32_pipe);
+            enc.set_buffer(0, Some(&m_mat.buffer), 0);
+            enc.set_buffer(1, Some(&l21.buffer), 0);
+            enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &kb_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &zero_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &nb_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &kb_u as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(l21_n.div_ceil(256) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        });
+
+        let linv11 = GpuTensor::new_f32(vec![kb, kb]);
+        let linv11_n = kb * kb;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.mat_extract_rect_f32_pipe);
+            enc.set_buffer(0, Some(&linv.buffer), 0);
+            enc.set_buffer(1, Some(&linv11.buffer), 0);
+            enc.set_bytes(2, 4, &p_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &zero_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &zero_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &kb_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &kb_u as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(linv11_n.div_ceil(256) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        });
+
+        let mut rhs = GpuTensor::new_f32(vec![nb, kb]);
+        sgemm_f32_nn_gpu(&mut rhs, &l21, &linv11, nb, kb, kb, -1.0, 0.0);
+
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.chol_trsm_left_32_f32_pipe);
+            enc.set_buffer(0, Some(&m_mat.buffer), 0);
+            enc.set_buffer(1, Some(&rhs.buffer), 0);
+            enc.set_buffer(2, Some(&linv.buffer), 0);
+            enc.set_bytes(3, 4, &p_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &kb_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &nb_u as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(kb.div_ceil(64) as u64, 1, 1),
+                MTLSize::new(64, 1, 1),
+            );
+        });
+        kb += nb;
+    }
+
+    // 4. Symmetric inverse out = Linv^T @ Linv via hardware MMA
+    sgemm_f32_tn_accum_gpu(&mut out, &linv, &linv, p, p, p, 1.0, 0.0);
+    out
+}
+
+/// GPU-resident Zolotarev (1877) rational polar orthogonalizer `U V^T` of `g [rows, cols]`
+/// using batched Metal FP32 hardware-MMA GEMMs and recursive Schur-complement SPD solves,
+/// with explicit lower singular-value bound `l_init` (zero CPU readbacks!).
+pub fn zolotarev_muon_polar_f32_gpu_with_l(
+    g: &GpuTensor,
+    rows: usize,
+    cols: usize,
+    r: usize,
+    iters: usize,
+    l_init: f64,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let mut x = GpuTensor::new_f32(vec![rows, cols]);
+    let total = rows.saturating_mul(cols);
+    if total == 0 {
+        return x;
+    }
+    scale_copy_f32_gpu(g, &mut x, 1.0f32);
+    if iters == 0 {
+        return x;
+    }
+
+    let backend = get_metal();
+    let r_eff = r.max(1);
+    let tall = rows >= cols;
+    let p = rows.min(cols);
+    let mut gram = GpuTensor::new_f32(vec![p, p]);
+
+    // 1. Initial Gram matrix S = X^T X (tall) or X X^T (wide)
+    if tall {
+        sgemm_f32_tn_accum_gpu(&mut gram, &x, &x, p, p, rows, 1.0, 0.0);
+    } else {
+        sgemm_f32_nt_gpu(&mut gram, &x, &x, p, p, cols, 1.0, 0.0);
+    }
+
+    // 2. Estimate spectral norm on GPU (zero CPU readback!) and normalize X, S so sigma_max(X) <= 1.
+    let vec_v = GpuTensor::new_f32(vec![p]);
+    let vec_w = GpuTensor::new_f32(vec![p]);
+    let scale_buf = GpuTensor::new_f32(vec![4]);
+    let p_u = p as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.gram_spectral_norm_f32_pipe);
+        enc.set_buffer(0, Some(&gram.buffer), 0);
+        enc.set_buffer(1, Some(&vec_v.buffer), 0);
+        enc.set_buffer(2, Some(&vec_w.buffer), 0);
+        enc.set_buffer(3, Some(&scale_buf.buffer), 0);
+        enc.set_bytes(4, 4, &p_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    // Scale X *= scale_buf[0] and S *= scale_buf[1]
+    for (buf, idx, len) in [(&x.buffer, 0u32, total), (&gram.buffer, 1u32, p * p)] {
+        let len_u = len as u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.scale_inplace_by_buf_f32_pipe);
+            enc.set_buffer(0, Some(buf), 0);
+            enc.set_buffer(1, Some(&scale_buf.buffer), 0);
+            enc.set_bytes(2, 4, &idx as *const _ as *const _);
+            enc.set_bytes(3, 4, &len_u as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(len.div_ceil(256) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+        });
+    }
+
+    // 3. Zolotarev rational iterations entirely on GPU using hardware-MMA Block-2x2 SPD inversion.
+    // Clamp l_init >= 1e-3 for FP32 SPD pole stability (handles kappa <= 10^3 to < 1e-5 in 2 iters).
+    let mut l_curr = l_init.clamp(1e-3, 1.0 - 1e-6);
+    let mut w_mat = GpuTensor::new_f32(vec![p, p]);
+    let mut x_next = GpuTensor::new_f32(vec![rows, cols]);
+
+    for it in 0..iters {
+        if it > 0 {
+            if tall {
+                sgemm_f32_tn_accum_gpu(&mut gram, &x, &x, p, p, rows, 1.0, 0.0);
+            } else {
+                sgemm_f32_nt_gpu(&mut gram, &x, &x, p, p, cols, 1.0, 0.0);
+            }
+        }
+        if 1.0 - l_curr <= 1e-6 {
+            break;
+        }
+        let coeffs = klearu_accel::zolotarev::ZolotarevCoeffs::compute(r_eff, l_curr);
+
+        // Compute W = sum_{j=0}^{r-1} a_j * (S + c_j I)^{-1} using hardware-MMA recursive SPD inverse!
+        for j in 0..r_eff {
+            let c_pole = (coeffs.poles[j] as f32).max(1e-6f32);
+            let a_j = coeffs.residues[j] as f32;
+            let inv_j = spd_inv_recursive_f32_gpu(&gram, p, c_pole);
+            if j == 0 {
+                scale_copy_f32_gpu(&inv_j, &mut w_mat, a_j);
+            } else {
+                axpy_f32_gpu(&mut w_mat, &inv_j, a_j);
+            }
+        }
+
+        let m_scale = if it + 1 < iters {
+            coeffs.scale_upper as f32
+        } else {
+            coeffs.scale_minimax as f32
+        };
+
+        if tall {
+            sgemm_f32_nn_gpu(&mut x_next, &x, &w_mat, rows, cols, cols, m_scale, 0.0);
+        } else {
+            sgemm_f32_nn_gpu(&mut x_next, &w_mat, &x, rows, cols, rows, m_scale, 0.0);
+        }
+        std::mem::swap(&mut x, &mut x_next);
+        l_curr = coeffs.l_next;
+    }
+
+    x
+}
+
+/// GPU-resident Zolotarev rational polar orthogonalizer (`default l_init` tuned for FP32 GPU).
+pub fn zolotarev_muon_polar_f32_gpu(
+    g: &GpuTensor,
+    rows: usize,
+    cols: usize,
+    r: usize,
+    iters: usize,
+) -> GpuTensor {
+    let default_l = match r {
+        0 | 1 => 1e-2,
+        2 => 2e-3,
+        _ => 1e-3,
+    };
+    zolotarev_muon_polar_f32_gpu_with_l(g, rows, cols, r, iters, default_l)
+}
+
+/// Full GPU-resident Zolotarev-Muon optimizer step on a 2D weight matrix `param [rows, cols]`:
+/// updates Nesterov momentum `m`, computes GPU Zolotarev polar orthogonal update `orth`, and
+/// applies `param = param * (1 - lr * wd) - lr * sqrt(max(1, rows / cols)) * orth`.
+#[allow(clippy::too_many_arguments)]
+pub fn zolotarev_muon_step_f32_gpu(
+    param: &mut GpuTensor,
+    grad: &GpuTensor,
+    m: &mut GpuTensor,
+    rows: usize,
+    cols: usize,
+    lr: f32,
+    momentum: f32,
+    nesterov: bool,
+    weight_decay: f32,
+    zolotarev_r: usize,
+    zolotarev_iters: usize,
+) {
+    use metal::MTLSize;
+    let n = rows.saturating_mul(cols);
+    if n == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let u_buf = GpuTensor::new_f32(vec![rows, cols]);
+    let (n_u, nest_u) = (n as u32, nesterov as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.muon_nesterov_prep_f32_pipe);
+        enc.set_buffer(0, Some(&grad.buffer), 0);
+        enc.set_buffer(1, Some(&m.buffer), 0);
+        enc.set_buffer(2, Some(&u_buf.buffer), 0);
+        enc.set_bytes(3, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &momentum as *const _ as *const _);
+        enc.set_bytes(5, 4, &nest_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    let orth = zolotarev_muon_polar_f32_gpu(&u_buf, rows, cols, zolotarev_r, zolotarev_iters);
+    let aspect = ((rows as f32) / (cols.max(1) as f32)).max(1.0f32).sqrt();
+    let step_scale = lr * aspect;
+    let decay_mul = 1.0f32 - lr * weight_decay;
+
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.muon_apply_update_f32_pipe);
+        enc.set_buffer(0, Some(&param.buffer), 0);
+        enc.set_buffer(1, Some(&orth.buffer), 0);
+        enc.set_bytes(2, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &decay_mul as *const _ as *const _);
+        enc.set_bytes(4, 4, &step_scale as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// GPU-resident Compact WY continual-learning null-space gradient projection (`P_null = I - Q_k Q_k^T`):
+/// projects each row of `grad [rows, dim]` onto the orthogonal complement of the leading `k`
+/// orthonormal columns of the Compact WY Householder operator `Q = I - Y T Y^T` (`Y: [dim, k]`, `T: [k, k]`),
+/// via `G_rot = G Q`, zeroing the leading `k` coordinates, and rotating back `G_proj = G_rot_null Q^T`.
+pub fn wy_nullspace_grad_proj_f32_gpu(
+    grad: &mut GpuTensor,
+    wy_y: &GpuTensor,
+    wy_t: &GpuTensor,
+    rows: usize,
+    dim: usize,
+    k: usize,
+) {
+    use metal::MTLSize;
+    if rows == 0 || dim == 0 || k == 0 {
+        return;
+    }
+    let k_zero = k.min(dim);
+    let backend = get_metal();
+    let mut w1 = GpuTensor::new_f32(vec![rows, k]);
+    let mut w2 = GpuTensor::new_f32(vec![rows, k]);
+
+    // 1. Rotate into WY basis: grad <- grad @ Q = grad - ((grad @ Y) @ T) @ Y^T
+    sgemm_f32_nn_gpu(&mut w1, grad, wy_y, rows, k, dim, 1.0, 0.0);
+    sgemm_f32_nn_gpu(&mut w2, &w1, wy_t, rows, k, k, 1.0, 0.0);
+    sgemm_f32_nt_gpu(grad, &w2, wy_y, rows, dim, k, -1.0, 1.0);
+
+    // 2. Zero protected subspace coordinates 0..k_zero
+    let total = rows * dim;
+    let (r_u, c_u, k_u) = (rows as u32, dim as u32, k_zero as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.wy_zero_prefix_cols_f32_pipe);
+        enc.set_buffer(0, Some(&grad.buffer), 0);
+        enc.set_bytes(1, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(2, 4, &c_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &k_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // 3. Rotate back to original basis: grad <- grad @ Q^T = grad - ((grad @ Y) @ T^T) @ Y^T
+    sgemm_f32_nn_gpu(&mut w1, grad, wy_y, rows, k, dim, 1.0, 0.0);
+    sgemm_f32_nt_gpu(&mut w2, &w1, wy_t, rows, k, k, 1.0, 0.0);
+    sgemm_f32_nt_gpu(grad, &w2, wy_y, rows, dim, k, -1.0, 1.0);
+}
+
+// ============================================================================
+// Step 2: Live Metal Attention, 2D RoPE, Birkhoff IFT, Fractional SOE,
+//         SIGReg-ETF Backward Kernels & FlowImageTransformer GPU Helpers
+// ============================================================================
+
+/// FP32 FlashAttention-2 Forward returning `(Out [n_q_heads, l_q, head_dim], LSE [n_q_heads, l_q])`.
+/// Supports bidirectional (`mask_mode = 0`), causal (`mask_mode = 1`), prefix-causal (`mask_mode = 2`), and GQA.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_fwd_lse_f32_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    l_q: usize,
+    l_kv: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    mask_mode: u32,
+    causal_offset: usize,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![n_q_heads, l_q, head_dim]);
+    let lse = GpuTensor::new_f32(vec![n_q_heads, l_q]);
+    if l_q == 0 || l_kv == 0 || n_q_heads == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return (out, lse);
+    }
+    let backend = get_metal();
+    let (lq_u, lkv_u, nqh_u, nkvh_u, d_u, co_u) = (
+        l_q as u32,
+        l_kv as u32,
+        n_q_heads as u32,
+        n_kv_heads as u32,
+        head_dim as u32,
+        causal_offset as u32,
+    );
+    let n_q_blocks = l_q.div_ceil(8);
+    let total_tgs = n_q_heads * n_q_blocks;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flash_attn_fwd_lse_f32_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(&out.buffer), 0);
+        enc.set_buffer(4, Some(&lse.buffer), 0);
+        enc.set_bytes(5, 4, &lq_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &lkv_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &nqh_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &nkvh_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &scale as *const _ as *const _);
+        enc.set_bytes(11, 4, &mask_mode as *const _ as *const _);
+        enc.set_bytes(12, 4, &co_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(total_tgs as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    (out, lse)
+}
+
+/// Exact bidirectional/causal/prefix-causal GQA FlashAttention-2 Backward in FP32 on Metal GPU.
+/// Computes `(dQ [n_q_heads, l_q, head_dim], dK [n_kv_heads, l_kv, head_dim], dV [n_kv_heads, l_kv, head_dim])`
+/// from `(Q, K, V, Out, dOut, LSE)` with zero atomics and O(S * D) memory.
+#[allow(clippy::too_many_arguments)]
+pub fn flash_attn_bwd_f32_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    out: &GpuTensor,
+    dout: &GpuTensor,
+    lse: &GpuTensor,
+    l_q: usize,
+    l_kv: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    mask_mode: u32,
+    causal_offset: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let dq = GpuTensor::new_f32(vec![n_q_heads, l_q, head_dim]);
+    let dk = GpuTensor::new_f32(vec![n_kv_heads, l_kv, head_dim]);
+    let dv = GpuTensor::new_f32(vec![n_kv_heads, l_kv, head_dim]);
+    if l_q == 0 || l_kv == 0 || n_q_heads == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return (dq, dk, dv);
+    }
+    let backend = get_metal();
+    let total_q_rows = n_q_heads * l_q;
+    let delta = GpuTensor::new_f32(vec![total_q_rows]);
+    let (rows_u, lq_u, lkv_u, nqh_u, nkvh_u, d_u, co_u) = (
+        total_q_rows as u32,
+        l_q as u32,
+        l_kv as u32,
+        n_q_heads as u32,
+        n_kv_heads as u32,
+        head_dim as u32,
+        causal_offset as u32,
+    );
+
+    // Pass 1: Delta[row] = dot(dOut[row], Out[row])
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flash_attn_bwd_prep_d_f32_pipe);
+        enc.set_buffer(0, Some(&out.buffer), 0);
+        enc.set_buffer(1, Some(&dout.buffer), 0);
+        enc.set_buffer(2, Some(&delta.buffer), 0);
+        enc.set_bytes(3, 4, &rows_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_q_rows.div_ceil(8) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // Pass 2: dQ (zero atomics)
+    let dq_tgs = n_q_heads * l_q.div_ceil(8);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flash_attn_bwd_dq_f32_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(&dout.buffer), 0);
+        enc.set_buffer(4, Some(&lse.buffer), 0);
+        enc.set_buffer(5, Some(&delta.buffer), 0);
+        enc.set_buffer(6, Some(&dq.buffer), 0);
+        enc.set_bytes(7, 4, &lq_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &lkv_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &nqh_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &nkvh_u as *const _ as *const _);
+        enc.set_bytes(11, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(12, 4, &scale as *const _ as *const _);
+        enc.set_bytes(13, 4, &mask_mode as *const _ as *const _);
+        enc.set_bytes(14, 4, &co_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(dq_tgs as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    // Pass 3: dK, dV (zero atomics, GQA-native)
+    let dkv_tgs = n_kv_heads * l_kv.div_ceil(8);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flash_attn_bwd_dkv_f32_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(&dout.buffer), 0);
+        enc.set_buffer(4, Some(&lse.buffer), 0);
+        enc.set_buffer(5, Some(&delta.buffer), 0);
+        enc.set_buffer(6, Some(&dk.buffer), 0);
+        enc.set_buffer(7, Some(&dv.buffer), 0);
+        enc.set_bytes(8, 4, &lq_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &lkv_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &nqh_u as *const _ as *const _);
+        enc.set_bytes(11, 4, &nkvh_u as *const _ as *const _);
+        enc.set_bytes(12, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(13, 4, &scale as *const _ as *const _);
+        enc.set_bytes(14, 4, &mask_mode as *const _ as *const _);
+        enc.set_bytes(15, 4, &co_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(dkv_tgs as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    (dq, dk, dv)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rope_2d_dispatch_f32_gpu(
+    src: &GpuTensor,
+    cos: &GpuTensor,
+    sin: Option<&GpuTensor>,
+    seq: usize,
+    n_heads: usize,
+    head_dim: usize,
+    head_major: bool,
+    split_half: bool,
+    inverse: bool,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let dst = GpuTensor::new_f32(src.shape.clone());
+    let pairs = n_heads.saturating_mul(seq).saturating_mul(head_dim / 2);
+    if pairs == 0 {
+        return dst;
+    }
+    let backend = get_metal();
+    let flags: u32 = (head_major as u32)
+        | ((split_half as u32) << 1)
+        | ((inverse as u32) << 2)
+        | ((sin.is_some() as u32) << 3);
+    let sin_buf = sin.map(|t| &t.buffer).unwrap_or(&cos.buffer);
+    let (s_u, h_u, d_u) = (seq as u32, n_heads as u32, head_dim as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.rope_2d_f32_pipe);
+        enc.set_buffer(0, Some(&src.buffer), 0);
+        enc.set_buffer(1, Some(&cos.buffer), 0);
+        enc.set_buffer(2, Some(sin_buf), 0);
+        enc.set_buffer(3, Some(&dst.buffer), 0);
+        enc.set_bytes(4, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &flags as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(pairs.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    dst
+}
+
+/// Exact 2D/3D RoPE forward rotation in FP32 on Metal GPU.
+/// When `sin` is `Some`, uses separate `[seq, head_dim]` `cos`/`sin` tables (Flux/FlowImageTransformer layout);
+/// when `sin` is `None`, treats `cos` as interleaved packed `cos_sin [seq, head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_2d_fwd_f32_gpu(
+    x: &GpuTensor,
+    cos: &GpuTensor,
+    sin: Option<&GpuTensor>,
+    seq: usize,
+    n_heads: usize,
+    head_dim: usize,
+    head_major: bool,
+    split_half: bool,
+) -> GpuTensor {
+    rope_2d_dispatch_f32_gpu(x, cos, sin, seq, n_heads, head_dim, head_major, split_half, false)
+}
+
+/// Exact inverse 2D/3D RoPE rotation backward in FP32 on Metal GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_2d_bwd_f32_gpu(
+    dy: &GpuTensor,
+    cos: &GpuTensor,
+    sin: Option<&GpuTensor>,
+    seq: usize,
+    n_heads: usize,
+    head_dim: usize,
+    head_major: bool,
+    split_half: bool,
+) -> GpuTensor {
+    rope_2d_dispatch_f32_gpu(dy, cos, sin, seq, n_heads, head_dim, head_major, split_half, true)
+}
+
+/// O(1)-memory Implicit Function Theorem (CG / Schur-complement) backward pass for
+/// Birkhoff–Sinkhorn doubly-stochastic attention on Metal GPU (FP32).
+/// Given converged `p [B, N, N]` and upstream gradient `dp [B, N, N]`, returns `ds [B, N, N]`.
+#[allow(clippy::too_many_arguments)]
+pub fn birkhoff_sinkhorn_ift_bwd_f32_gpu(
+    p: &GpuTensor,
+    dp: &GpuTensor,
+    batch: usize,
+    n: usize,
+    tau: f32,
+    cg_max_iters: usize,
+    cg_tol: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let ds = GpuTensor::new_f32(vec![batch, n, n]);
+    if batch == 0 || n == 0 {
+        return ds;
+    }
+    let backend = get_metal();
+    let scratch_len = if n > 512 { batch * 6 * n } else { 1 };
+    let scratch = GpuTensor::new_f32(vec![scratch_len]);
+    let (b_u, n_u, it_u) = (batch as u32, n as u32, cg_max_iters as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.birkhoff_sinkhorn_ift_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&p.buffer), 0);
+        enc.set_buffer(1, Some(&dp.buffer), 0);
+        enc.set_buffer(2, Some(&ds.buffer), 0);
+        enc.set_buffer(3, Some(&scratch.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &tau as *const _ as *const _);
+        enc.set_bytes(7, 4, &it_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &cg_tol as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    ds
+}
+
+/// Multi-pole Caputo Fractional SOE Forward Scan on Metal GPU (FP32).
+/// Returns `(y_out [B, S, D], h_final [B, D, M])`.
+#[allow(clippy::too_many_arguments)]
+pub fn fractional_soe_scan_fwd_f32_gpu(
+    x_drive: &GpuTensor,
+    exp_s_dt: &GpuTensor,
+    weights: &GpuTensor,
+    h_init: Option<&GpuTensor>,
+    batch: usize,
+    seq: usize,
+    d: usize,
+    m_poles: usize,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let y_out = GpuTensor::new_f32(vec![batch, seq, d]);
+    let h_final = GpuTensor::new_f32(vec![batch, d, m_poles]);
+    let total_bd = batch.saturating_mul(d);
+    if total_bd == 0 || seq == 0 || m_poles == 0 {
+        return (y_out, h_final);
+    }
+    let backend = get_metal();
+    let hi_buf = h_init.map(|t| &t.buffer).unwrap_or(&x_drive.buffer);
+    let (b_u, s_u, d_u, m_u, has_hi) = (
+        batch as u32,
+        seq as u32,
+        d as u32,
+        m_poles as u32,
+        h_init.is_some() as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.fractional_soe_scan_fwd_f32_pipe);
+        enc.set_buffer(0, Some(&x_drive.buffer), 0);
+        enc.set_buffer(1, Some(&exp_s_dt.buffer), 0);
+        enc.set_buffer(2, Some(&weights.buffer), 0);
+        enc.set_buffer(3, Some(hi_buf), 0);
+        enc.set_buffer(4, Some(&y_out.buffer), 0);
+        enc.set_buffer(5, Some(&h_final.buffer), 0);
+        enc.set_bytes(6, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &has_hi as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_bd.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    (y_out, h_final)
+}
+
+/// Exact reverse-time adjoint multi-pole Caputo SOE Backward on Metal GPU (FP32).
+/// Returns `(dx [B, S, D], dh_init [B, D, M], dweights: Option<[M]>)` (`dweights` computed when `x_drive` is `Some`).
+#[allow(clippy::too_many_arguments)]
+pub fn fractional_soe_scan_bwd_f32_gpu(
+    dy: &GpuTensor,
+    dh_final: Option<&GpuTensor>,
+    x_drive: Option<&GpuTensor>,
+    h_init: Option<&GpuTensor>,
+    exp_s_dt: &GpuTensor,
+    weights: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    d: usize,
+    m_poles: usize,
+) -> (GpuTensor, GpuTensor, Option<GpuTensor>) {
+    use metal::MTLSize;
+    let dx = GpuTensor::new_f32(vec![batch, seq, d]);
+    let dh_init = GpuTensor::new_f32(vec![batch, d, m_poles]);
+    let total_bd = batch.saturating_mul(d);
+    if total_bd == 0 || seq == 0 || m_poles == 0 {
+        let dw = x_drive.map(|_| GpuTensor::new_f32(vec![m_poles]));
+        return (dx, dh_init, dw);
+    }
+    let backend = get_metal();
+    let dhf_buf = dh_final.map(|t| &t.buffer).unwrap_or(&dy.buffer);
+    let (b_u, s_u, d_u, m_u, has_dhf) = (
+        batch as u32,
+        seq as u32,
+        d as u32,
+        m_poles as u32,
+        dh_final.is_some() as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.fractional_soe_scan_bwd_dx_f32_pipe);
+        enc.set_buffer(0, Some(&dy.buffer), 0);
+        enc.set_buffer(1, Some(dhf_buf), 0);
+        enc.set_buffer(2, Some(&exp_s_dt.buffer), 0);
+        enc.set_buffer(3, Some(&weights.buffer), 0);
+        enc.set_buffer(4, Some(&dx.buffer), 0);
+        enc.set_buffer(5, Some(&dh_init.buffer), 0);
+        enc.set_bytes(6, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &has_dhf as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_bd.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    let dweights = x_drive.map(|xd| {
+        let dw = GpuTensor::new_f32(vec![m_poles]);
+        let hi_buf = h_init.map(|t| &t.buffer).unwrap_or(&xd.buffer);
+        let has_hi = h_init.is_some() as u32;
+        let accum_u = 0u32;
+        with_compute_encoder(|enc| {
+            enc.set_compute_pipeline_state(&backend.fractional_soe_scan_bwd_dweights_f32_pipe);
+            enc.set_buffer(0, Some(&xd.buffer), 0);
+            enc.set_buffer(1, Some(&dy.buffer), 0);
+            enc.set_buffer(2, Some(hi_buf), 0);
+            enc.set_buffer(3, Some(&exp_s_dt.buffer), 0);
+            enc.set_buffer(4, Some(&dw.buffer), 0);
+            enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &s_u as *const _ as *const _);
+            enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+            enc.set_bytes(8, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(9, 4, &has_hi as *const _ as *const _);
+            enc.set_bytes(10, 4, &accum_u as *const _ as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(m_poles as u64, 1, 1), MTLSize::new(256, 1, 1));
+        });
+        dw
+    });
+
+    (dx, dh_init, dweights)
+}
+
+/// Fused Epps–Pulley characteristic-function quadrature loss & exact gradient in Kerdock ETF
+/// FWHT slice space on Metal GPU (FP32, power-of-two `d <= 1024`, zero CPU readback!).
+/// Returns `(slice_losses [num_bases * d], dx [batch, d])`.
+#[allow(clippy::too_many_arguments)]
+pub fn sigreg_etf_epps_pulley_bwd_f32_gpu(
+    x: &GpuTensor,
+    sign_masks: Option<&Buffer>,
+    t_nodes: &GpuTensor,
+    w_nodes: &GpuTensor,
+    batch: usize,
+    d: usize,
+    num_bases: usize,
+    q_nodes: usize,
+    grad_scale: f32,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    assert!(
+        d >= 4 && d <= 1024 && d.is_power_of_two(),
+        "sigreg_etf_epps_pulley_bwd_f32_gpu requires power-of-2 d in 4..=1024, got {d}"
+    );
+    let num_slices = num_bases * d;
+    let slice_losses = GpuTensor::new_f32(vec![num_slices]);
+    let dx = GpuTensor::new_f32(vec![batch, d]);
+    if batch == 0 || num_bases == 0 || q_nodes == 0 {
+        return (slice_losses, dx);
+    }
+    let backend = get_metal();
+    let proj = GpuTensor::new_f32(vec![batch, num_slices]);
+    let grad_proj = GpuTensor::new_f32(vec![batch, num_slices]);
+    let mask_buf = sign_masks.unwrap_or(&x.buffer);
+    let (b_u, d_u, nb_u, has_m, m_u, q_u, write_g) = (
+        batch as u32,
+        d as u32,
+        num_bases as u32,
+        sign_masks.is_some() as u32,
+        num_slices as u32,
+        q_nodes as u32,
+        1u32,
+    );
+
+    // 1. Kerdock ETF FWHT Analysis: x [B, D] -> proj [B, num_bases * D]
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.etf_fwht_analysis_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(mask_buf), 0);
+        enc.set_buffer(2, Some(&proj.buffer), 0);
+        enc.set_bytes(3, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &nb_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &has_m as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new((batch * num_bases) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+
+    // 2. Epps–Pulley Characteristic-Function Quadrature Loss & Slice Gradients (GPU-resident)
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.sigreg_epps_pulley_f32_pipe);
+        enc.set_buffer(0, Some(&proj.buffer), 0);
+        enc.set_buffer(1, Some(&t_nodes.buffer), 0);
+        enc.set_buffer(2, Some(&w_nodes.buffer), 0);
+        enc.set_buffer(3, Some(&slice_losses.buffer), 0);
+        enc.set_buffer(4, Some(&grad_proj.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &q_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &grad_scale as *const _ as *const _);
+        enc.set_bytes(9, 4, &write_g as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(num_slices as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    // 3. Kerdock ETF FWHT Adjoint Synthesis: grad_proj [B, num_bases * D] -> dx [B, D]
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.etf_fwht_synthesis_f32_pipe);
+        enc.set_buffer(0, Some(&grad_proj.buffer), 0);
+        enc.set_buffer(1, Some(mask_buf), 0);
+        enc.set_buffer(2, Some(&dx.buffer), 0);
+        enc.set_bytes(3, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &nb_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &has_m as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+
+    (slice_losses, dx)
+}
+
+/// Strided FP32 AdaLN modulate forward (`out[b,t,j] = u[b,t,j]*(1+scale[b,j]) + shift[b,j]`).
+#[allow(clippy::too_many_arguments)]
+pub fn adaln_modulate_strided_f32_gpu(
+    u: &GpuTensor,
+    mod_buf: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    d: usize,
+    mod_stride: usize,
+    shift_off: usize,
+    scale_off: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![batch * seq, d]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, d_u, st_u, sh_u, sc_u) = (
+        batch as u32,
+        seq as u32,
+        d as u32,
+        mod_stride as u32,
+        shift_off as u32,
+        scale_off as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.adaln_modulate_strided_f32_pipe);
+        enc.set_buffer(0, Some(&u.buffer), 0);
+        enc.set_buffer(1, Some(&mod_buf.buffer), 0);
+        enc.set_buffer(2, Some(&out.buffer), 0);
+        enc.set_bytes(3, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &st_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &sh_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &sc_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Strided FP32 AdaLN modulate backward writing/accumulating into `dmod_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn adaln_modulate_strided_bwd_f32_gpu(
+    u: &GpuTensor,
+    mod_buf: &GpuTensor,
+    dh: &GpuTensor,
+    dmod_buf: &mut GpuTensor,
+    batch: usize,
+    seq: usize,
+    d: usize,
+    mod_stride: usize,
+    shift_off: usize,
+    scale_off: usize,
+    accum: bool,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let du = GpuTensor::new_f32(vec![batch * seq, d]);
+    let bd = batch.saturating_mul(d);
+    if bd == 0 || seq == 0 {
+        return du;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, d_u, st_u, sh_u, sc_u, acc_u) = (
+        batch as u32,
+        seq as u32,
+        d as u32,
+        mod_stride as u32,
+        shift_off as u32,
+        scale_off as u32,
+        accum as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.adaln_modulate_strided_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&u.buffer), 0);
+        enc.set_buffer(1, Some(&mod_buf.buffer), 0);
+        enc.set_buffer(2, Some(&dh.buffer), 0);
+        enc.set_buffer(3, Some(&du.buffer), 0);
+        enc.set_buffer(4, Some(&dmod_buf.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &st_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &sh_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &sc_u as *const _ as *const _);
+        enc.set_bytes(11, 4, &acc_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(bd.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    du
+}
+
+/// Gated residual forward: `out[b,t,j] = x[b,t,j] + mod_buf[b*mod_stride + gate_off + j] * branch[b,t,j]`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_residual_add_f32_gpu(
+    x: &GpuTensor,
+    branch: &GpuTensor,
+    mod_buf: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    d: usize,
+    mod_stride: usize,
+    gate_off: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![batch * seq, d]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, d_u, st_u, g_u) = (
+        batch as u32,
+        seq as u32,
+        d as u32,
+        mod_stride as u32,
+        gate_off as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.gated_residual_add_f32_pipe);
+        enc.set_buffer(0, Some(&x.buffer), 0);
+        enc.set_buffer(1, Some(&branch.buffer), 0);
+        enc.set_buffer(2, Some(&mod_buf.buffer), 0);
+        enc.set_buffer(3, Some(&out.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &st_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &g_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Gated residual backward: returns `dbranch` and writes/accumulates `dgate` into `dmod_buf`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_residual_bwd_f32_gpu(
+    dout: &GpuTensor,
+    branch: &GpuTensor,
+    mod_buf: &GpuTensor,
+    dmod_buf: &mut GpuTensor,
+    batch: usize,
+    seq: usize,
+    d: usize,
+    mod_stride: usize,
+    gate_off: usize,
+    accum: bool,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let dbranch = GpuTensor::new_f32(vec![batch * seq, d]);
+    let bd = batch.saturating_mul(d);
+    if bd == 0 || seq == 0 {
+        return dbranch;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, d_u, st_u, g_u, acc_u) = (
+        batch as u32,
+        seq as u32,
+        d as u32,
+        mod_stride as u32,
+        gate_off as u32,
+        accum as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.gated_residual_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&dout.buffer), 0);
+        enc.set_buffer(1, Some(&branch.buffer), 0);
+        enc.set_buffer(2, Some(&mod_buf.buffer), 0);
+        enc.set_buffer(3, Some(&dbranch.buffer), 0);
+        enc.set_buffer(4, Some(&dmod_buf.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &st_u as *const _ as *const _);
+        enc.set_bytes(9, 4, &g_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &acc_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(bd.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    dbranch
+}
+
+/// Fused SwiGLU split forward (`gu [rows, 2*m]` -> `out [rows, m]`).
+pub fn swiglu_fused_split_f32_gpu(gu: &GpuTensor, rows: usize, m: usize) -> GpuTensor {
+    use metal::MTLSize;
+    let out = GpuTensor::new_f32(vec![rows, m]);
+    let total = rows.saturating_mul(m);
+    if total == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (r_u, m_u) = (rows as u32, m as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.swiglu_fused_split_f32_pipe);
+        enc.set_buffer(0, Some(&gu.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Fused SwiGLU split backward (`gu [rows, 2*m]`, `dout [rows, m]` -> `dgu [rows, 2*m]`).
+pub fn swiglu_fused_split_bwd_f32_gpu(
+    gu: &GpuTensor,
+    dout: &GpuTensor,
+    rows: usize,
+    m: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let dgu = GpuTensor::new_f32(vec![rows, 2 * m]);
+    let total = rows.saturating_mul(m);
+    if total == 0 {
+        return dgu;
+    }
+    let backend = get_metal();
+    let (r_u, m_u) = (rows as u32, m as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.swiglu_fused_split_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&gu.buffer), 0);
+        enc.set_buffer(1, Some(&dout.buffer), 0);
+        enc.set_buffer(2, Some(&dgu.buffer), 0);
+        enc.set_bytes(3, 4, &r_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &m_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    dgu
+}
+
+/// Split fused QKV `[B*S, 3*H*dh]` into head-major `(Q, K, V)` each `[B*H, S, dh]`.
+pub fn split_qkv_head_major_f32_gpu(
+    qkv: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    dh: usize,
+) -> (GpuTensor, GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let bh = batch * n_heads;
+    let q = GpuTensor::new_f32(vec![bh, seq, dh]);
+    let k = GpuTensor::new_f32(vec![bh, seq, dh]);
+    let v = GpuTensor::new_f32(vec![bh, seq, dh]);
+    let total = bh.saturating_mul(seq).saturating_mul(dh);
+    if total == 0 {
+        return (q, k, v);
+    }
+    let backend = get_metal();
+    let (b_u, s_u, h_u, d_u) = (batch as u32, seq as u32, n_heads as u32, dh as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.split_qkv_head_major_f32_pipe);
+        enc.set_buffer(0, Some(&qkv.buffer), 0);
+        enc.set_buffer(1, Some(&q.buffer), 0);
+        enc.set_buffer(2, Some(&k.buffer), 0);
+        enc.set_buffer(3, Some(&v.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    (q, k, v)
+}
+
+/// Merge head-major `(dQ, dK, dV)` `[B*H, S, dh]` into fused `dQKV [B*S, 3*H*dh]`.
+pub fn merge_qkv_head_major_f32_gpu(
+    q: &GpuTensor,
+    k: &GpuTensor,
+    v: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    dh: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let d = n_heads * dh;
+    let qkv = GpuTensor::new_f32(vec![batch * seq, 3 * d]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return qkv;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, h_u, d_u) = (batch as u32, seq as u32, n_heads as u32, dh as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.merge_qkv_head_major_f32_pipe);
+        enc.set_buffer(0, Some(&q.buffer), 0);
+        enc.set_buffer(1, Some(&k.buffer), 0);
+        enc.set_buffer(2, Some(&v.buffer), 0);
+        enc.set_buffer(3, Some(&qkv.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    qkv
+}
+
+/// Merge head-major `[B*H, S, dh]` into token-major `[B*S, H*dh]`.
+pub fn merge_head_major_f32_gpu(
+    head_buf: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    dh: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let d = n_heads * dh;
+    let out = GpuTensor::new_f32(vec![batch * seq, d]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, h_u, d_u) = (batch as u32, seq as u32, n_heads as u32, dh as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.merge_head_major_f32_pipe);
+        enc.set_buffer(0, Some(&head_buf.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Split token-major `[B*S, H*dh]` into head-major `[B*H, S, dh]`.
+pub fn split_single_head_major_f32_gpu(
+    flat_in: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    n_heads: usize,
+    dh: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let d = n_heads * dh;
+    let out = GpuTensor::new_f32(vec![batch * n_heads, seq, dh]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return out;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, h_u, d_u) = (batch as u32, seq as u32, n_heads as u32, dh as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.split_single_head_major_f32_pipe);
+        enc.set_buffer(0, Some(&flat_in.buffer), 0);
+        enc.set_buffer(1, Some(&out.buffer), 0);
+        enc.set_bytes(2, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &h_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    out
+}
+
+/// Combine timestep embedding with pooled text (or null pooled embed on dropped rows): `c [B, D]`.
+pub fn flow_cond_combine_f32_gpu(
+    t_emb: &GpuTensor,
+    pooled_proj: &GpuTensor,
+    null_pooled: &GpuTensor,
+    drop_mask_u32: &Buffer,
+    batch: usize,
+    d: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let c_out = GpuTensor::new_f32(vec![batch, d]);
+    let total = batch.saturating_mul(d);
+    if total == 0 {
+        return c_out;
+    }
+    let backend = get_metal();
+    let (b_u, d_u) = (batch as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flow_cond_combine_f32_pipe);
+        enc.set_buffer(0, Some(&t_emb.buffer), 0);
+        enc.set_buffer(1, Some(&pooled_proj.buffer), 0);
+        enc.set_buffer(2, Some(&null_pooled.buffer), 0);
+        enc.set_buffer(3, Some(drop_mask_u32), 0);
+        enc.set_buffer(4, Some(&c_out.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    c_out
+}
+
+/// Backward for `flow_cond_combine_f32_gpu`: returns `grad_pooled [B, D]` and accumulates `grad_null_p [D]`.
+pub fn flow_cond_combine_bwd_f32_gpu(
+    grad_c: &GpuTensor,
+    drop_mask_u32: &Buffer,
+    grad_null_p: &mut GpuTensor,
+    batch: usize,
+    d: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let grad_pooled = GpuTensor::new_f32(vec![batch, d]);
+    if batch == 0 || d == 0 {
+        return grad_pooled;
+    }
+    let backend = get_metal();
+    let (b_u, d_u) = (batch as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flow_cond_combine_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&grad_c.buffer), 0);
+        enc.set_buffer(1, Some(drop_mask_u32), 0);
+        enc.set_buffer(2, Some(&grad_pooled.buffer), 0);
+        enc.set_buffer(3, Some(&grad_null_p.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(d.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    grad_pooled
+}
+
+/// Assemble joint sequence `[B * (L_t + N_img), D]` from text prefix (or null text) and target patches.
+#[allow(clippy::too_many_arguments)]
+pub fn flow_assemble_seq_f32_gpu(
+    text_normed: &GpuTensor,
+    null_text: &GpuTensor,
+    tgt_emb: &GpuTensor,
+    drop_mask_u32: &Buffer,
+    batch: usize,
+    l_text: usize,
+    n_img: usize,
+    d: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let seq = l_text + n_img;
+    let x_out = GpuTensor::new_f32(vec![batch * seq, d]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return x_out;
+    }
+    let backend = get_metal();
+    let (b_u, lt_u, ni_u, d_u) = (batch as u32, l_text as u32, n_img as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flow_assemble_seq_f32_pipe);
+        enc.set_buffer(0, Some(&text_normed.buffer), 0);
+        enc.set_buffer(1, Some(&null_text.buffer), 0);
+        enc.set_buffer(2, Some(&tgt_emb.buffer), 0);
+        enc.set_buffer(3, Some(drop_mask_u32), 0);
+        enc.set_buffer(4, Some(&x_out.buffer), 0);
+        enc.set_bytes(5, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &lt_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &ni_u as *const _ as *const _);
+        enc.set_bytes(8, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    x_out
+}
+
+/// Backward for text prefix slice: returns `grad_text_normed [B * L_t, D]` and accumulates `grad_null_text [D]`.
+#[allow(clippy::too_many_arguments)]
+pub fn flow_text_prefix_bwd_f32_gpu(
+    grad_x: &GpuTensor,
+    drop_mask_u32: &Buffer,
+    grad_null_text: &mut GpuTensor,
+    batch: usize,
+    seq: usize,
+    l_text: usize,
+    d: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let grad_text = GpuTensor::new_f32(vec![batch * l_text, d]);
+    if batch == 0 || l_text == 0 || d == 0 {
+        return grad_text;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, lt_u, d_u) = (batch as u32, seq as u32, l_text as u32, d as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.flow_text_prefix_bwd_f32_pipe);
+        enc.set_buffer(0, Some(&grad_x.buffer), 0);
+        enc.set_buffer(1, Some(drop_mask_u32), 0);
+        enc.set_buffer(2, Some(&grad_text.buffer), 0);
+        enc.set_buffer(3, Some(&grad_null_text.buffer), 0);
+        enc.set_bytes(4, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &lt_u as *const _ as *const _);
+        enc.set_bytes(7, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(d as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    grad_text
+}
+
+/// Extract target image tokens `[B * N_img, D]` from `[B * S, D]` at prefix offset `l_prefix`.
+pub fn extract_target_tokens_f32_gpu(
+    x_seq: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    l_prefix: usize,
+    n_img: usize,
+    d: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let x_img = GpuTensor::new_f32(vec![batch * n_img, d]);
+    let total = batch.saturating_mul(n_img).saturating_mul(d);
+    if total == 0 {
+        return x_img;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, lp_u, ni_u, d_u) = (
+        batch as u32,
+        seq as u32,
+        l_prefix as u32,
+        n_img as u32,
+        d as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.extract_target_tokens_f32_pipe);
+        enc.set_buffer(0, Some(&x_seq.buffer), 0);
+        enc.set_buffer(1, Some(&x_img.buffer), 0);
+        enc.set_bytes(2, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &lp_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &ni_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    x_img
+}
+
+/// Scatter target image token gradients `[B * N_img, D]` into zero-padded `[B * S, D]`.
+pub fn scatter_target_tokens_f32_gpu(
+    x_img: &GpuTensor,
+    batch: usize,
+    seq: usize,
+    l_prefix: usize,
+    n_img: usize,
+    d: usize,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let x_seq = GpuTensor::new_f32(vec![batch * seq, d]);
+    let total = batch.saturating_mul(seq).saturating_mul(d);
+    if total == 0 {
+        return x_seq;
+    }
+    let backend = get_metal();
+    let (b_u, s_u, lp_u, ni_u, d_u) = (
+        batch as u32,
+        seq as u32,
+        l_prefix as u32,
+        n_img as u32,
+        d as u32,
+    );
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.scatter_target_tokens_f32_pipe);
+        enc.set_buffer(0, Some(&x_img.buffer), 0);
+        enc.set_buffer(1, Some(&x_seq.buffer), 0);
+        enc.set_bytes(2, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &s_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &lp_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &ni_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &d_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+    x_seq
+}
+
+/// Compute `partial_sq[slot_idx] = sum_i buf[i]^2` on Metal GPU (zero CPU sync).
+pub fn buf_sum_sq_f32_gpu(buf: &GpuTensor, partial_sq: &mut GpuTensor, slot_idx: usize) {
+    use metal::MTLSize;
+    let n = buf.elements();
+    let backend = get_metal();
+    let (slot_u, n_u) = (slot_idx as u32, n as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.buf_sum_sq_f32_pipe);
+        enc.set_buffer(0, Some(&buf.buffer), 0);
+        enc.set_buffer(1, Some(&partial_sq.buffer), 0);
+        enc.set_bytes(2, 4, &slot_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    });
+}
+
+/// Reduce `partial_sq[0..num_slots]` on GPU to `out_stats = [raw_norm, total_clip_scale]`.
+pub fn compute_clip_scale_f32_gpu(
+    partial_sq: &GpuTensor,
+    num_slots: usize,
+    divisor: f32,
+    max_norm: f32,
+) -> GpuTensor {
+    use metal::MTLSize;
+    let out_stats = GpuTensor::new_f32(vec![2]);
+    let backend = get_metal();
+    let ns_u = num_slots as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.compute_clip_scale_f32_pipe);
+        enc.set_buffer(0, Some(&partial_sq.buffer), 0);
+        enc.set_buffer(1, Some(&out_stats.buffer), 0);
+        enc.set_bytes(2, 4, &ns_u as *const _ as *const _);
+        enc.set_bytes(3, 4, &divisor as *const _ as *const _);
+        enc.set_bytes(4, 4, &max_norm as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    out_stats
+}
+
+/// In-place scale `data[i] *= scale_buf[scale_idx]` on Metal GPU (zero CPU sync).
+pub fn scale_inplace_by_buf_f32_gpu(data: &mut GpuTensor, scale_buf: &GpuTensor, scale_idx: u32) {
+    use metal::MTLSize;
+    let n = data.elements();
+    if n == 0 {
+        return;
+    }
+    let backend = get_metal();
+    let n_u = n as u32;
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.scale_inplace_by_buf_f32_pipe);
+        enc.set_buffer(0, Some(&data.buffer), 0);
+        enc.set_buffer(1, Some(&scale_buf.buffer), 0);
+        enc.set_bytes(2, 4, &scale_idx as *const _ as *const _);
+        enc.set_bytes(3, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    });
+}
+
+/// Assemble stop-gradient MeanFlow target `u_tgt [B, n_item]` and per-sample `jvp_sq [B]` on GPU.
+#[allow(clippy::too_many_arguments)]
+pub fn meanflow_jvp_target_f32_gpu(
+    v_pred: &GpuTensor,
+    v_inst: &GpuTensor,
+    v_probe_a: Option<&GpuTensor>,
+    v_probe_b: Option<&GpuTensor>,
+    plan_kind_u32: &Buffer,
+    plan_inv_h: &GpuTensor,
+    spans: &GpuTensor,
+    batch: usize,
+    n_item: usize,
+    is_forward: bool,
+    jvp_clip: f32,
+) -> (GpuTensor, GpuTensor) {
+    use metal::MTLSize;
+    let u_tgt = GpuTensor::new_f32(vec![batch, n_item]);
+    let jvp_sq = GpuTensor::new_f32(vec![batch]);
+    if batch == 0 || n_item == 0 {
+        return (u_tgt, jvp_sq);
+    }
+    let backend = get_metal();
+    let pa_buf = v_probe_a.map(|t| &t.buffer).unwrap_or(&v_pred.buffer);
+    let pb_buf = v_probe_b.map(|t| &t.buffer).unwrap_or(&v_pred.buffer);
+    let (b_u, n_u, fwd_u) = (batch as u32, n_item as u32, is_forward as u32);
+    with_compute_encoder(|enc| {
+        enc.set_compute_pipeline_state(&backend.meanflow_jvp_target_f32_pipe);
+        enc.set_buffer(0, Some(&v_pred.buffer), 0);
+        enc.set_buffer(1, Some(&v_inst.buffer), 0);
+        enc.set_buffer(2, Some(pa_buf), 0);
+        enc.set_buffer(3, Some(pb_buf), 0);
+        enc.set_buffer(4, Some(plan_kind_u32), 0);
+        enc.set_buffer(5, Some(&plan_inv_h.buffer), 0);
+        enc.set_buffer(6, Some(&spans.buffer), 0);
+        enc.set_buffer(7, Some(&u_tgt.buffer), 0);
+        enc.set_buffer(8, Some(&jvp_sq.buffer), 0);
+        enc.set_bytes(9, 4, &b_u as *const _ as *const _);
+        enc.set_bytes(10, 4, &n_u as *const _ as *const _);
+        enc.set_bytes(11, 4, &fwd_u as *const _ as *const _);
+        enc.set_bytes(12, 4, &jvp_clip as *const _ as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(batch as u64, 1, 1), MTLSize::new(256, 1, 1));
+    });
+    (u_tgt, jvp_sq)
 }
 
 // GpuTensor deliberately has no Drop impl. metal::Buffer is itself a
@@ -21352,5 +29753,2304 @@ mod exotic_metal_tests {
             fmm_cos_dense > 0.99 && fmm_cos_cpu > 0.999,
             "fmm_attention_f16_gpu mismatch: cos_dense={fmm_cos_dense:.6}, cos_cpu={fmm_cos_cpu:.6}"
         );
+    }
+}
+
+#[cfg(test)]
+mod al_metal_tests {
+    use super::*;
+
+    struct AlRng(u64);
+    impl AlRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_f32(&mut self) -> f32 {
+            ((self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn test_al_metal_sigreg_epps_pulley_f32() {
+        let mut rng = AlRng::new(0x5168_E601_2026);
+        // Test BOTH standard Q=17 and multi-tile Q=72 (> 64 shared tile)!
+        for &(batch, num_slices, q_nodes) in &[(64usize, 16usize, 17usize), (48, 8, 72)] {
+            let proj: Vec<f32> = (0..batch * num_slices)
+                .map(|_| rng.next_f32() * 1.8)
+                .collect();
+            let t_nodes: Vec<f32> = (0..q_nodes)
+                .map(|q| 0.1 + 3.0 * (q as f32) / (q_nodes as f32))
+                .collect();
+            let w_nodes: Vec<f32> = t_nodes
+                .iter()
+                .map(|&t| (-0.25 * t * t).exp() / (q_nodes as f32))
+                .collect();
+            let grad_scale = 1.0f32 / (num_slices as f32);
+
+            // Exact FP64 CPU reference
+            let mut want_losses = vec![0.0f32; num_slices];
+            let mut want_grad = vec![0.0f32; batch * num_slices];
+            let inv_b = 1.0f64 / (batch as f64);
+            for m in 0..num_slices {
+                let mut lm = 0.0f64;
+                for q in 0..q_nodes {
+                    let tq = t_nodes[q] as f64;
+                    let wq = w_nodes[q] as f64;
+                    let (mut cs, mut ss) = (0.0f64, 0.0f64);
+                    for b in 0..batch {
+                        let arg = tq * (proj[b * num_slices + m] as f64);
+                        cs += arg.cos();
+                        ss += arg.sin();
+                    }
+                    let cm = cs * inv_b;
+                    let sm = ss * inv_b;
+                    let dc = cm - (-0.5 * tq * tq).exp();
+                    lm += wq * (dc * dc + sm * sm);
+                    let coeff = 2.0 * inv_b * (grad_scale as f64) * wq * tq;
+                    for b in 0..batch {
+                        let arg = tq * (proj[b * num_slices + m] as f64);
+                        want_grad[b * num_slices + m] +=
+                            (coeff * (sm * arg.cos() - dc * arg.sin())) as f32;
+                    }
+                }
+                want_losses[m] = lm as f32;
+            }
+
+            let g_proj = GpuTensor::from_buffer(
+                upload_f32_buffer(&proj),
+                vec![batch, num_slices],
+                GpuDtype::F32,
+            );
+            let (got_losses, got_grad_gpu) = sigreg_epps_pulley_f32_gpu(
+                &g_proj,
+                &t_nodes,
+                &w_nodes,
+                batch,
+                num_slices,
+                grad_scale,
+            );
+            let got_grad = got_grad_gpu.download_to_f32();
+
+            let loss_err = max_abs_diff(&got_losses, &want_losses);
+            let grad_err = max_abs_diff(&got_grad, &want_grad);
+            assert!(
+                loss_err < 1e-5 && grad_err < 1e-5,
+                "sigreg_epps_pulley_f32(B={batch},M={num_slices},Q={q_nodes}) loss_err={loss_err:.3e}, grad_err={grad_err:.3e}"
+            );
+
+            // Finite-difference gradient check on sample entries for Q=17!
+            if q_nodes == 17 {
+                let h = 1e-3f32;
+                for &(bi, mi) in &[(0usize, 0usize), (7, 3), (batch - 1, num_slices - 1)] {
+                    let mut p_plus = proj.clone();
+                    let mut p_minus = proj.clone();
+                    p_plus[bi * num_slices + mi] += h;
+                    p_minus[bi * num_slices + mi] -= h;
+                    let gp = GpuTensor::from_buffer(
+                        upload_f32_buffer(&p_plus),
+                        vec![batch, num_slices],
+                        GpuDtype::F32,
+                    );
+                    let gm = GpuTensor::from_buffer(
+                        upload_f32_buffer(&p_minus),
+                        vec![batch, num_slices],
+                        GpuDtype::F32,
+                    );
+                    let (lp, _) =
+                        sigreg_epps_pulley_f32_gpu(&gp, &t_nodes, &w_nodes, batch, num_slices, grad_scale);
+                    let (lm, _) =
+                        sigreg_epps_pulley_f32_gpu(&gm, &t_nodes, &w_nodes, batch, num_slices, grad_scale);
+                    let l_plus: f32 = lp.iter().sum::<f32>() * grad_scale;
+                    let l_minus: f32 = lm.iter().sum::<f32>() * grad_scale;
+                    let fd = (l_plus - l_minus) / (2.0 * h);
+                    let an = got_grad[bi * num_slices + mi];
+                    assert!(
+                        (fd - an).abs() < 2e-4,
+                        "SIGReg finite-diff gradient mismatch at ({bi},{mi}): fd={fd:.6}, gpu={an:.6}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_al_metal_log_sinkhorn_row_f32() {
+        let mut rng = AlRng::new(0x514B_4049_2026);
+        let (n, m) = (40usize, 56usize);
+        let cost: Vec<f32> = (0..n * m).map(|_| (rng.next_f32() + 1.0) * 2.5).collect();
+        let v_in: Vec<f32> = (0..m).map(|_| rng.next_f32() * 0.5).collect();
+        let log_a: Vec<f32> = vec![-(n as f32).ln(); n];
+        let eps = 0.08f32;
+
+        // Exact FP64 CPU reference for row update (with & without log_marginal)
+        let cpu_sinkhorn = |c: &[f32], dual: &[f32], marg: Option<&[f32]>, n: usize, m: usize, eps: f32, transpose: bool| -> Vec<f32> {
+            let outer = if transpose { m } else { n };
+            let inner = if transpose { n } else { m };
+            let mut out = vec![0.0f32; outer];
+            let eps64 = eps as f64;
+            for i in 0..outer {
+                let mut mx = f64::NEG_INFINITY;
+                for j in 0..inner {
+                    let cij = if transpose { c[j * m + i] } else { c[i * m + j] } as f64;
+                    mx = mx.max((-cij + dual[j] as f64) / eps64);
+                }
+                let mut sum = 0.0f64;
+                for j in 0..inner {
+                    let cij = if transpose { c[j * m + i] } else { c[i * m + j] } as f64;
+                    sum += ((-cij + dual[j] as f64) / eps64 - mx).exp();
+                }
+                let lse = mx + sum.ln();
+                let ma = marg.map(|v| v[i] as f64).unwrap_or(0.0);
+                out[i] = (eps64 * (ma - lse)) as f32;
+            }
+            out
+        };
+
+        let g_c = GpuTensor::from_buffer(upload_f32_buffer(&cost), vec![n, m], GpuDtype::F32);
+        let g_v = GpuTensor::from_buffer(upload_f32_buffer(&v_in), vec![m], GpuDtype::F32);
+        let g_la = GpuTensor::from_buffer(upload_f32_buffer(&log_a), vec![n], GpuDtype::F32);
+
+        // 1. Row update without marginal
+        let got_row = log_sinkhorn_row_f32_gpu(&g_c, &g_v, None, n, m, eps, false).download_to_f32();
+        let want_row = cpu_sinkhorn(&cost, &v_in, None, n, m, eps, false);
+        let err_row = max_abs_diff(&got_row, &want_row);
+        assert!(err_row < 1e-5, "log_sinkhorn_row(row, no marg) err={err_row:.3e}");
+
+        // 2. Row update with marginal + Col update
+        let got_row_m = log_sinkhorn_row_f32_gpu(&g_c, &g_v, Some(&g_la), n, m, eps, false).download_to_f32();
+        let want_row_m = cpu_sinkhorn(&cost, &v_in, Some(&log_a), n, m, eps, false);
+        assert!(max_abs_diff(&got_row_m, &want_row_m) < 1e-5);
+
+        let g_u = GpuTensor::from_buffer(upload_f32_buffer(&got_row_m), vec![n], GpuDtype::F32);
+        let got_col = log_sinkhorn_row_f32_gpu(&g_c, &g_u, None, n, m, eps, true).download_to_f32();
+        let want_col = cpu_sinkhorn(&cost, &got_row_m, None, n, m, eps, true);
+        assert!(max_abs_diff(&got_col, &want_col) < 1e-5);
+
+        // 3. Extreme stability test: huge costs (10,000) & tiny eps (1e-3) -> zero NaN/Inf!
+        let big_cost: Vec<f32> = cost.iter().map(|&c| c * 2000.0 + 5000.0).collect();
+        let g_big = GpuTensor::from_buffer(upload_f32_buffer(&big_cost), vec![n, m], GpuDtype::F32);
+        let got_big = log_sinkhorn_row_f32_gpu(&g_big, &g_v, None, n, m, 1e-3, false).download_to_f32();
+        let want_big = cpu_sinkhorn(&big_cost, &v_in, None, n, m, 1e-3, false);
+        assert!(got_big.iter().all(|x| x.is_finite()));
+        assert!(max_abs_diff(&got_big, &want_big) < 1e-2);
+
+        // 4. Full iterative Sinkhorn convergence to exact doubly-stochastic transport plan!
+        let sq = 24usize;
+        let c_sq: Vec<f32> = (0..sq * sq).map(|_| (rng.next_f32() + 1.0) * 1.5).collect();
+        let log_unif = vec![-(sq as f32).ln(); sq];
+        let g_csq = GpuTensor::from_buffer(upload_f32_buffer(&c_sq), vec![sq, sq], GpuDtype::F32);
+        let g_lu = GpuTensor::from_buffer(upload_f32_buffer(&log_unif), vec![sq], GpuDtype::F32);
+        let mut g_u_it = GpuTensor::from_buffer(upload_f32_buffer(&vec![0.0f32; sq]), vec![sq], GpuDtype::F32);
+        let mut g_v_it = GpuTensor::from_buffer(upload_f32_buffer(&vec![0.0f32; sq]), vec![sq], GpuDtype::F32);
+        let eps_ot = 0.15f32;
+        for _ in 0..30 {
+            g_u_it = log_sinkhorn_row_f32_gpu(&g_csq, &g_v_it, Some(&g_lu), sq, sq, eps_ot, false);
+            g_v_it = log_sinkhorn_row_f32_gpu(&g_csq, &g_u_it, Some(&g_lu), sq, sq, eps_ot, true);
+        }
+        let u_fin = g_u_it.download_to_f32();
+        let v_fin = g_v_it.download_to_f32();
+        let target = 1.0f64 / (sq as f64);
+        for i in 0..sq {
+            let mut rsum = 0.0f64;
+            let mut csum = 0.0f64;
+            for j in 0..sq {
+                rsum += (((u_fin[i] + v_fin[j] - c_sq[i * sq + j]) / eps_ot) as f64).exp();
+                csum += (((u_fin[j] + v_fin[i] - c_sq[j * sq + i]) / eps_ot) as f64).exp();
+            }
+            assert!(
+                (rsum - target).abs() < 1e-4 && (csum - target).abs() < 1e-4,
+                "Sinkhorn plan not doubly-stochastic at {i}: rsum={rsum:.6}, csum={csum:.6}, target={target:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_al_metal_pga_sandwich_f32() {
+        use klearu_accel::pga::{PgaMotor, PgaMultivector};
+
+        let mut rng = AlRng::new(0x96A3_0100_2026);
+        let batch = 320usize;
+
+        // 1. Batched per-item arbitrary 16-component Cl(3,0,1) multivectors vs exact `klearu_accel::pga` CPU!
+        let mut motors = vec![0.0f32; batch * 16];
+        let mut xs = vec![0.0f32; batch * 16];
+        let mut want = vec![0.0f32; batch * 16];
+        for b in 0..batch {
+            let mut mb = [0.0f32; 16];
+            let mut xb = [0.0f32; 16];
+            for k in 0..16 {
+                mb[k] = rng.next_f32() * 0.7;
+                xb[k] = rng.next_f32() * 1.2;
+                motors[b * 16 + k] = mb[k];
+                xs[b * 16 + k] = xb[k];
+            }
+            let y = PgaMultivector(mb).sandwich(PgaMultivector(xb));
+            want[b * 16..(b + 1) * 16].copy_from_slice(&y.0);
+        }
+
+        let gm = GpuTensor::from_buffer(upload_f32_buffer(&motors), vec![batch, 16], GpuDtype::F32);
+        let gx = GpuTensor::from_buffer(upload_f32_buffer(&xs), vec![batch, 16], GpuDtype::F32);
+        let got = pga_sandwich_f32_gpu(&gm, &gx, batch, false).download_to_f32();
+        let err = max_abs_diff(&got, &want);
+        assert!(err < 2e-5, "pga_sandwich_f32 per-item mismatch vs klearu_accel::pga: max_err={err:.3e}");
+
+        // 2. Exact SE(3) rigid motion via `PgaMotor::from_rot_trans` broadcast across 3D points!
+        let motor = PgaMotor::from_rot_trans(
+            [0.0, 0.0, std::f32::consts::FRAC_PI_2],
+            [2.0, -3.0, 5.0],
+        );
+        let pts = [[1.0f32, 0.0f32, 0.0f32], [3.0, 4.0, -2.0], [-1.5, 2.5, 7.0]];
+        let mut pt_mvs = vec![0.0f32; pts.len() * 16];
+        for (i, &p) in pts.iter().enumerate() {
+            let mv = PgaMultivector::point(p[0], p[1], p[2]);
+            pt_mvs[i * 16..(i + 1) * 16].copy_from_slice(&mv.0);
+        }
+        let g_motor = GpuTensor::from_buffer(upload_f32_buffer(&motor.0), vec![16], GpuDtype::F32);
+        let g_pts = GpuTensor::from_buffer(upload_f32_buffer(&pt_mvs), vec![pts.len(), 16], GpuDtype::F32);
+        let got_pts = pga_sandwich_f32_gpu(&g_motor, &g_pts, pts.len(), true).download_to_f32();
+        for (i, &p) in pts.iter().enumerate() {
+            let mut arr = [0.0f32; 16];
+            arr.copy_from_slice(&got_pts[i * 16..(i + 1) * 16]);
+            let [gx_p, gy_p, gz_p] = PgaMultivector(arr).to_point();
+            let [wx_p, wy_p, wz_p] = motor.sandwich(PgaMultivector::point(p[0], p[1], p[2])).to_point();
+            // Also verify closed-form 90-deg Z-rotation + (2, -3, 5)
+            let (ex, ey, ez) = (-p[1] + 2.0, p[0] - 3.0, p[2] + 5.0);
+            assert!(
+                (gx_p - wx_p).abs() < 1e-5
+                    && (gy_p - wy_p).abs() < 1e-5
+                    && (gz_p - wz_p).abs() < 1e-5
+                    && (gx_p - ex).abs() < 1e-5
+                    && (gy_p - ey).abs() < 1e-5
+                    && (gz_p - ez).abs() < 1e-5,
+                "PGA SE(3) point {i} mismatch: got=({gx_p:.4},{gy_p:.4},{gz_p:.4}) want=({wx_p:.4},{wy_p:.4},{wz_p:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_al_metal_schur_ssm_scan_f32() {
+        let mut rng = AlRng::new(0x5C40_5540_2026);
+
+        let cpu_schur = |x: &[f32],
+                         da: &[f32],
+                         db: &[f32],
+                         up: Option<&[f32]>,
+                         h0: Option<&[f32]>,
+                         batch: usize,
+                         seq: usize,
+                         dim: usize,
+                         bw: usize|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; batch * seq * dim];
+            for b in 0..batch {
+                let mut h = match h0 {
+                    Some(init) => init[b * dim..(b + 1) * dim].to_vec(),
+                    None => vec![0.0f32; dim],
+                };
+                let mut next = vec![0.0f32; dim];
+                for t in 0..seq {
+                    let step_off = (b * seq + t) * dim;
+                    for i in 0..dim {
+                        let p = i >> 1;
+                        let ap = da[p] as f64;
+                        let bp = db[p] as f64;
+                        let mut acc = if (i & 1) == 0 {
+                            let mut v = ap * (h[i] as f64);
+                            if i + 1 < dim {
+                                v -= bp * (h[i + 1] as f64);
+                            }
+                            v
+                        } else {
+                            bp * (h[i - 1] as f64) + ap * (h[i] as f64)
+                        };
+                        if let Some(u) = up {
+                            let klim = bw.min(dim - 1 - i);
+                            for k in 0..klim {
+                                acc += (u[i * bw + k] as f64) * (h[i + 1 + k] as f64);
+                            }
+                        }
+                        next[i] = (acc + x[step_off + i] as f64) as f32;
+                    }
+                    h.copy_from_slice(&next);
+                    out[step_off..step_off + dim].copy_from_slice(&h);
+                }
+            }
+            out
+        };
+
+        // Test fast shared path (even dim=128, odd dim=77) AND large fallback path (dim=2304 > 2048)!
+        for &(batch, seq, dim, bw, with_init) in &[
+            (4usize, 24usize, 128usize, 4usize, true),
+            (3, 16, 77, 3, false),
+            (2, 8, 2304, 2, true),
+        ] {
+            let pairs = dim.div_ceil(2);
+            let x: Vec<f32> = (0..batch * seq * dim).map(|_| rng.next_f32() * 0.25).collect();
+            let da: Vec<f32> = (0..pairs).map(|_| 0.72 + rng.next_f32() * 0.1).collect();
+            let db: Vec<f32> = (0..pairs).map(|_| 0.35 * rng.next_f32()).collect();
+            let up: Vec<f32> = (0..dim * bw).map(|_| rng.next_f32() * 0.15).collect();
+            let h0: Vec<f32> = (0..batch * dim).map(|_| rng.next_f32() * 0.3).collect();
+
+            let want = cpu_schur(
+                &x,
+                &da,
+                &db,
+                Some(&up),
+                if with_init { Some(&h0) } else { None },
+                batch,
+                seq,
+                dim,
+                bw,
+            );
+            let gx = GpuTensor::from_buffer(upload_f32_buffer(&x), vec![batch, seq, dim], GpuDtype::F32);
+            let gh0 = if with_init {
+                Some(GpuTensor::from_buffer(
+                    upload_f32_buffer(&h0),
+                    vec![batch, dim],
+                    GpuDtype::F32,
+                ))
+            } else {
+                None
+            };
+            let got = schur_ssm_scan_f32_gpu(
+                &gx,
+                &da,
+                &db,
+                Some(&up),
+                gh0.as_ref(),
+                batch,
+                seq,
+                dim,
+                bw,
+            )
+            .download_to_f32();
+            let err = max_abs_diff(&got, &want);
+            assert!(
+                err < 1e-4,
+                "schur_ssm_scan_f32(B={batch},S={seq},D={dim},W={bw},init={with_init}) max_err={err:.3e}"
+            );
+        }
+
+        // Verify non-normal transient amplification: strictly block-upper-triangular Real-Schur
+        // matrix has exact eigenvalues 0.80 +- 0.28i (|lambda| = 0.8476 < 1, strictly stable!),
+        // yet upper-triangular cross-block coupling produces strong transient gain before decay!
+        let (seq, dim, bw) = (64usize, 16usize, 2usize);
+        let da = vec![0.80f32; dim / 2];
+        let db = vec![0.28f32; dim / 2]; // sqrt(0.8^2 + 0.28^2) = 0.8476 < 1.0
+        let mut up = vec![0.0f32; dim * bw];
+        for p in 0..(dim / 2 - 1) {
+            // Strictly above the 2x2 diagonal block p -> couple into block p + 1:
+            // row 2p   -> col 2p+2 (offset k=1 in up[2p*bw + 1])
+            // row 2p+1 -> col 2p+2 (offset k=0 in up[(2p+1)*bw + 0])
+            up[(2 * p) * bw + 1] = 1.6f32;
+            up[(2 * p + 1) * bw] = 1.6f32;
+        }
+        let mut x = vec![0.0f32; seq * dim];
+        x[dim - 1] = 1.0f32; // unit impulse at t=0 on last state
+        let gx = GpuTensor::from_buffer(upload_f32_buffer(&x), vec![1, seq, dim], GpuDtype::F32);
+        let traj = schur_ssm_scan_f32_gpu(&gx, &da, &db, Some(&up), None, 1, seq, dim, bw)
+            .download_to_f32();
+        let norms: Vec<f32> = (0..seq)
+            .map(|t| {
+                traj[t * dim..(t + 1) * dim]
+                    .iter()
+                    .map(|&v| v * v)
+                    .sum::<f32>()
+                    .sqrt()
+            })
+            .collect();
+        let peak = norms.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            peak > 5.0 * norms[0] && norms[seq - 1] < peak,
+            "non-normal Schur SSM should exhibit transient amplification then decay: initial={:.2}, peak={peak:.2}, final={:.2}",
+            norms[0],
+            norms[seq - 1]
+        );
+    }
+
+    #[test]
+    fn test_al_metal_zolotarev_axpy_combine_f32() {
+        let mut rng = AlRng::new(0x2010_7A8E_2026);
+        // Test BOTH shared-cached r=8 and uncached large r=72 (> 64)!
+        for &(num_terms, num_elems) in &[(8usize, 4099usize), (72, 1027)] {
+            let z_stack: Vec<f32> = (0..num_terms * num_elems)
+                .map(|_| rng.next_f32() * 1.5)
+                .collect();
+            let coeffs: Vec<f32> = (0..num_terms).map(|_| rng.next_f32() * 0.8).collect();
+            let scale_m = 1.375f32;
+
+            let mut want = vec![0.0f32; num_elems];
+            for i in 0..num_elems {
+                let mut acc = 0.0f64;
+                for j in 0..num_terms {
+                    acc += (coeffs[j] as f64) * (z_stack[j * num_elems + i] as f64);
+                }
+                want[i] = ((scale_m as f64) * acc) as f32;
+            }
+
+            let gz = GpuTensor::from_buffer(
+                upload_f32_buffer(&z_stack),
+                vec![num_terms, num_elems],
+                GpuDtype::F32,
+            );
+            let got = zolotarev_axpy_combine_f32_gpu(&gz, &coeffs, scale_m, num_terms, num_elems)
+                .download_to_f32();
+            let err = max_abs_diff(&got, &want);
+            assert!(
+                err < 1e-5,
+                "zolotarev_axpy_combine_f32(r={num_terms},n={num_elems}) max_err={err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_al_metal_aaa_barycentric_combine_bf16() {
+        let mut rng = AlRng::new(0xAAA0_BF16_2026);
+        // Test typical AAA/Loewner m=5, TaylorSeer m=3, and uncached m=70 (> 64)!
+        for &(num_snaps, num_elems) in &[(3usize, 4096usize), (5, 8197), (70, 513)] {
+            let h_stack: Vec<f32> = (0..num_snaps * num_elems)
+                .map(|_| half::bf16::from_f32(rng.next_f32() * 2.0).to_f32())
+                .collect();
+            let mut weights: Vec<f32> = (0..num_snaps).map(|_| rng.next_f32()).collect();
+            // Normalize to barycentric partition of unity (sum w_k = 1)
+            let sum_w: f32 = weights.iter().sum();
+            if sum_w.abs() > 1e-3 {
+                for w in &mut weights {
+                    *w /= sum_w;
+                }
+            }
+
+            let mut want = vec![0.0f32; num_elems];
+            for i in 0..num_elems {
+                let mut acc = 0.0f64;
+                for k in 0..num_snaps {
+                    acc += (weights[k] as f64) * (h_stack[k * num_elems + i] as f64);
+                }
+                want[i] = half::bf16::from_f32(acc as f32).to_f32();
+            }
+
+            let gh = GpuTensor::upload_f32_as_f16(vec![num_snaps, num_elems], &h_stack);
+            let got = aaa_barycentric_combine_bf16_gpu(&gh, &weights, num_snaps, num_elems)
+                .download_to_f32();
+
+            // Check relative error is within BF16 rounding (<= 1 ULP ~ 0.8%)
+            let mut max_rel = 0.0f32;
+            for (&g, &w) in got.iter().zip(want.iter()) {
+                let denom = w.abs().max(1e-2);
+                max_rel = max_rel.max((g - w).abs() / denom);
+            }
+            assert!(
+                max_rel < 2e-2,
+                "aaa_barycentric_combine_bf16(m={num_snaps},n={num_elems}) max_rel={max_rel:.4}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mv_waf_and_train_metal_tests {
+    use super::*;
+
+    struct TestPrng(u64);
+    impl TestPrng {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn next_sym(&mut self) -> f32 {
+            let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+            2.0f32 * u - 1.0f32
+        }
+        fn next_pos(&mut self, lo: f32, hi: f32) -> f32 {
+            let u = ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+            lo + (hi - lo) * u
+        }
+    }
+
+    fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    // ========================================================================
+    // Wave 4–5 Live Apple Silicon Metal Parity Tests (All 12 M–V & W–AF Kernels)
+    // ========================================================================
+
+    #[test]
+    fn test_mv_metal_01_lorentz_distance_attn_f32() {
+        use klearu_accel::lorentz::{einstein_midpoint, lorentz_distance, project_hyperboloid};
+
+        let mut rng = TestPrng::new(0x108E_0721);
+        let (n, m, space_d) = (12usize, 37usize, 15usize);
+        let d1 = space_d + 1;
+        let curvature = 1.25f32;
+        let beta = 0.85f32;
+
+        let make_pts = |rng: &mut TestPrng, count: usize| -> (Vec<f32>, Vec<Vec<f64>>) {
+            let mut flat = Vec::with_capacity(count * d1);
+            let mut pts64 = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut v = vec![0.0f64; d1];
+                for j in 1..d1 {
+                    v[j] = (rng.next_sym() * 0.5) as f64;
+                }
+                let p = project_hyperboloid(&v, curvature as f64);
+                for &val in &p {
+                    flat.push(val as f32);
+                }
+                pts64.push(p);
+            }
+            (flat, pts64)
+        };
+
+        let (q_f32, q64) = make_pts(&mut rng, n);
+        let (k_f32, k64) = make_pts(&mut rng, m);
+        let (v_f32, v64) = make_pts(&mut rng, m);
+        let v_refs: Vec<&[f64]> = v64.iter().map(Vec::as_slice).collect();
+
+        let mut want = vec![0.0f32; n * d1];
+        for i in 0..n {
+            let mut logits = vec![0.0f64; m];
+            let mut max_l = f64::NEG_INFINITY;
+            for j in 0..m {
+                let dist = lorentz_distance(&q64[i], &k64[j], curvature as f64);
+                let s = -(beta as f64) * dist;
+                logits[j] = s;
+                if s > max_l {
+                    max_l = s;
+                }
+            }
+            let mut ws: Vec<f64> = logits.iter().map(|&s| (s - max_l).exp()).collect();
+            let sum: f64 = ws.iter().sum();
+            for w in &mut ws {
+                *w /= sum;
+            }
+            let mp = einstein_midpoint(&v_refs, &ws, curvature as f64).unwrap();
+            for d in 0..d1 {
+                want[i * d1 + d] = mp[d] as f32;
+            }
+        }
+
+        let gq = upload_f32_tensor(vec![n, d1], &q_f32);
+        let gk = upload_f32_tensor(vec![m, d1], &k_f32);
+        let gv = upload_f32_tensor(vec![m, d1], &v_f32);
+        let got = lorentz_distance_attn_f32_metal(&gq, &gk, &gv, n, m, d1, curvature, beta)
+            .download_to_f32();
+        let err = max_abs_err(&got, &want);
+        eprintln!("[Metal M-V #1] lorentz_distance_attn_f32 max_err = {err:.3e}");
+        assert!(err < 1e-3, "lorentz_distance_attn_f32 err={err:.3e}");
+    }
+
+    #[test]
+    fn test_mv_metal_02_chebyshev_wavelet_and_band_selective_denoise() {
+        use klearu_accel::wavelet::{BandSelectiveDenoiser, BandSelectiveDenoiserConfig};
+
+        let mut rng = TestPrng::new(0xC4EB_754E);
+        let (c, h, w) = (4usize, 24usize, 28usize);
+        let x: Vec<f32> = (0..c * h * w).map(|_| rng.next_sym() * 2.0).collect();
+
+        // Test both pure low-band damping AND low-band damping + high-band soft thresholding!
+        for &(gain, tau) in &[(0.70f32, 0.0f32), (0.80f32, 0.08f32)] {
+            let cfg = BandSelectiveDenoiserConfig {
+                num_scales: 3,
+                poly_order: 16,
+                low_band_cutoff: 1,
+                low_band_gain: gain,
+                high_band_soft_threshold: tau,
+            };
+            let denoiser = BandSelectiveDenoiser::new(cfg).unwrap();
+            let want = denoiser.denoise_chw(&x, c, h, w).unwrap();
+            let got = band_selective_wavelet_denoise_metal(&x, c, h, w, &denoiser).unwrap();
+            let err = max_abs_err(&got, &want);
+            eprintln!(
+                "[Metal M-V #2] band_selective_wavelet_denoise_metal(gain={gain}, tau={tau}) max_err = {err:.3e}"
+            );
+            assert!(
+                err < 1e-3,
+                "chebyshev_wavelet_step_2d / band_selective_wavelet_denoise err={err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mv_metal_03_tt_core_contract_f32() {
+        use klearu_accel::tensor_train::TensorTrainMatrix;
+
+        let tt = TensorTrainMatrix::random_init(&[4, 5, 3], &[3, 4, 5], &[1, 4, 3, 1], 42)
+            .unwrap();
+        let batch = 7usize;
+        let in_dim = tt.in_dim();
+        let mut rng = TestPrng::new(0x7700_C08E);
+        let x: Vec<f32> = (0..batch * in_dim).map(|_| rng.next_sym()).collect();
+        let want = tt.forward_batch(&x, batch).unwrap();
+
+        // Contract core-by-core on Metal GPU using `tt_core_contract_f32_metal`!
+        let d_cores = tt.cores.len();
+        let mut cur = x.clone();
+        let mut cur_shape_outer = batch;
+        let mut cur_r_left = 1usize;
+        let mut rem_in = in_dim;
+        for k in 0..d_cores {
+            let core = &tt.cores[k];
+            let n_in = core.in_dim;
+            let n_out = core.out_dim;
+            let r_right = core.r_right;
+            let tail_in = rem_in / n_in;
+
+            // Permute [cur_shape_outer, cur_r_left, n_in, tail_in] -> [cur_shape_outer * tail_in, cur_r_left, n_in]
+            let eff_b = cur_shape_outer * tail_in;
+            let mut x_reord = vec![0.0f32; eff_b * cur_r_left * n_in];
+            for o_idx in 0..cur_shape_outer {
+                for rl in 0..cur_r_left {
+                    for i_k in 0..n_in {
+                        for ti in 0..tail_in {
+                            let src = ((o_idx * cur_r_left + rl) * n_in + i_k) * tail_in + ti;
+                            let dst = ((o_idx * tail_in + ti) * cur_r_left + rl) * n_in + i_k;
+                            x_reord[dst] = cur[src];
+                        }
+                    }
+                }
+            }
+            let gx = upload_f32_tensor(vec![eff_b, cur_r_left, n_in], &x_reord);
+            let gc = upload_f32_tensor(vec![cur_r_left, n_out, n_in, r_right], &core.data);
+            let gy = tt_core_contract_f32_metal(&gx, &gc, eff_b, cur_r_left, n_out, n_in, r_right)
+                .download_to_f32();
+
+            // Permute [cur_shape_outer, tail_in, n_out, r_right] -> [cur_shape_outer * n_out, r_right, tail_in]
+            let next_outer = cur_shape_outer * n_out;
+            let mut next_cur = vec![0.0f32; next_outer * r_right * tail_in];
+            for o_idx in 0..cur_shape_outer {
+                for ti in 0..tail_in {
+                    for ok in 0..n_out {
+                        for rr in 0..r_right {
+                            let src = ((o_idx * tail_in + ti) * n_out + ok) * r_right + rr;
+                            let dst = ((o_idx * n_out + ok) * r_right + rr) * tail_in + ti;
+                            next_cur[dst] = gy[src];
+                        }
+                    }
+                }
+            }
+            cur = next_cur;
+            cur_shape_outer = next_outer;
+            cur_r_left = r_right;
+            rem_in = tail_in;
+        }
+
+        let err = max_abs_err(&cur, &want);
+        eprintln!("[Metal M-V #3] tt_core_contract_f32 max_err = {err:.3e}");
+        assert!(err < 1e-4, "tt_core_contract_f32 err={err:.3e}");
+    }
+
+    #[test]
+    fn test_mv_metal_04_signature_chen_combine_f32() {
+        use klearu_accel::signature::PathSignature;
+
+        let mut rng = TestPrng::new(0x5160_C4E0);
+        let (count, d) = (16usize, 18usize);
+        let mut a1 = vec![0.0f32; count * d];
+        let mut a2 = vec![0.0f32; count * d * d];
+        let mut b1 = vec![0.0f32; count * d];
+        let mut b2 = vec![0.0f32; count * d * d];
+        let mut want1 = vec![0.0f32; count * d];
+        let mut want2 = vec![0.0f32; count * d * d];
+
+        for k in 0..count {
+            let da: Vec<f64> = (0..d).map(|_| rng.next_sym() as f64).collect();
+            let db: Vec<f64> = (0..d).map(|_| rng.next_sym() as f64).collect();
+            let sa = PathSignature::from_segment(&da, 2).unwrap();
+            let sb = PathSignature::from_segment(&db, 2).unwrap();
+            let sc = sa.chen_multiply(&sb).unwrap();
+            for i in 0..d {
+                a1[k * d + i] = sa.level1[i] as f32;
+                b1[k * d + i] = sb.level1[i] as f32;
+                want1[k * d + i] = sc.level1[i] as f32;
+            }
+            for ij in 0..(d * d) {
+                a2[k * d * d + ij] = sa.level2[ij] as f32;
+                b2[k * d * d + ij] = sb.level2[ij] as f32;
+                want2[k * d * d + ij] = sc.level2[ij] as f32;
+            }
+        }
+
+        let ga1 = upload_f32_tensor(vec![count, d], &a1);
+        let ga2 = upload_f32_tensor(vec![count, d, d], &a2);
+        let gb1 = upload_f32_tensor(vec![count, d], &b1);
+        let gb2 = upload_f32_tensor(vec![count, d, d], &b2);
+        let (gc1, gc2) = signature_chen_combine_f32_metal(&ga1, &ga2, &gb1, &gb2, count, d);
+        let err1 = max_abs_err(&gc1.download_to_f32(), &want1);
+        let err2 = max_abs_err(&gc2.download_to_f32(), &want2);
+        eprintln!("[Metal M-V #4] signature_chen_combine_f32 max_err = (L1={err1:.3e}, L2={err2:.3e})");
+        assert!(err1 < 1e-5 && err2 < 1e-5, "signature_chen_combine_f32 err=({err1:.3e}, {err2:.3e})");
+    }
+
+    #[test]
+    fn test_mv_metal_05_port_hamiltonian_step_f32() {
+        let mut rng = TestPrng::new(0x9087_4A41);
+        let (batch, d, r_skew, r_diss, port_dim) = (8usize, 64usize, 6usize, 5usize, 4usize);
+        let dt = 0.12f32;
+
+        let x: Vec<f32> = (0..batch * d).map(|_| rng.next_sym()).collect();
+        let u_j: Vec<f32> = (0..d * r_skew).map(|_| rng.next_sym() * 0.25).collect();
+        let v_j: Vec<f32> = (0..d * r_skew).map(|_| rng.next_sym() * 0.25).collect();
+        let l_r: Vec<f32> = (0..d * r_diss).map(|_| rng.next_sym() * 0.2).collect();
+        let h_diag: Vec<f32> = (0..d).map(|_| rng.next_pos(0.5, 1.5)).collect();
+        let b_port: Vec<f32> = (0..d * port_dim).map(|_| rng.next_sym() * 0.3).collect();
+        let u_ctrl: Vec<f32> = (0..batch * port_dim).map(|_| rng.next_sym()).collect();
+
+        // Exact f64 CPU RK2 midpoint reference (quadratic H = 0.5 sum h_i x_i^2, alpha = 0).
+        let rhs_cpu = |st: &[f64], ub: &[f64]| -> Vec<f64> {
+            let g: Vec<f64> = (0..d).map(|i| (h_diag[i] as f64) * st[i]).collect();
+            let mut k = vec![0.0f64; d];
+            for i in 0..d {
+                for p in 0..port_dim {
+                    k[i] += (b_port[i * port_dim + p] as f64) * ub[p];
+                }
+            }
+            for r in 0..r_skew {
+                let mut a = 0.0f64;
+                let mut bv = 0.0f64;
+                for i in 0..d {
+                    a += (v_j[i * r_skew + r] as f64) * g[i];
+                    bv += (u_j[i * r_skew + r] as f64) * g[i];
+                }
+                for i in 0..d {
+                    k[i] += (u_j[i * r_skew + r] as f64) * a - (v_j[i * r_skew + r] as f64) * bv;
+                }
+            }
+            for r in 0..r_diss {
+                let mut c = 0.0f64;
+                for i in 0..d {
+                    c += (l_r[i * r_diss + r] as f64) * g[i];
+                }
+                for i in 0..d {
+                    k[i] -= (l_r[i * r_diss + r] as f64) * c;
+                }
+            }
+            k
+        };
+
+        let mut want = vec![0.0f32; batch * d];
+        for b in 0..batch {
+            let xb: Vec<f64> = x[b * d..(b + 1) * d].iter().map(|&v| v as f64).collect();
+            let ub: Vec<f64> = u_ctrl[b * port_dim..(b + 1) * port_dim]
+                .iter()
+                .map(|&v| v as f64)
+                .collect();
+            let k1 = rhs_cpu(&xb, &ub);
+            let xmid: Vec<f64> = (0..d).map(|i| xb[i] + 0.5 * (dt as f64) * k1[i]).collect();
+            let k2 = rhs_cpu(&xmid, &ub);
+            for i in 0..d {
+                want[b * d + i] = (xb[i] + (dt as f64) * k2[i]) as f32;
+            }
+        }
+
+        let gx = upload_f32_tensor(vec![batch, d], &x);
+        let guj = upload_f32_tensor(vec![d, r_skew], &u_j);
+        let gvj = upload_f32_tensor(vec![d, r_skew], &v_j);
+        let glr = upload_f32_tensor(vec![d, r_diss], &l_r);
+        let gh = upload_f32_tensor(vec![d], &h_diag);
+        let gbp = upload_f32_tensor(vec![d, port_dim], &b_port);
+        let guc = upload_f32_tensor(vec![batch, port_dim], &u_ctrl);
+
+        let got = port_hamiltonian_step_f32_metal(
+            &gx,
+            Some(&guj),
+            Some(&gvj),
+            Some(&glr),
+            &gh,
+            None,
+            Some(&gbp),
+            Some(&guc),
+            batch,
+            d,
+            r_skew,
+            r_diss,
+            port_dim,
+            dt,
+        )
+        .download_to_f32();
+        let err = max_abs_err(&got, &want);
+        eprintln!("[Metal M-V #5] port_hamiltonian_step_f32 max_err = {err:.3e}");
+        assert!(err < 1e-4, "port_hamiltonian_step_f32 err={err:.3e}");
+    }
+
+    #[test]
+    fn test_mv_metal_06_kalman_rank1_update_f32() {
+        use klearu_accel::riccati::SquareRootKalmanFilter;
+
+        let mut rng = TestPrng::new(0xCA14_A006);
+        let (batch, d) = (4usize, 12usize);
+        let h_row_f32: Vec<f32> = (0..d).map(|_| rng.next_sym() * 0.5).collect();
+        let h_row_f64: Vec<f64> = h_row_f32.iter().map(|&v| v as f64).collect();
+        let y_obs = 1.35f32;
+        let r_var = 0.25f32;
+
+        let mut s_all = vec![0.0f32; batch * d * d];
+        let mut mu_all = vec![0.0f32; batch * d];
+        let mut want_mu = vec![0.0f32; batch * d];
+        let mut want_p = vec![0.0f32; batch * d * d];
+
+        let eye: Vec<f64> = (0..d * d).map(|k| if k / d == k % d { 1.0 } else { 0.0 }).collect();
+        let q_zero = vec![0.0f64; d * d];
+
+        for b in 0..batch {
+            let mut s_b = vec![0.0f64; d * d];
+            for i in 0..d {
+                for j in 0..=i {
+                    let v = if i == j {
+                        rng.next_pos(0.6, 1.4)
+                    } else {
+                        rng.next_sym() * 0.2
+                    };
+                    s_b[i * d + j] = v as f64;
+                    s_all[b * d * d + i * d + j] = v;
+                }
+            }
+            let mu_b_f32: Vec<f32> = (0..d).map(|_| rng.next_sym()).collect();
+            mu_all[b * d..(b + 1) * d].copy_from_slice(&mu_b_f32);
+            let mu_b_f64: Vec<f64> = mu_b_f32.iter().map(|&v| v as f64).collect();
+
+            let mut kf = SquareRootKalmanFilter::new(mu_b_f64, s_b, eye.clone(), q_zero.clone())
+                .unwrap();
+            let r_sqrt = vec![(r_var as f64).sqrt()];
+            let _ = kf.update(&[y_obs as f64], &h_row_f64, &r_sqrt, 1);
+            let p_post = kf.covariance();
+            for i in 0..d {
+                want_mu[b * d + i] = kf.mean[i] as f32;
+            }
+            for ij in 0..(d * d) {
+                want_p[b * d * d + ij] = p_post[ij] as f32;
+            }
+        }
+
+        let mut gs = upload_f32_tensor(vec![batch, d, d], &s_all);
+        let mut gmu = upload_f32_tensor(vec![batch, d], &mu_all);
+        let gh = upload_f32_tensor(vec![d], &h_row_f32);
+        kalman_rank1_update_f32_metal(&mut gs, &mut gmu, &gh, y_obs, r_var, batch, d);
+
+        let got_mu = gmu.download_to_f32();
+        let got_s = gs.download_to_f32();
+        // Verify P_post = S_post * S_post^T matches exact QR SquareRootKalmanFilter covariance!
+        let mut got_p = vec![0.0f32; batch * d * d];
+        for b in 0..batch {
+            let sb = &got_s[b * d * d..(b + 1) * d * d];
+            for i in 0..d {
+                for j in 0..d {
+                    let mut acc = 0.0f64;
+                    for k in 0..d {
+                        acc += (sb[i * d + k] as f64) * (sb[j * d + k] as f64);
+                    }
+                    got_p[b * d * d + i * d + j] = acc as f32;
+                }
+            }
+        }
+        let mu_err = max_abs_err(&got_mu, &want_mu);
+        let p_err = max_abs_err(&got_p, &want_p);
+        eprintln!("[Metal M-V #6] kalman_rank1_update_f32 max_err = (mean={mu_err:.3e}, cov={p_err:.3e})");
+        assert!(mu_err < 1e-4 && p_err < 1e-4, "kalman_rank1_update_f32 err=({mu_err:.3e}, {p_err:.3e})");
+    }
+
+    #[test]
+    fn test_waf_metal_07_birkhoff_sinkhorn_log_f32() {
+        use klearu_accel::birkhoff::{sinkhorn_birkhoff_forward, BirkhoffConfig};
+
+        let mut rng = TestPrng::new(0xB18C_0FF7);
+        let (batch, n) = (4usize, 24usize);
+        let tau = 0.65f32;
+        let max_iters = 80usize;
+
+        let scores: Vec<f32> = (0..batch * n * n).map(|_| rng.next_sym() * 2.0).collect();
+        let cfg = BirkhoffConfig {
+            tau: tau as f64,
+            max_iters,
+            tol: 1e-12,
+            ..BirkhoffConfig::default()
+        };
+        let mut want_p = vec![0.0f32; batch * n * n];
+        for b in 0..batch {
+            let s64: Vec<f64> = scores[b * n * n..(b + 1) * n * n]
+                .iter()
+                .map(|&v| v as f64)
+                .collect();
+            let fwd = sinkhorn_birkhoff_forward(&s64, n, &cfg).unwrap();
+            for ij in 0..(n * n) {
+                want_p[b * n * n + ij] = fwd.plan[ij] as f32;
+            }
+        }
+
+        let gs = upload_f32_tensor(vec![batch, n, n], &scores);
+        let (gp, _, _) = birkhoff_sinkhorn_log_f32_metal(&gs, batch, n, tau, max_iters);
+        let got_p = gp.download_to_f32();
+        let err = max_abs_err(&got_p, &want_p);
+        eprintln!("[Metal W-AF #7] birkhoff_sinkhorn_log_f32 max_err = {err:.3e}");
+        assert!(err < 1e-4, "birkhoff_sinkhorn_log_f32 err={err:.3e}");
+    }
+
+    #[test]
+    fn test_waf_metal_08_hodge_laplacian_1form_2d_f32() {
+        use klearu_accel::hodge::{apply_hodge_laplacian_1, EdgeField2d};
+
+        let mut rng = TestPrng::new(0x40D6_E008);
+        let (c, h, w) = (3usize, 14usize, 18usize);
+        let hw = h * w;
+        let in_h: Vec<f32> = (0..c * hw).map(|_| rng.next_sym()).collect();
+        let in_v: Vec<f32> = (0..c * hw).map(|_| rng.next_sym()).collect();
+
+        // Periodic 2-torus: exact 1-to-1 match with `klearu_accel::hodge::apply_hodge_laplacian_1`!
+        let mut want_h = vec![0.0f32; c * hw];
+        let mut want_v = vec![0.0f32; c * hw];
+        for ch in 0..c {
+            let fh: Vec<f64> = in_h[ch * hw..(ch + 1) * hw].iter().map(|&v| v as f64).collect();
+            let fv: Vec<f64> = in_v[ch * hw..(ch + 1) * hw].iter().map(|&v| v as f64).collect();
+            let ef = EdgeField2d::new_with_bc(h, w, true, fh, fv).unwrap();
+            let lap = apply_hodge_laplacian_1(&ef);
+            for i in 0..hw {
+                want_h[ch * hw + i] = lap.horiz[i] as f32;
+                want_v[ch * hw + i] = lap.vert[i] as f32;
+            }
+        }
+
+        let gh = upload_f32_tensor(vec![c, h, w], &in_h);
+        let gv = upload_f32_tensor(vec![c, h, w], &in_v);
+        let (goh, gov) = hodge_laplacian_1form_2d_f32_metal(&gh, &gv, c, h, w, true);
+        let eh = max_abs_err(&goh.download_to_f32(), &want_h);
+        let ev = max_abs_err(&gov.download_to_f32(), &want_v);
+        eprintln!("[Metal W-AF #8] hodge_laplacian_1form_2d_f32 max_err = (h={eh:.3e}, v={ev:.3e})");
+        assert!(eh < 1e-5 && ev < 1e-5, "hodge_laplacian_1form_2d_f32 err=({eh:.3e}, {ev:.3e})");
+
+        // Also check non-periodic bounded complex is symmetric PSD (<e, L_1 e> >= 0)!
+        let (goh_np, gov_np) = hodge_laplacian_1form_2d_f32_metal(&gh, &gv, c, h, w, false);
+        let oh_np = goh_np.download_to_f32();
+        let ov_np = gov_np.download_to_f32();
+        let quad: f64 = in_h.iter().zip(&oh_np).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>()
+            + in_v.iter().zip(&ov_np).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>();
+        assert!(quad >= -1e-4, "bounded Hodge 1-Laplacian not PSD: quad={quad}");
+    }
+
+    #[test]
+    fn test_waf_metal_09_rpcholesky_residual_update_f32() {
+        use klearu_accel::randomized_la::rp_cholesky_dense;
+
+        let mut rng = TestPrng::new(0x89C4_0109);
+        let (n, feat_d, rank) = (48usize, 16usize, 8usize);
+        // Build PSD kernel matrix A = X X^T + 0.05 I
+        let x: Vec<f64> = (0..n * feat_d).map(|_| rng.next_sym() as f64).collect();
+        let mut a = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut dot = 0.0f64;
+                for f in 0..feat_d {
+                    dot += x[i * feat_d + f] * x[j * feat_d + f];
+                }
+                if i == j {
+                    dot += 0.05;
+                }
+                a[i * n + j] = dot;
+            }
+        }
+        let cpu = rp_cholesky_dense(&a, n, rank, 1e-12, 777);
+
+        // Replay the exact same sampled pivot sequence on Metal GPU!
+        let mut diag_init: Vec<f32> = (0..n).map(|i| a[i * n + i] as f32).collect();
+        let mut g_diag = upload_f32_tensor(vec![n], &diag_init);
+        let mut f_cols_host: Vec<f32> = Vec::new();
+        for (r_curr, &piv) in cpu.pivots.iter().enumerate() {
+            let col_a: Vec<f32> = (0..n).map(|i| a[i * n + piv] as f32).collect();
+            let g_col_a = upload_f32_tensor(vec![n], &col_a);
+            let g_f_prev = if r_curr > 0 {
+                Some(upload_f32_tensor(vec![r_curr, n], &f_cols_host))
+            } else {
+                None
+            };
+            let diag_now = g_diag.download_to_f32();
+            let inv_sqrt_piv = 1.0f32 / diag_now[piv].max(1e-12).sqrt();
+            let mut g_new_col = GpuTensor::new_f32(vec![n]);
+            rpcholesky_residual_update_f32_metal(
+                &g_col_a,
+                g_f_prev.as_ref(),
+                &mut g_new_col,
+                &mut g_diag,
+                n,
+                r_curr,
+                piv,
+                inv_sqrt_piv,
+            );
+            f_cols_host.extend_from_slice(&g_new_col.download_to_f32());
+        }
+        let _ = &mut diag_init;
+
+        // Compare column-major GPU factor [rank, n] against CPU row-major factor_f [n, rank].
+        let mut max_err = 0.0f32;
+        for r in 0..cpu.rank {
+            for i in 0..n {
+                let g_val = f_cols_host[r * n + i];
+                let c_val = cpu.factor_f[i * cpu.rank + r] as f32;
+                max_err = max_err.max((g_val - c_val).abs());
+            }
+        }
+        let gpu_res_trace: f32 = g_diag.download_to_f32().iter().sum();
+        let trace_err = (gpu_res_trace - cpu.residual_trace as f32).abs();
+        eprintln!(
+            "[Metal W-AF #9] rpcholesky_residual_update_f32 max_err = {max_err:.3e}, trace_err = {trace_err:.3e}"
+        );
+        assert!(max_err < 1e-4 && trace_err < 1e-3);
+    }
+
+    #[test]
+    fn test_waf_metal_10_fractional_soe_step_f32() {
+        use klearu_accel::fractional_ssm::SoeKernel;
+
+        let soe = SoeKernel::build(0.55, 0.1, 100.0, 16).unwrap();
+        let m = soe.num_poles();
+        let dt = 0.1f64;
+        let exp_s_dt: Vec<f32> = soe.nodes.iter().map(|&s| (-s * dt).exp() as f32).collect();
+        let weights: Vec<f32> = soe.weights.iter().map(|&w| w as f32).collect();
+
+        let mut rng = TestPrng::new(0xF8AC_50E0);
+        let (batch, d, steps) = (5usize, 24usize, 6usize);
+        let mut h_cpu = vec![0.0f64; batch * d * m];
+        let mut gh = upload_f32_tensor(vec![batch, d, m], &vec![0.0f32; batch * d * m]);
+        let g_dec = upload_f32_tensor(vec![m], &exp_s_dt);
+        let g_w = upload_f32_tensor(vec![m], &weights);
+
+        let mut max_err = 0.0f32;
+        for _ in 0..steps {
+            let x_drive: Vec<f32> = (0..batch * d).map(|_| rng.next_sym()).collect();
+            let mut want = vec![0.0f32; batch * d];
+            for bd in 0..(batch * d) {
+                let xv = x_drive[bd] as f64;
+                let mut acc = 0.0f64;
+                for j in 0..m {
+                    let h_next = (-soe.nodes[j] * dt).exp() * h_cpu[bd * m + j] + xv;
+                    h_cpu[bd * m + j] = h_next;
+                    acc += soe.weights[j] * h_next;
+                }
+                want[bd] = acc as f32;
+            }
+            let gx = upload_f32_tensor(vec![batch, d], &x_drive);
+            let got = fractional_soe_step_f32_metal(&mut gh, &gx, &g_dec, &g_w, batch, d, m)
+                .download_to_f32();
+            max_err = max_err.max(max_abs_err(&got, &want));
+        }
+        eprintln!("[Metal W-AF #10] fractional_soe_step_f32 max_err = {max_err:.3e}");
+        assert!(max_err < 1e-4, "fractional_soe_step_f32 err={max_err:.3e}");
+    }
+
+    #[test]
+    fn test_waf_metal_11_bregman_mirror_geodesic_f32() {
+        use klearu_accel::bregman::BregmanGenerator;
+
+        let mut rng = TestPrng::new(0xB8E6_4A11);
+        let (batch, d) = (6usize, 32usize);
+        let t = 0.37f32;
+
+        // Kinds 0..=3 match `klearu_accel::bregman::BregmanGenerator::dual_geodesic`, plus kind 4 (Fermi-Dirac).
+        let cases: [(u32, f32, Option<BregmanGenerator>); 5] = [
+            (0, 0.0, Some(BregmanGenerator::SquaredEuclidean)),
+            (1, 1e-6, Some(BregmanGenerator::NegEntropy { eps: 1e-6 })),
+            (2, 1e-6, Some(BregmanGenerator::BurgLogBarrier { eps: 1e-6 })),
+            (3, 2.5, Some(BregmanGenerator::PowerNorm { p: 2.5 })),
+            (4, 1e-5, None),
+        ];
+
+        for (kind, p_or_eps, gen_opt) in cases {
+            let mut x0 = vec![0.0f32; batch * d];
+            let mut x1 = vec![0.0f32; batch * d];
+            for b in 0..batch {
+                for j in 0..d {
+                    let (a, bv) = match kind {
+                        0 | 3 => (rng.next_sym() * 2.0, rng.next_sym() * 2.0),
+                        1 | 2 => (rng.next_pos(0.05, 2.0), rng.next_pos(0.05, 2.0)),
+                        _ => (rng.next_pos(0.05, 0.95), rng.next_pos(0.05, 0.95)),
+                    };
+                    x0[b * d + j] = a;
+                    x1[b * d + j] = bv;
+                }
+                if kind == 1 {
+                    let s0: f32 = x0[b * d..(b + 1) * d].iter().sum();
+                    let s1: f32 = x1[b * d..(b + 1) * d].iter().sum();
+                    for j in 0..d {
+                        x0[b * d + j] /= s0;
+                        x1[b * d + j] /= s1;
+                    }
+                }
+            }
+
+            let mut want = vec![0.0f32; batch * d];
+            for b in 0..batch {
+                let r0: Vec<f64> = x0[b * d..(b + 1) * d].iter().map(|&v| v as f64).collect();
+                let r1: Vec<f64> = x1[b * d..(b + 1) * d].iter().map(|&v| v as f64).collect();
+                let out64 = if let Some(gen) = gen_opt {
+                    gen.dual_geodesic(&r0, &r1, t as f64)
+                } else {
+                    (0..d)
+                        .map(|j| {
+                            let e0 = (r0[j] / (1.0 - r0[j])).ln();
+                            let e1 = (r1[j] / (1.0 - r1[j])).ln();
+                            let et = (1.0 - t as f64) * e0 + (t as f64) * e1;
+                            1.0 / (1.0 + (-et).exp())
+                        })
+                        .collect()
+                };
+                for j in 0..d {
+                    want[b * d + j] = out64[j] as f32;
+                }
+            }
+
+            let gx0 = upload_f32_tensor(vec![batch, d], &x0);
+            let gx1 = upload_f32_tensor(vec![batch, d], &x1);
+            let got = bregman_mirror_geodesic_f32_metal(&gx0, &gx1, batch, d, t, kind, p_or_eps)
+                .download_to_f32();
+            let err = max_abs_err(&got, &want);
+            eprintln!("[Metal W-AF #11] bregman_mirror_geodesic_f32(kind={kind}) max_err = {err:.3e}");
+            assert!(err < 1e-4, "bregman_mirror_geodesic_f32(kind={kind}) err={err:.3e}");
+        }
+    }
+
+    #[test]
+    fn test_waf_metal_12_mmd_imq_grad_flow_f32() {
+        use klearu_accel::rkhs_cme::{mmd_squared_and_grad, KernelKind};
+
+        let mut rng = TestPrng::new(0x44D1_4012);
+        let (n_x, n_y, d) = (28usize, 36usize, 16usize);
+        let scale_sq = 2.25f32;
+
+        let x: Vec<f32> = (0..n_x * d).map(|_| rng.next_sym() * 1.5).collect();
+        let y: Vec<f32> = (0..n_y * d).map(|_| rng.next_sym() * 1.5 + 0.4).collect();
+        let x64: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+        let y64: Vec<f64> = y.iter().map(|&v| v as f64).collect();
+
+        let kernel = KernelKind::MultiScaleImq {
+            scales: vec![(scale_sq as f64).sqrt()],
+        };
+        let (_, grad_mmd2) = mmd_squared_and_grad(&x64, n_x, &y64, n_y, d, &kernel);
+        // Kernel outputs particle gradient flow = (N_x / 2) * grad_X MMD^2.
+        let want: Vec<f32> = grad_mmd2
+            .iter()
+            .map(|&g| (g * 0.5 * (n_x as f64)) as f32)
+            .collect();
+
+        let gx = upload_f32_tensor(vec![n_x, d], &x);
+        let gy = upload_f32_tensor(vec![n_y, d], &y);
+        let got = mmd_imq_grad_flow_f32_metal(&gx, &gy, n_x, n_y, d, scale_sq).download_to_f32();
+        let err = max_abs_err(&got, &want);
+        eprintln!("[Metal W-AF #12] mmd_imq_grad_flow_f32 max_err = {err:.3e}");
+        assert!(err < 1e-4, "mmd_imq_grad_flow_f32 err={err:.3e}");
+    }
+
+    // ========================================================================
+    // Live Metal GPU Training / Autograd & Optimizer Verification Tests
+    // (Exact CPU Parity + Central Finite-Difference Checks < 1e-3)
+    // ========================================================================
+
+    #[test]
+    fn test_train_metal_sgemm_f32_nn_nt_tn_accum() {
+        let mut rng = TestPrng::new(0x56E4_4F32);
+        // Test both aligned (fast float4 path) and ragged non-multiple-of-64 dimensions!
+        for &(m, n, k) in &[(128usize, 128usize, 64usize), (73, 95, 51), (19, 131, 64)] {
+            let a_nn: Vec<f32> = (0..m * k).map(|_| rng.next_sym()).collect();
+            let b_nn: Vec<f32> = (0..k * n).map(|_| rng.next_sym()).collect();
+            let c_init: Vec<f32> = (0..m * n).map(|_| rng.next_sym() * 0.5).collect();
+            let (alpha, beta) = (1.3f32, 0.7f32);
+
+            // 1. NN
+            let mut want_nn = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut s = 0.0f64;
+                    for p in 0..k {
+                        s += (a_nn[i * k + p] as f64) * (b_nn[p * n + j] as f64);
+                    }
+                    want_nn[i * n + j] = (alpha as f64 * s + beta as f64 * c_init[i * n + j] as f64) as f32;
+                }
+            }
+            let ga = upload_f32_tensor(vec![m, k], &a_nn);
+            let gb = upload_f32_tensor(vec![k, n], &b_nn);
+            let mut gc = upload_f32_tensor(vec![m, n], &c_init);
+            sgemm_f32_nn_gpu(&mut gc, &ga, &gb, m, n, k, alpha, beta);
+            let err_nn = max_abs_err(&gc.download_to_f32(), &want_nn);
+            assert!(err_nn < 1e-4, "sgemm_f32_nn({m},{n},{k}) err={err_nn:.3e}");
+
+            // 2. NT (B is [n, k])
+            let b_nt: Vec<f32> = (0..n * k).map(|_| rng.next_sym()).collect();
+            let mut want_nt = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut s = 0.0f64;
+                    for p in 0..k {
+                        s += (a_nn[i * k + p] as f64) * (b_nt[j * k + p] as f64);
+                    }
+                    want_nt[i * n + j] = (alpha as f64 * s) as f32;
+                }
+            }
+            let gb_nt = upload_f32_tensor(vec![n, k], &b_nt);
+            let mut gc_nt = GpuTensor::new_f32(vec![m, n]);
+            sgemm_f32_nt_gpu(&mut gc_nt, &ga, &gb_nt, m, n, k, alpha, 0.0);
+            let err_nt = max_abs_err(&gc_nt.download_to_f32(), &want_nt);
+            assert!(err_nt < 1e-4, "sgemm_f32_nt({m},{n},{k}) err={err_nt:.3e}");
+
+            // 3. TN accum (A is [k, m], B is [k, n])
+            let a_tn: Vec<f32> = (0..k * m).map(|_| rng.next_sym()).collect();
+            let mut want_tn = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut s = 0.0f64;
+                    for p in 0..k {
+                        s += (a_tn[p * m + i] as f64) * (b_nn[p * n + j] as f64);
+                    }
+                    want_tn[i * n + j] = (alpha as f64 * s + beta as f64 * c_init[i * n + j] as f64) as f32;
+                }
+            }
+            let ga_tn = upload_f32_tensor(vec![k, m], &a_tn);
+            let mut gc_tn = upload_f32_tensor(vec![m, n], &c_init);
+            sgemm_f32_tn_accum_gpu(&mut gc_tn, &ga_tn, &gb, m, n, k, alpha, beta);
+            let err_tn = max_abs_err(&gc_tn.download_to_f32(), &want_tn);
+            assert!(err_tn < 1e-4, "sgemm_f32_tn({m},{n},{k}) err={err_tn:.3e}");
+        }
+    }
+
+    #[test]
+    fn test_train_metal_rmsnorm_swiglu_adaln_bwd_central_fd() {
+        let mut rng = TestPrng::new(0xFD00_0001);
+        let fd_eps = 1e-3f32;
+
+        // 1. RMSNorm backward central FD
+        let (rows, dim) = (6usize, 16usize);
+        let eps = 1e-5f32;
+        let x: Vec<f32> = (0..rows * dim).map(|_| rng.next_sym() * 1.2).collect();
+        let gamma: Vec<f32> = (0..dim).map(|_| rng.next_pos(0.6, 1.4)).collect();
+        let dy: Vec<f32> = (0..rows * dim).map(|_| rng.next_sym()).collect();
+
+        let eval_rms = |xv: &[f32], gv: &[f32]| -> f64 {
+            let gx = upload_f32_tensor(vec![rows, dim], xv);
+            let gg = upload_f32_tensor(vec![dim], gv);
+            let y = rms_norm_f32_gpu_out(&gx, Some(&gg), rows, dim, eps).download_to_f32();
+            y.iter().zip(&dy).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+        };
+
+        let gx = upload_f32_tensor(vec![rows, dim], &x);
+        let gg = upload_f32_tensor(vec![dim], &gamma);
+        let gdy = upload_f32_tensor(vec![rows, dim], &dy);
+        let mut gdgamma = upload_f32_tensor(vec![dim], &vec![0.0f32; dim]);
+        let dx = rmsnorm_bwd_f32_gpu(&gx, Some(&gg), &gdy, Some(&mut gdgamma), rows, dim, eps)
+            .download_to_f32();
+        let dgamma = gdgamma.download_to_f32();
+
+        let mut max_rms_err = 0.0f32;
+        for idx in [0usize, 5, 17, 41, rows * dim - 1] {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[idx] += fd_eps;
+            xm[idx] -= fd_eps;
+            let fd = ((eval_rms(&xp, &gamma) - eval_rms(&xm, &gamma)) / (2.0 * fd_eps as f64)) as f32;
+            max_rms_err = max_rms_err.max((dx[idx] - fd).abs());
+        }
+        for j in 0..dim {
+            let mut gp = gamma.clone();
+            let mut gm = gamma.clone();
+            gp[j] += fd_eps;
+            gm[j] -= fd_eps;
+            let fd = ((eval_rms(&x, &gp) - eval_rms(&x, &gm)) / (2.0 * fd_eps as f64)) as f32;
+            max_rms_err = max_rms_err.max((dgamma[j] - fd).abs());
+        }
+        eprintln!("[Metal Train FD] rmsnorm_bwd_f32 max_err = {max_rms_err:.3e}");
+        assert!(max_rms_err < 1e-3);
+
+        // 2. SwiGLU backward central FD
+        let n_sw = 48usize;
+        let gate: Vec<f32> = (0..n_sw).map(|_| rng.next_sym() * 2.0).collect();
+        let up: Vec<f32> = (0..n_sw).map(|_| rng.next_sym() * 2.0).collect();
+        let dy_sw: Vec<f32> = (0..n_sw).map(|_| rng.next_sym()).collect();
+        let eval_sw = |gv: &[f32], uv: &[f32]| -> f64 {
+            let gg = upload_f32_tensor(vec![n_sw], gv);
+            let gu = upload_f32_tensor(vec![n_sw], uv);
+            let y = swiglu_f32_gpu_out(&gg, Some(&gu)).download_to_f32();
+            y.iter().zip(&dy_sw).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+        };
+        let (dg_gpu, du_gpu) = silu_swiglu_bwd_f32_gpu(
+            &upload_f32_tensor(vec![n_sw], &gate),
+            Some(&upload_f32_tensor(vec![n_sw], &up)),
+            &upload_f32_tensor(vec![n_sw], &dy_sw),
+        );
+        let dg = dg_gpu.download_to_f32();
+        let du = du_gpu.unwrap().download_to_f32();
+        let mut max_sw_err = 0.0f32;
+        for idx in [0usize, 7, 23, 47] {
+            let mut gp = gate.clone();
+            let mut gm = gate.clone();
+            gp[idx] += fd_eps;
+            gm[idx] -= fd_eps;
+            let fd_g = ((eval_sw(&gp, &up) - eval_sw(&gm, &up)) / (2.0 * fd_eps as f64)) as f32;
+            max_sw_err = max_sw_err.max((dg[idx] - fd_g).abs());
+
+            let mut up_p = up.clone();
+            let mut up_m = up.clone();
+            up_p[idx] += fd_eps;
+            up_m[idx] -= fd_eps;
+            let fd_u = ((eval_sw(&gate, &up_p) - eval_sw(&gate, &up_m)) / (2.0 * fd_eps as f64)) as f32;
+            max_sw_err = max_sw_err.max((du[idx] - fd_u).abs());
+        }
+        eprintln!("[Metal Train FD] silu_swiglu_bwd_f32 max_err = {max_sw_err:.3e}");
+        assert!(max_sw_err < 1e-3);
+
+        // 3. AdaLN modulate backward central FD
+        let (ba, sa, da) = (3usize, 5usize, 12usize);
+        let u_a: Vec<f32> = (0..ba * sa * da).map(|_| rng.next_sym()).collect();
+        let sc_a: Vec<f32> = (0..ba * da).map(|_| rng.next_sym() * 0.5).collect();
+        let sh_a: Vec<f32> = (0..ba * da).map(|_| rng.next_sym() * 0.5).collect();
+        let dh_a: Vec<f32> = (0..ba * sa * da).map(|_| rng.next_sym()).collect();
+        let eval_ada = |uv: &[f32], scv: &[f32], shv: &[f32]| -> f64 {
+            let y = adaln_modulate_f32_gpu_out(
+                &upload_f32_tensor(vec![ba, sa, da], uv),
+                &upload_f32_tensor(vec![ba, da], scv),
+                &upload_f32_tensor(vec![ba, da], shv),
+                ba,
+                sa,
+                da,
+            )
+            .download_to_f32();
+            y.iter().zip(&dh_a).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+        };
+        let mut gdsc = GpuTensor::new_f32(vec![ba, da]);
+        let mut gdsh = GpuTensor::new_f32(vec![ba, da]);
+        let du_a = adaln_modulate_bwd_f32_gpu(
+            &upload_f32_tensor(vec![ba, sa, da], &u_a),
+            &upload_f32_tensor(vec![ba, da], &sc_a),
+            &upload_f32_tensor(vec![ba, sa, da], &dh_a),
+            &mut gdsc,
+            &mut gdsh,
+            ba,
+            sa,
+            da,
+            false,
+        )
+        .download_to_f32();
+        let dsc_a = gdsc.download_to_f32();
+        let dsh_a = gdsh.download_to_f32();
+        let mut max_ada_err = 0.0f32;
+        for idx in [0usize, 13, 47, ba * sa * da - 1] {
+            let mut up = u_a.clone();
+            let mut um = u_a.clone();
+            up[idx] += fd_eps;
+            um[idx] -= fd_eps;
+            let fd = ((eval_ada(&up, &sc_a, &sh_a) - eval_ada(&um, &sc_a, &sh_a)) / (2.0 * fd_eps as f64)) as f32;
+            max_ada_err = max_ada_err.max((du_a[idx] - fd).abs());
+        }
+        for idx in [0usize, 5, 19, ba * da - 1] {
+            let mut sp = sc_a.clone();
+            let mut sm = sc_a.clone();
+            sp[idx] += fd_eps;
+            sm[idx] -= fd_eps;
+            let fd_s = ((eval_ada(&u_a, &sp, &sh_a) - eval_ada(&u_a, &sm, &sh_a)) / (2.0 * fd_eps as f64)) as f32;
+            max_ada_err = max_ada_err.max((dsc_a[idx] - fd_s).abs());
+
+            let mut fp = sh_a.clone();
+            let mut fm = sh_a.clone();
+            fp[idx] += fd_eps;
+            fm[idx] -= fd_eps;
+            let fd_f = ((eval_ada(&u_a, &sc_a, &fp) - eval_ada(&u_a, &sc_a, &fm)) / (2.0 * fd_eps as f64)) as f32;
+            max_ada_err = max_ada_err.max((dsh_a[idx] - fd_f).abs());
+        }
+        eprintln!("[Metal Train FD] adaln_modulate_bwd_f32 max_err = {max_ada_err:.3e}");
+        assert!(max_ada_err < 1e-3);
+    }
+
+    #[test]
+    fn test_train_metal_losses_bwd_central_fd() {
+        let mut rng = TestPrng::new(0x1055_FD02);
+        let fd_eps = 1e-3f32;
+
+        // 1. MSE / Adaptive MeanFlow Loss backward
+        let (b_mf, n_it) = (4usize, 32usize);
+        let u_pred: Vec<f32> = (0..b_mf * n_it).map(|_| rng.next_sym()).collect();
+        let u_tgt: Vec<f32> = (0..b_mf * n_it).map(|_| rng.next_sym()).collect();
+
+        // Standard MSE (adaptive_p = 0): exact central FD on mean loss!
+        let eval_mse = |up: &[f32]| -> f64 {
+            let (ls, _, _) = mse_adaptive_meanflow_bwd_f32_gpu(
+                &upload_f32_tensor(vec![b_mf, n_it], up),
+                &upload_f32_tensor(vec![b_mf, n_it], &u_tgt),
+                b_mf,
+                n_it,
+                0.0,
+                1e-3,
+                1.0 / (b_mf as f32),
+            );
+            ls.download_to_f32().iter().map(|&v| v as f64).sum::<f64>() / (b_mf as f64)
+        };
+        let (_, _, grad_mse_g) = mse_adaptive_meanflow_bwd_f32_gpu(
+            &upload_f32_tensor(vec![b_mf, n_it], &u_pred),
+            &upload_f32_tensor(vec![b_mf, n_it], &u_tgt),
+            b_mf,
+            n_it,
+            0.0,
+            1e-3,
+            1.0 / (b_mf as f32),
+        );
+        let grad_mse = grad_mse_g.download_to_f32();
+        let mut max_mse_err = 0.0f32;
+        for idx in [0usize, 9, 37, b_mf * n_it - 1] {
+            let mut pp = u_pred.clone();
+            let mut pm = u_pred.clone();
+            pp[idx] += fd_eps;
+            pm[idx] -= fd_eps;
+            let fd = ((eval_mse(&pp) - eval_mse(&pm)) / (2.0 * fd_eps as f64)) as f32;
+            max_mse_err = max_mse_err.max((grad_mse[idx] - fd).abs());
+        }
+        // Adaptive MeanFlow (p = 0.75, c = 1e-2): verify stop-gradient weighted formula identically!
+        let (ls_ad, _, grad_ad_g) = mse_adaptive_meanflow_bwd_f32_gpu(
+            &upload_f32_tensor(vec![b_mf, n_it], &u_pred),
+            &upload_f32_tensor(vec![b_mf, n_it], &u_tgt),
+            b_mf,
+            n_it,
+            0.75,
+            1e-2,
+            1.0 / (b_mf as f32),
+        );
+        let ls_ad_cpu = ls_ad.download_to_f32();
+        let grad_ad = grad_ad_g.download_to_f32();
+        for b in 0..b_mf {
+            let dsq: f64 = (0..n_it)
+                .map(|i| {
+                    let d = u_pred[b * n_it + i] as f64 - u_tgt[b * n_it + i] as f64;
+                    d * d
+                })
+                .sum();
+            let w = (dsq + 1e-2).powf(-0.75);
+            let want_l = (w * dsq / n_it as f64) as f32;
+            max_mse_err = max_mse_err.max((ls_ad_cpu[b] - want_l).abs());
+            for i in 0..n_it {
+                let want_g = (w * 2.0 / (n_it as f64 * b_mf as f64)
+                    * (u_pred[b * n_it + i] as f64 - u_tgt[b * n_it + i] as f64))
+                    as f32;
+                max_mse_err = max_mse_err.max((grad_ad[b * n_it + i] - want_g).abs());
+            }
+        }
+        eprintln!("[Metal Train FD] mse_adaptive_meanflow_bwd_f32 max_err = {max_mse_err:.3e}");
+        assert!(max_mse_err < 1e-4);
+
+        // 2. Cross-Entropy / Bregman KL Loss backward central FD
+        let (n_ce, v_ce) = (6usize, 29usize);
+        let logits: Vec<f32> = (0..n_ce * v_ce).map(|_| rng.next_sym() * 2.0).collect();
+        let targets: Vec<u32> = vec![3, 17, u32::MAX, 0, 28, 11]; // includes an ignore index!
+        let valid_cnt = targets.iter().filter(|&&t| (t as usize) < v_ce).count() as f32;
+        let smooth = 0.1f32;
+        let tau = 1.2f32;
+        let tbuf = upload_u32_buffer(&targets);
+
+        let eval_ce = |lv: &[f32]| -> f64 {
+            let (ls, _) = cross_entropy_bregman_bwd_f32_gpu(
+                &upload_f32_tensor(vec![n_ce, v_ce], lv),
+                &tbuf,
+                n_ce,
+                v_ce,
+                smooth,
+                tau,
+                1.0 / valid_cnt,
+            );
+            ls.download_to_f32().iter().map(|&v| v as f64).sum::<f64>() / (valid_cnt as f64)
+        };
+        let (_, dlogits_g) = cross_entropy_bregman_bwd_f32_gpu(
+            &upload_f32_tensor(vec![n_ce, v_ce], &logits),
+            &tbuf,
+            n_ce,
+            v_ce,
+            smooth,
+            tau,
+            1.0 / valid_cnt,
+        );
+        let dlogits = dlogits_g.download_to_f32();
+        let mut max_ce_err = 0.0f32;
+        for idx in [0usize, 3, 29 + 17, 2 * 29 + 5, 4 * 29 + 28, 5 * 29 + 11] {
+            let mut lp = logits.clone();
+            let mut lm = logits.clone();
+            lp[idx] += fd_eps;
+            lm[idx] -= fd_eps;
+            let fd = ((eval_ce(&lp) - eval_ce(&lm)) / (2.0 * fd_eps as f64)) as f32;
+            max_ce_err = max_ce_err.max((dlogits[idx] - fd).abs());
+        }
+        eprintln!("[Metal Train FD] cross_entropy_bregman_bwd_f32 max_err = {max_ce_err:.3e}");
+        assert!(max_ce_err < 1e-3);
+    }
+
+    #[test]
+    fn test_train_metal_port_hamiltonian_rk2_bwd_central_fd() {
+        let mut rng = TestPrng::new(0x9482_FD03);
+        let (batch, d, rs, rd, pm, substeps) = (4usize, 16usize, 4usize, 3usize, 3usize, 2usize);
+        let dt = 0.15f32;
+        let fd_eps = 1e-3f32;
+
+        let x: Vec<f32> = (0..batch * d).map(|_| rng.next_sym()).collect();
+        let u_ctrl: Vec<f32> = (0..batch * pm).map(|_| rng.next_sym()).collect();
+        let u_j: Vec<f32> = (0..d * rs).map(|_| rng.next_sym() * 0.3).collect();
+        let v_j: Vec<f32> = (0..d * rs).map(|_| rng.next_sym() * 0.3).collect();
+        let l_r: Vec<f32> = (0..d * rd).map(|_| rng.next_sym() * 0.25).collect();
+        let h_raw: Vec<f32> = (0..d).map(|_| rng.next_pos(0.2, 0.8)).collect();
+        let alpha: Vec<f32> = (0..d).map(|_| rng.next_pos(0.05, 0.25)).collect();
+        let b_port: Vec<f32> = (0..d * pm).map(|_| rng.next_sym() * 0.3).collect();
+        let dy: Vec<f32> = (0..batch * d).map(|_| rng.next_sym()).collect();
+
+        #[allow(clippy::too_many_arguments)]
+        let eval_ph = |xv: &[f32],
+                       ucv: &[f32],
+                       ujv: &[f32],
+                       vjv: &[f32],
+                       lrv: &[f32],
+                       hrv: &[f32],
+                       alv: &[f32],
+                       bpv: &[f32]|
+         -> f64 {
+            let (out, _) = port_hamiltonian_rk2_fwd_f32_gpu(
+                &upload_f32_tensor(vec![batch, d], xv),
+                &upload_f32_tensor(vec![d, rs], ujv),
+                &upload_f32_tensor(vec![d, rs], vjv),
+                &upload_f32_tensor(vec![d, rd], lrv),
+                &upload_f32_tensor(vec![d], hrv),
+                &upload_f32_tensor(vec![d], alv),
+                Some(&upload_f32_tensor(vec![d, pm], bpv)),
+                Some(&upload_f32_tensor(vec![batch, pm], ucv)),
+                batch,
+                d,
+                rs,
+                rd,
+                pm,
+                dt,
+                substeps,
+            );
+            out.download_to_f32()
+                .iter()
+                .zip(&dy)
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum()
+        };
+
+        let gx = upload_f32_tensor(vec![batch, d], &x);
+        let guc = upload_f32_tensor(vec![batch, pm], &u_ctrl);
+        let guj = upload_f32_tensor(vec![d, rs], &u_j);
+        let gvj = upload_f32_tensor(vec![d, rs], &v_j);
+        let glr = upload_f32_tensor(vec![d, rd], &l_r);
+        let ghr = upload_f32_tensor(vec![d], &h_raw);
+        let gal = upload_f32_tensor(vec![d], &alpha);
+        let gbp = upload_f32_tensor(vec![d, pm], &b_port);
+        let gdy = upload_f32_tensor(vec![batch, d], &dy);
+
+        begin_batch();
+        let (_, cache) = port_hamiltonian_rk2_fwd_f32_gpu(
+            &gx,
+            &guj,
+            &gvj,
+            &glr,
+            &ghr,
+            &gal,
+            Some(&gbp),
+            Some(&guc),
+            batch,
+            d,
+            rs,
+            rd,
+            pm,
+            dt,
+            substeps,
+        );
+        let mut grads = PortHamiltonianGpuGrads::zeros(d, rs, rd, pm);
+        let (dx_g, du_g) = port_hamiltonian_rk2_bwd_f32_gpu(
+            &cache,
+            &guj,
+            &gvj,
+            &glr,
+            &ghr,
+            &gal,
+            Some(&gbp),
+            Some(&guc),
+            &gdy,
+            &mut grads,
+        );
+        let dx = dx_g.download_to_f32();
+        let du = du_g.unwrap().download_to_f32();
+        let duj = grads.d_u_j.download_to_f32();
+        let dvj = grads.d_v_j.download_to_f32();
+        let dlr = grads.d_l_r.download_to_f32();
+        let dhr = grads.d_h_raw.download_to_f32();
+        let dal = grads.d_alpha.download_to_f32();
+        let dbp = grads.d_b_port.download_to_f32();
+
+        let mut max_err = 0.0f32;
+        for idx in [0usize, 11, 35, batch * d - 1] {
+            let (mut p, mut m) = (x.clone(), x.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_ph(&p, &u_ctrl, &u_j, &v_j, &l_r, &h_raw, &alpha, &b_port)
+                - eval_ph(&m, &u_ctrl, &u_j, &v_j, &l_r, &h_raw, &alpha, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((dx[idx] - fd).abs());
+        }
+        for idx in [0usize, 5, batch * pm - 1] {
+            let (mut p, mut m) = (u_ctrl.clone(), u_ctrl.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_ph(&x, &p, &u_j, &v_j, &l_r, &h_raw, &alpha, &b_port)
+                - eval_ph(&x, &m, &u_j, &v_j, &l_r, &h_raw, &alpha, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((du[idx] - fd).abs());
+        }
+        for idx in [0usize, 13, d * rs - 1] {
+            let (mut p, mut m) = (u_j.clone(), u_j.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_ph(&x, &u_ctrl, &p, &v_j, &l_r, &h_raw, &alpha, &b_port)
+                - eval_ph(&x, &u_ctrl, &m, &v_j, &l_r, &h_raw, &alpha, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((duj[idx] - fd).abs());
+
+            let (mut vp, mut vm) = (v_j.clone(), v_j.clone());
+            vp[idx] += fd_eps;
+            vm[idx] -= fd_eps;
+            let fd_v = ((eval_ph(&x, &u_ctrl, &u_j, &vp, &l_r, &h_raw, &alpha, &b_port)
+                - eval_ph(&x, &u_ctrl, &u_j, &vm, &l_r, &h_raw, &alpha, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((dvj[idx] - fd_v).abs());
+        }
+        for idx in [0usize, 7, d * rd - 1] {
+            let (mut p, mut m) = (l_r.clone(), l_r.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_ph(&x, &u_ctrl, &u_j, &v_j, &p, &h_raw, &alpha, &b_port)
+                - eval_ph(&x, &u_ctrl, &u_j, &v_j, &m, &h_raw, &alpha, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((dlr[idx] - fd).abs());
+        }
+        for idx in [0usize, 6, d - 1] {
+            let (mut p, mut m) = (h_raw.clone(), h_raw.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_ph(&x, &u_ctrl, &u_j, &v_j, &l_r, &p, &alpha, &b_port)
+                - eval_ph(&x, &u_ctrl, &u_j, &v_j, &l_r, &m, &alpha, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((dhr[idx] - fd).abs());
+
+            let (mut ap, mut am) = (alpha.clone(), alpha.clone());
+            ap[idx] += fd_eps;
+            am[idx] -= fd_eps;
+            let fd_a = ((eval_ph(&x, &u_ctrl, &u_j, &v_j, &l_r, &h_raw, &ap, &b_port)
+                - eval_ph(&x, &u_ctrl, &u_j, &v_j, &l_r, &h_raw, &am, &b_port))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((dal[idx] - fd_a).abs());
+        }
+        for idx in [0usize, 9, d * pm - 1] {
+            let (mut p, mut m) = (b_port.clone(), b_port.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_ph(&x, &u_ctrl, &u_j, &v_j, &l_r, &h_raw, &alpha, &p)
+                - eval_ph(&x, &u_ctrl, &u_j, &v_j, &l_r, &h_raw, &alpha, &m))
+                / (2.0 * fd_eps as f64)) as f32;
+            max_err = max_err.max((dbp[idx] - fd).abs());
+        }
+        eprintln!("[Metal Train FD] port_hamiltonian_rk2_bwd_f32 max_err = {max_err:.3e}");
+        assert!(max_err < 1e-3, "port_hamiltonian_rk2_bwd_f32 FD err={max_err:.3e}");
+    }
+
+    #[test]
+    fn test_train_metal_adamw_zolotarev_muon_and_wy_nullspace() {
+        use klearu_accel::wy::CompactWy;
+        use klearu_accel::zolotarev::zolotarev_polar_factor;
+
+        let mut rng = TestPrng::new(0xAD44_2010);
+
+        // 1. Fused AdamW multi-step exact parity vs CPU
+        let n_p = 513usize;
+        let mut p_cpu: Vec<f32> = (0..n_p).map(|_| rng.next_sym()).collect();
+        let mut m_cpu = vec![0.0f32; n_p];
+        let mut v_cpu = vec![0.0f32; n_p];
+        let mut gp = upload_f32_tensor(vec![n_p], &p_cpu);
+        let mut gm = upload_f32_tensor(vec![n_p], &m_cpu);
+        let mut gv = upload_f32_tensor(vec![n_p], &v_cpu);
+        let (lr, b1, b2, eps, wd) = (1e-3f32, 0.9f32, 0.95f32, 1e-8f32, 0.05f32);
+        for step in 1..=5u64 {
+            let g: Vec<f32> = (0..n_p).map(|_| rng.next_sym() * 0.5).collect();
+            let gg = upload_f32_tensor(vec![n_p], &g);
+            adamw_fused_f32_gpu(&mut gp, &gg, &mut gm, &mut gv, lr, b1, b2, eps, wd, step);
+
+            let bc1 = 1.0 - b1.powi(step as i32);
+            let bc2 = 1.0 - b2.powi(step as i32);
+            let lr_t = lr * bc2.sqrt() / bc1;
+            let eps_hat = eps * bc2.sqrt();
+            let decay_mul = 1.0 - lr * wd;
+            for i in 0..n_p {
+                m_cpu[i] = b1 * m_cpu[i] + (1.0 - b1) * g[i];
+                v_cpu[i] = b2 * v_cpu[i] + (1.0 - b2) * g[i] * g[i];
+                p_cpu[i] = p_cpu[i] * decay_mul - lr_t * m_cpu[i] / (v_cpu[i].sqrt() + eps_hat);
+            }
+        }
+        let adam_err = max_abs_err(&gp.download_to_f32(), &p_cpu);
+        eprintln!("[Metal Train] adamw_fused_f32 5-step max_err = {adam_err:.3e}");
+        assert!(adam_err < 1e-5);
+
+        // 2. GPU Zolotarev-Muon Polar Orthogonalizer (tall AND wide matrices) vs exact CPU Zolotarev
+        for &(rows, cols) in &[(64usize, 32usize), (32usize, 64usize), (48usize, 48usize)] {
+            let g: Vec<f32> = (0..rows * cols).map(|_| rng.next_sym()).collect();
+            let want = zolotarev_polar_factor(&g, rows, cols, 4, 2);
+            let gg = upload_f32_tensor(vec![rows, cols], &g);
+            begin_batch();
+            let got = zolotarev_muon_polar_f32_gpu(&gg, rows, cols, 4, 2).download_to_f32();
+            let err = max_abs_err(&got, &want);
+
+            // Also verify exact orthogonality U^T U = I (tall) or U U^T = I (wide)!
+            let p = rows.min(cols);
+            let mut ortho_err = 0.0f32;
+            for i in 0..p {
+                for j in 0..p {
+                    let mut dot = 0.0f64;
+                    if rows >= cols {
+                        for r in 0..rows {
+                            dot += (got[r * cols + i] as f64) * (got[r * cols + j] as f64);
+                        }
+                    } else {
+                        for c in 0..cols {
+                            dot += (got[i * cols + c] as f64) * (got[j * cols + c] as f64);
+                        }
+                    }
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    ortho_err = ortho_err.max((dot - target).abs() as f32);
+                }
+            }
+            eprintln!(
+                "[Metal Train] zolotarev_muon_polar_f32({rows}x{cols}) cpu_err = {err:.3e}, ortho_err = {ortho_err:.3e}"
+            );
+            assert!(err < 1e-3 && ortho_err < 1e-3);
+        }
+
+        // 2b. Rank-deficient (rank=4, 384x64) and all-zero (64x64) matrices (transformer AdaLN shapes!)
+        {
+            let (rows, cols, rank) = (384usize, 64usize, 4usize);
+            let a_fac: Vec<f32> = (0..rows * rank).map(|_| rng.next_sym()).collect();
+            let b_fac: Vec<f32> = (0..rank * cols).map(|_| rng.next_sym()).collect();
+            let mut g_low = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let mut acc = 0.0f32;
+                    for k in 0..rank {
+                        acc += a_fac[r * rank + k] * b_fac[k * cols + c];
+                    }
+                    g_low[r * cols + c] = acc;
+                }
+            }
+            let gg = upload_f32_tensor(vec![rows, cols], &g_low);
+            begin_batch();
+            let got = zolotarev_muon_polar_f32_gpu(&gg, rows, cols, 2, 2).download_to_f32();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "rank-deficient Zolotarev polar factor produced non-finite values"
+            );
+            let max_abs = got.iter().copied().fold(0.0f32, |a, b| a.max(b.abs()));
+            assert!(
+                max_abs > 1e-3 && max_abs < 2.0,
+                "rank-deficient Zolotarev polar factor out of range: max_abs={max_abs}"
+            );
+
+            let zeros = vec![0.0f32; 64 * 64];
+            let gz = upload_f32_tensor(vec![64, 64], &zeros);
+            begin_batch();
+            let got_z = zolotarev_muon_polar_f32_gpu(&gz, 64, 64, 4, 2).download_to_f32();
+            assert!(got_z.iter().all(|&v| v == 0.0));
+        }
+
+        // 3. Compact WY Null-Space Continual-Learning Gradient Projection on GPU
+        let (rows_g, dim_g, k_wy) = (16usize, 48usize, 6usize);
+        let vecs: Vec<Vec<f32>> = (0..k_wy)
+            .map(|_| (0..dim_g).map(|_| rng.next_sym()).collect())
+            .collect();
+        let wy = CompactWy::from_householders(dim_g, &vecs);
+        let q_dense = wy.to_dense(); // [dim_g, dim_g], first k_wy columns Q_k span protected subspace
+
+        let grad_in: Vec<f32> = (0..rows_g * dim_g).map(|_| rng.next_sym()).collect();
+        let mut g_grad = upload_f32_tensor(vec![rows_g, dim_g], &grad_in);
+        let gy = upload_f32_tensor(vec![dim_g, k_wy], &wy.y);
+        let gt = upload_f32_tensor(vec![k_wy, k_wy], &wy.t);
+        begin_batch();
+        wy_nullspace_grad_proj_f32_gpu(&mut g_grad, &gy, &gt, rows_g, dim_g, k_wy);
+        let g_proj = g_grad.download_to_f32();
+
+        // Exact reference: P_null = I - Q_k Q_k^T -> row_proj = row - (row . Q_k) Q_k^T
+        let mut max_wy_err = 0.0f32;
+        let mut max_leak = 0.0f32;
+        for r in 0..rows_g {
+            let row = &grad_in[r * dim_g..(r + 1) * dim_g];
+            let prow = &g_proj[r * dim_g..(r + 1) * dim_g];
+            let mut dots = vec![0.0f64; k_wy];
+            for col in 0..k_wy {
+                let mut d_in = 0.0f64;
+                let mut d_out = 0.0f64;
+                for i in 0..dim_g {
+                    let q_ic = q_dense[i * dim_g + col] as f64;
+                    d_in += (row[i] as f64) * q_ic;
+                    d_out += (prow[i] as f64) * q_ic;
+                }
+                dots[col] = d_in;
+                max_leak = max_leak.max(d_out.abs() as f32);
+            }
+            for i in 0..dim_g {
+                let mut want_i = row[i] as f64;
+                for col in 0..k_wy {
+                    want_i -= dots[col] * (q_dense[i * dim_g + col] as f64);
+                }
+                max_wy_err = max_wy_err.max((prow[i] - want_i as f32).abs());
+            }
+        }
+        eprintln!(
+            "[Metal Train] wy_nullspace_grad_proj_f32 max_err = {max_wy_err:.3e}, subspace_leak = {max_leak:.3e}"
+        );
+        assert!(max_wy_err < 1e-4 && max_leak < 1e-4);
+    }
+
+    // ========================================================================
+    // Step 2: Live Metal Backward Tests for the Remaining 5 Kernels
+    // (Central Finite-Difference < 1e-3 + Exact klearu_accel CPU Parity)
+    // ========================================================================
+
+    #[test]
+    fn test_train_metal_flash_attn_bwd_f32_central_fd_and_parity() {
+        use klearu_accel::gpu::train::{flash_attn_bwd_ref, flash_attn_fwd_lse_ref};
+
+        let mut rng = TestPrng::new(0xFA2B_0001);
+        let fd_eps = 1e-3f32;
+
+        // Test both bidirectional (mode 0) and causal (mode 1) with GQA AND non-multiple-of-8 seq lengths!
+        for &(l_q, l_kv, n_qh, n_kvh, head_dim, mask_mode, causal_offset) in &[
+            (11usize, 13usize, 4usize, 4usize, 32usize, 0u32, 0usize),
+            (9, 12, 4, 2, 16, 1, 2),
+            (10, 10, 2, 2, 64, 0, 0),
+        ] {
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let q: Vec<f32> = (0..n_qh * l_q * head_dim).map(|_| rng.next_sym() * 0.8).collect();
+            let k: Vec<f32> = (0..n_kvh * l_kv * head_dim).map(|_| rng.next_sym() * 0.8).collect();
+            let v: Vec<f32> = (0..n_kvh * l_kv * head_dim).map(|_| rng.next_sym() * 0.8).collect();
+            let dout: Vec<f32> = (0..n_qh * l_q * head_dim).map(|_| rng.next_sym() * 0.8).collect();
+
+            // Exact CPU reference parity
+            let (o_ref, lse_ref) = flash_attn_fwd_lse_ref(
+                &q, &k, &v, l_q, l_kv, n_qh, n_kvh, head_dim, scale, mask_mode, causal_offset,
+            );
+            let mut dq_ref = vec![0.0f32; q.len()];
+            let mut dk_ref = vec![0.0f32; k.len()];
+            let mut dv_ref = vec![0.0f32; v.len()];
+            flash_attn_bwd_ref(
+                &q, &k, &v, &o_ref, &dout, Some(&lse_ref), &mut dq_ref, &mut dk_ref, &mut dv_ref,
+                l_q, l_kv, n_qh, n_kvh, head_dim, scale, mask_mode, causal_offset,
+            );
+
+            // Live Metal GPU forward + backward
+            let gq = upload_f32_tensor(vec![n_qh, l_q, head_dim], &q);
+            let gk = upload_f32_tensor(vec![n_kvh, l_kv, head_dim], &k);
+            let gv = upload_f32_tensor(vec![n_kvh, l_kv, head_dim], &v);
+            let gdo = upload_f32_tensor(vec![n_qh, l_q, head_dim], &dout);
+            begin_batch();
+            let (go, glse) = flash_attn_fwd_lse_f32_gpu(
+                &gq, &gk, &gv, l_q, l_kv, n_qh, n_kvh, head_dim, scale, mask_mode, causal_offset,
+            );
+            let (gdq, gdk, gdv) = flash_attn_bwd_f32_gpu(
+                &gq, &gk, &gv, &go, &gdo, &glse, l_q, l_kv, n_qh, n_kvh, head_dim, scale, mask_mode,
+                causal_offset,
+            );
+            let o_gpu = go.download_to_f32();
+            let lse_gpu = glse.download_to_f32();
+            let dq_gpu = gdq.download_to_f32();
+            let dk_gpu = gdk.download_to_f32();
+            let dv_gpu = gdv.download_to_f32();
+
+            let err_o = max_abs_err(&o_gpu, &o_ref);
+            let err_lse = max_abs_err(&lse_gpu, &lse_ref);
+            let err_dq = max_abs_err(&dq_gpu, &dq_ref);
+            let err_dk = max_abs_err(&dk_gpu, &dk_ref);
+            let err_dv = max_abs_err(&dv_gpu, &dv_ref);
+            let cpu_parity = err_o.max(err_lse).max(err_dq).max(err_dk).max(err_dv);
+
+            // Live Metal central finite-difference check on Q, K, V!
+            let eval_fa = |qv: &[f32], kv: &[f32], vv: &[f32]| -> f64 {
+                let (o_t, _) = flash_attn_fwd_lse_f32_gpu(
+                    &upload_f32_tensor(vec![n_qh, l_q, head_dim], qv),
+                    &upload_f32_tensor(vec![n_kvh, l_kv, head_dim], kv),
+                    &upload_f32_tensor(vec![n_kvh, l_kv, head_dim], vv),
+                    l_q, l_kv, n_qh, n_kvh, head_dim, scale, mask_mode, causal_offset,
+                );
+                o_t.download_to_f32()
+                    .iter()
+                    .zip(&dout)
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum()
+            };
+            let mut max_fd_err = 0.0f32;
+            for idx in [0usize, 17, q.len() / 2, q.len() - 1] {
+                let (mut p, mut m) = (q.clone(), q.clone());
+                p[idx] += fd_eps;
+                m[idx] -= fd_eps;
+                let fd = ((eval_fa(&p, &k, &v) - eval_fa(&m, &k, &v)) / (2.0 * fd_eps as f64)) as f32;
+                max_fd_err = max_fd_err.max((dq_gpu[idx] - fd).abs());
+            }
+            for idx in [0usize, 13, k.len() / 2, k.len() - 1] {
+                let (mut p, mut m) = (k.clone(), k.clone());
+                p[idx] += fd_eps;
+                m[idx] -= fd_eps;
+                let fd = ((eval_fa(&q, &p, &v) - eval_fa(&q, &m, &v)) / (2.0 * fd_eps as f64)) as f32;
+                max_fd_err = max_fd_err.max((dk_gpu[idx] - fd).abs());
+            }
+            for idx in [0usize, 11, v.len() / 2, v.len() - 1] {
+                let (mut p, mut m) = (v.clone(), v.clone());
+                p[idx] += fd_eps;
+                m[idx] -= fd_eps;
+                let fd = ((eval_fa(&q, &k, &p) - eval_fa(&q, &k, &m)) / (2.0 * fd_eps as f64)) as f32;
+                max_fd_err = max_fd_err.max((dv_gpu[idx] - fd).abs());
+            }
+            eprintln!(
+                "[Metal Train FD] flash_attn_bwd_f32(mode={mask_mode}, {n_qh}/{n_kvh}H, {l_q}x{l_kv}, D={head_dim}) cpu_parity={cpu_parity:.3e}, max_fd_err={max_fd_err:.3e}"
+            );
+            assert!(cpu_parity < 1e-4, "flash_attn_bwd CPU parity failed: {cpu_parity:.3e}");
+            assert!(max_fd_err < 1e-3, "flash_attn_bwd FD error too high: {max_fd_err:.3e}");
+        }
+    }
+
+    #[test]
+    fn test_train_metal_rope_2d_bwd_f32_central_fd_and_parity() {
+        use klearu_accel::gpu::train::{rope_2d_3d_bwd_ref, rope_2d_3d_fwd_ref};
+
+        let mut rng = TestPrng::new(0x209E_0002);
+        let fd_eps = 1e-3f32;
+        let (seq, n_heads, head_dim) = (10usize, 4usize, 16usize);
+        let x: Vec<f32> = (0..n_heads * seq * head_dim).map(|_| rng.next_sym()).collect();
+        let dy: Vec<f32> = (0..n_heads * seq * head_dim).map(|_| rng.next_sym()).collect();
+
+        // Packed cos_sin table matching klearu_accel::gpu::train
+        let mut cos_sin = vec![0.0f32; seq * head_dim];
+        let mut cos_sep = vec![0.0f32; seq * head_dim];
+        let mut sin_sep = vec![0.0f32; seq * head_dim];
+        for t in 0..seq {
+            for k in 0..(head_dim / 2) {
+                let theta = (t as f32 + 1.0) * (k as f32 + 0.5) * 0.37;
+                let (s, c) = theta.sin_cos();
+                cos_sin[t * head_dim + 2 * k] = c;
+                cos_sin[t * head_dim + 2 * k + 1] = s;
+                cos_sep[t * head_dim + 2 * k] = c;
+                cos_sep[t * head_dim + 2 * k + 1] = c;
+                sin_sep[t * head_dim + 2 * k] = s;
+                sin_sep[t * head_dim + 2 * k + 1] = s;
+            }
+        }
+        let gcs = upload_f32_tensor(vec![seq, head_dim], &cos_sin);
+        let gcos = upload_f32_tensor(vec![seq, head_dim], &cos_sep);
+        let gsin = upload_f32_tensor(vec![seq, head_dim], &sin_sep);
+        let gx = upload_f32_tensor(vec![n_heads, seq, head_dim], &x);
+        let gdy = upload_f32_tensor(vec![n_heads, seq, head_dim], &dy);
+
+        let mut max_parity = 0.0f32;
+        let mut max_fd_err = 0.0f32;
+
+        // Verify all 4 (head_major x split_half) modes against klearu_accel CPU refs + central FD
+        for flags in 0..4u32 {
+            let head_major = (flags & 1) != 0;
+            let split_half = ((flags >> 1) & 1) != 0;
+            let y_ref = rope_2d_3d_fwd_ref(&x, &cos_sin, seq, n_heads, head_dim, flags);
+            let mut dx_ref = vec![0.0f32; x.len()];
+            rope_2d_3d_bwd_ref(&dy, &cos_sin, &mut dx_ref, seq, n_heads, head_dim, flags);
+
+            let y_gpu = rope_2d_fwd_f32_gpu(&gx, &gcs, None, seq, n_heads, head_dim, head_major, split_half)
+                .download_to_f32();
+            let dx_gpu = rope_2d_bwd_f32_gpu(&gdy, &gcs, None, seq, n_heads, head_dim, head_major, split_half)
+                .download_to_f32();
+            max_parity = max_parity
+                .max(max_abs_err(&y_gpu, &y_ref))
+                .max(max_abs_err(&dx_gpu, &dx_ref));
+
+            // Also verify separate (cos, sin) Flux/FlowImageTransformer layout matches identically!
+            let dx_sep = rope_2d_bwd_f32_gpu(
+                &gdy, &gcos, Some(&gsin), seq, n_heads, head_dim, head_major, split_half,
+            )
+            .download_to_f32();
+            max_parity = max_parity.max(max_abs_err(&dx_sep, &dx_ref));
+
+            // Central FD on GPU forward
+            for idx in [0usize, 15, x.len() / 2, x.len() - 1] {
+                let (mut p, mut m) = (x.clone(), x.clone());
+                p[idx] += fd_eps;
+                m[idx] -= fd_eps;
+                let fp: f64 = rope_2d_fwd_f32_gpu(
+                    &upload_f32_tensor(vec![n_heads, seq, head_dim], &p),
+                    &gcos, Some(&gsin), seq, n_heads, head_dim, head_major, split_half,
+                )
+                .download_to_f32()
+                .iter()
+                .zip(&dy)
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+                let fm: f64 = rope_2d_fwd_f32_gpu(
+                    &upload_f32_tensor(vec![n_heads, seq, head_dim], &m),
+                    &gcos, Some(&gsin), seq, n_heads, head_dim, head_major, split_half,
+                )
+                .download_to_f32()
+                .iter()
+                .zip(&dy)
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+                let fd = ((fp - fm) / (2.0 * fd_eps as f64)) as f32;
+                max_fd_err = max_fd_err.max((dx_sep[idx] - fd).abs());
+            }
+        }
+        eprintln!(
+            "[Metal Train FD] rope_2d_bwd_f32 (4 layouts + sep cos/sin) cpu_parity={max_parity:.3e}, max_fd_err={max_fd_err:.3e}"
+        );
+        assert!(max_parity < 1e-5, "rope_2d_bwd CPU parity failed: {max_parity:.3e}");
+        assert!(max_fd_err < 1e-3, "rope_2d_bwd FD error too high: {max_fd_err:.3e}");
+    }
+
+    #[test]
+    fn test_train_metal_birkhoff_sinkhorn_ift_bwd_f32_central_fd_and_parity() {
+        use klearu_accel::birkhoff::{sinkhorn_birkhoff_backward, sinkhorn_birkhoff_forward, BirkhoffConfig};
+        use klearu_accel::gpu::train::birkhoff_sinkhorn_ift_bwd_ref;
+
+        let mut rng = TestPrng::new(0xB18F_0003);
+        let (batch, n) = (3usize, 10usize);
+        let tau = 0.7f32;
+        let fd_eps = 1e-3f32;
+
+        let scores: Vec<f32> = (0..batch * n * n).map(|_| rng.next_sym() * 1.2).collect();
+        let dp: Vec<f32> = (0..batch * n * n).map(|_| rng.next_sym()).collect();
+
+        // Live Metal Sinkhorn forward + O(1)-memory IFT backward
+        let gs = upload_f32_tensor(vec![batch, n, n], &scores);
+        let gdp = upload_f32_tensor(vec![batch, n, n], &dp);
+        begin_batch();
+        let (gp, _, _) = birkhoff_sinkhorn_log_f32_metal(&gs, batch, n, tau, 120);
+        let gds = birkhoff_sinkhorn_ift_bwd_f32_gpu(&gp, &gdp, batch, n, tau, 150, 1e-6);
+        let p_gpu = gp.download_to_f32();
+        let ds_gpu = gds.download_to_f32();
+
+        // 1. Exact parity vs klearu_accel::gpu::train::birkhoff_sinkhorn_ift_bwd_ref AND f64 Birkhoff IFT
+        let mut ds_ref_f32 = vec![0.0f32; batch * n * n];
+        birkhoff_sinkhorn_ift_bwd_ref(&p_gpu, &dp, &mut ds_ref_f32, batch, n, tau, 150, 1e-6);
+        let ref_err = max_abs_err(&ds_gpu, &ds_ref_f32);
+
+        let bcfg = BirkhoffConfig { tau: tau as f64, ..Default::default() };
+        let mut f64_err = 0.0f32;
+        for b in 0..batch {
+            let s64: Vec<f64> = scores[b * n * n..(b + 1) * n * n].iter().map(|&v| v as f64).collect();
+            let dp64: Vec<f64> = dp[b * n * n..(b + 1) * n * n].iter().map(|&v| v as f64).collect();
+            let fwd = sinkhorn_birkhoff_forward(&s64, n, &bcfg).unwrap();
+            let ds64 = sinkhorn_birkhoff_backward(&fwd, &dp64, &bcfg);
+            let ds64_f32: Vec<f32> = ds64.iter().map(|&v| v as f32).collect();
+            f64_err = f64_err.max(max_abs_err(&ds_gpu[b * n * n..(b + 1) * n * n], &ds64_f32));
+        }
+
+        // 2. Live Metal central finite-difference through birkhoff_sinkhorn_log_f32_metal!
+        let eval_birk = |sv: &[f32]| -> f64 {
+            let (p_t, _, _) = birkhoff_sinkhorn_log_f32_metal(
+                &upload_f32_tensor(vec![batch, n, n], sv),
+                batch, n, tau, 120,
+            );
+            p_t.download_to_f32()
+                .iter()
+                .zip(&dp)
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum()
+        };
+        let mut max_fd_err = 0.0f32;
+        for idx in [0usize, 7, 33, n * n + 14, 2 * n * n + 51, batch * n * n - 1] {
+            let (mut p, mut m) = (scores.clone(), scores.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_birk(&p) - eval_birk(&m)) / (2.0 * fd_eps as f64)) as f32;
+            max_fd_err = max_fd_err.max((ds_gpu[idx] - fd).abs());
+        }
+        eprintln!(
+            "[Metal Train FD] birkhoff_sinkhorn_ift_bwd_f32 cpu_ref_err={ref_err:.3e}, f64_ift_err={f64_err:.3e}, max_fd_err={max_fd_err:.3e}"
+        );
+        assert!(ref_err < 1e-4 && f64_err < 1e-4, "birkhoff IFT parity failed: ref={ref_err:.3e} f64={f64_err:.3e}");
+        assert!(max_fd_err < 1e-3, "birkhoff IFT FD error too high: {max_fd_err:.3e}");
+    }
+
+    #[test]
+    fn test_train_metal_fractional_soe_scan_bwd_f32_central_fd_and_parity() {
+        use klearu_accel::fractional_ssm::SoeKernel;
+        use klearu_accel::gpu::train::{fractional_soe_scan_bwd_ref, fractional_soe_scan_fwd_ref};
+
+        let soe = SoeKernel::build(0.55, 0.1, 100.0, 12).unwrap();
+        let m_poles = soe.num_poles();
+        let dt = 0.1f64;
+        let exp_s_dt: Vec<f32> = soe.nodes.iter().map(|&s| (-s * dt).exp() as f32).collect();
+        let weights: Vec<f32> = soe.weights.iter().map(|&w| w as f32).collect();
+
+        let mut rng = TestPrng::new(0x50EB_0004);
+        let (batch, seq, d) = (3usize, 10usize, 8usize);
+        let fd_eps = 1e-3f32;
+
+        let x_drive: Vec<f32> = (0..batch * seq * d).map(|_| rng.next_sym()).collect();
+        let h_init: Vec<f32> = (0..batch * d * m_poles).map(|_| rng.next_sym() * 0.5).collect();
+        let dy: Vec<f32> = (0..batch * seq * d).map(|_| rng.next_sym()).collect();
+        let dh_final: Vec<f32> = (0..batch * d * m_poles).map(|_| rng.next_sym() * 0.5).collect();
+
+        // CPU reference
+        let mut y_ref = vec![0.0f32; x_drive.len()];
+        let mut hf_ref = vec![0.0f32; h_init.len()];
+        fractional_soe_scan_fwd_ref(
+            &x_drive, &exp_s_dt, &weights, Some(&h_init), &mut y_ref, Some(&mut hf_ref),
+            batch, seq, d, m_poles,
+        );
+        let mut dx_ref = vec![0.0f32; x_drive.len()];
+        let mut dhi_ref = vec![0.0f32; h_init.len()];
+        let mut dw_ref = vec![0.0f32; m_poles];
+        fractional_soe_scan_bwd_ref(
+            &dy, Some(&dh_final), Some(&x_drive), Some(&h_init), &exp_s_dt, &weights,
+            &mut dx_ref, Some(&mut dhi_ref), Some(&mut dw_ref), batch, seq, d, m_poles,
+        );
+
+        // Live Metal GPU forward & reverse-time adjoint backward
+        let gx = upload_f32_tensor(vec![batch, seq, d], &x_drive);
+        let ghi = upload_f32_tensor(vec![batch, d, m_poles], &h_init);
+        let gdec = upload_f32_tensor(vec![m_poles], &exp_s_dt);
+        let gw = upload_f32_tensor(vec![m_poles], &weights);
+        let gdy = upload_f32_tensor(vec![batch, seq, d], &dy);
+        let gdhf = upload_f32_tensor(vec![batch, d, m_poles], &dh_final);
+
+        begin_batch();
+        let (gy, ghf) = fractional_soe_scan_fwd_f32_gpu(
+            &gx, &gdec, &gw, Some(&ghi), batch, seq, d, m_poles,
+        );
+        let (gdx, gdhi, gdw_opt) = fractional_soe_scan_bwd_f32_gpu(
+            &gdy, Some(&gdhf), Some(&gx), Some(&ghi), &gdec, &gw, batch, seq, d, m_poles,
+        );
+        let y_gpu = gy.download_to_f32();
+        let hf_gpu = ghf.download_to_f32();
+        let dx_gpu = gdx.download_to_f32();
+        let dhi_gpu = gdhi.download_to_f32();
+        let dw_gpu = gdw_opt.unwrap().download_to_f32();
+
+        let cpu_parity = max_abs_err(&y_gpu, &y_ref)
+            .max(max_abs_err(&hf_gpu, &hf_ref))
+            .max(max_abs_err(&dx_gpu, &dx_ref))
+            .max(max_abs_err(&dhi_gpu, &dhi_ref))
+            .max(max_abs_err(&dw_gpu, &dw_ref));
+
+        // Central finite-difference through live Metal GPU forward scan (x_drive, h_init, weights)
+        let eval_soe = |xv: &[f32], hiv: &[f32], wv: &[f32]| -> f64 {
+            let (yt, hft) = fractional_soe_scan_fwd_f32_gpu(
+                &upload_f32_tensor(vec![batch, seq, d], xv),
+                &gdec,
+                &upload_f32_tensor(vec![m_poles], wv),
+                Some(&upload_f32_tensor(vec![batch, d, m_poles], hiv)),
+                batch, seq, d, m_poles,
+            );
+            let l1: f64 = yt.download_to_f32().iter().zip(&dy).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let l2: f64 = hft.download_to_f32().iter().zip(&dh_final).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            l1 + l2
+        };
+        let mut max_fd_err = 0.0f32;
+        for idx in [0usize, 13, x_drive.len() / 2, x_drive.len() - 1] {
+            let (mut p, mut m) = (x_drive.clone(), x_drive.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_soe(&p, &h_init, &weights) - eval_soe(&m, &h_init, &weights)) / (2.0 * fd_eps as f64)) as f32;
+            max_fd_err = max_fd_err.max((dx_gpu[idx] - fd).abs());
+        }
+        for idx in [0usize, 19, h_init.len() / 2, h_init.len() - 1] {
+            let (mut p, mut m) = (h_init.clone(), h_init.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_soe(&x_drive, &p, &weights) - eval_soe(&x_drive, &m, &weights)) / (2.0 * fd_eps as f64)) as f32;
+            max_fd_err = max_fd_err.max((dhi_gpu[idx] - fd).abs());
+        }
+        for idx in [0usize, m_poles / 2, m_poles - 1] {
+            let (mut p, mut m) = (weights.clone(), weights.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_soe(&x_drive, &h_init, &p) - eval_soe(&x_drive, &h_init, &m)) / (2.0 * fd_eps as f64)) as f32;
+            max_fd_err = max_fd_err.max((dw_gpu[idx] - fd).abs());
+        }
+        eprintln!(
+            "[Metal Train FD] fractional_soe_scan_bwd_f32 cpu_parity={cpu_parity:.3e}, max_fd_err={max_fd_err:.3e}"
+        );
+        assert!(cpu_parity < 1e-4, "fractional_soe_scan_bwd CPU parity failed: {cpu_parity:.3e}");
+        assert!(max_fd_err < 1e-3, "fractional_soe_scan_bwd FD error too high: {max_fd_err:.3e}");
+    }
+
+    #[test]
+    fn test_train_metal_sigreg_etf_epps_pulley_bwd_f32_central_fd_and_parity() {
+        use klearu_accel::gpu::train::sigreg_etf_fwht_bwd_ref;
+
+        let mut rng = TestPrng::new(0x5167_0005);
+        let (batch, d, num_bases) = (12usize, 16usize, 4usize);
+        let fd_eps = 1e-3f32;
+        let grad_scale = 1.0f32 / ((num_bases * d) as f32);
+
+        let x: Vec<f32> = (0..batch * d).map(|_| rng.next_sym() * 1.3).collect();
+        let masks = etf_sign_masks_u32(d, num_bases);
+        let t_nodes = [0.35f32, 0.95, 1.65, 2.45];
+        let w_nodes = [0.30f32, 0.35, 0.22, 0.13];
+
+        // Exact CPU reference from klearu_accel
+        let mut loss_ref = vec![0.0f32; num_bases * d];
+        let mut dx_ref = vec![0.0f32; batch * d];
+        sigreg_etf_fwht_bwd_ref(
+            &x, Some(&masks), &t_nodes, &w_nodes, &mut loss_ref, &mut dx_ref,
+            batch, d, num_bases, grad_scale,
+        );
+
+        // Live Metal GPU fused Kerdock ETF FWHT + Epps-Pulley backward
+        let gx = upload_f32_tensor(vec![batch, d], &x);
+        let gmasks = upload_u32_buffer(&masks);
+        let gt = upload_f32_tensor(vec![t_nodes.len()], &t_nodes);
+        let gw = upload_f32_tensor(vec![w_nodes.len()], &w_nodes);
+
+        begin_batch();
+        let (gloss, gdx) = sigreg_etf_epps_pulley_bwd_f32_gpu(
+            &gx, Some(&gmasks), &gt, &gw, batch, d, num_bases, t_nodes.len(), grad_scale,
+        );
+        let loss_gpu = gloss.download_to_f32();
+        let dx_gpu = gdx.download_to_f32();
+
+        let cpu_parity = max_abs_err(&loss_gpu, &loss_ref).max(max_abs_err(&dx_gpu, &dx_ref));
+
+        // Central finite-difference on scaled mean loss = grad_scale * sum(slice_losses)
+        let eval_sigreg = |xv: &[f32]| -> f64 {
+            let (lt, _) = sigreg_etf_epps_pulley_bwd_f32_gpu(
+                &upload_f32_tensor(vec![batch, d], xv),
+                Some(&gmasks), &gt, &gw, batch, d, num_bases, t_nodes.len(), grad_scale,
+            );
+            (grad_scale as f64) * lt.download_to_f32().iter().map(|&v| v as f64).sum::<f64>()
+        };
+        let mut max_fd_err = 0.0f32;
+        for idx in [0usize, 5, 19, 73, 140, batch * d - 1] {
+            let (mut p, mut m) = (x.clone(), x.clone());
+            p[idx] += fd_eps;
+            m[idx] -= fd_eps;
+            let fd = ((eval_sigreg(&p) - eval_sigreg(&m)) / (2.0 * fd_eps as f64)) as f32;
+            max_fd_err = max_fd_err.max((dx_gpu[idx] - fd).abs());
+        }
+        eprintln!(
+            "[Metal Train FD] sigreg_etf_epps_pulley_bwd_f32 cpu_parity={cpu_parity:.3e}, max_fd_err={max_fd_err:.3e}"
+        );
+        assert!(cpu_parity < 1e-4, "sigreg_etf_epps_pulley_bwd CPU parity failed: {cpu_parity:.3e}");
+        assert!(max_fd_err < 1e-3, "sigreg_etf_epps_pulley_bwd FD error too high: {max_fd_err:.3e}");
     }
 }

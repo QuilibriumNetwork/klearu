@@ -546,5 +546,131 @@ pub fn unpatchify(x: &Vol, p: usize) -> Vol {
     out
 }
 
+// ---------------------------------------------------------------------------
+// High-level WanVae RGB8 / directory convenience helpers
+// ---------------------------------------------------------------------------
+
+impl WanVae {
+    /// Load a `WanVae` from a Diffusers `vae/` directory holding `config.json`
+    /// and `.safetensors` weights in one call.
+    pub fn load_from_dir(vae_dir: &std::path::Path) -> crate::Result<Self> {
+        let cfg_path = vae_dir.join("config.json");
+        let cfg_text = std::fs::read_to_string(&cfg_path).map_err(|e| {
+            crate::DiffusionError::Layout(format!("read {}: {e}", cfg_path.display()))
+        })?;
+        let cfg = WanVaeConfig::from_json(&cfg_text)?;
+        let comp = crate::weight::ComponentTensors::open_dir(vae_dir)?;
+        Self::load(cfg, &comp)
+    }
+
+    /// Extract the posterior mean `[z_dim, T, H, W]` from the `[2 * z_dim, T, H, W]`
+    /// moments volume returned by [`Self::encode`] / [`Self::encode_rgb_frames_u8`].
+    pub fn posterior_mean(&self, moments: &Vol) -> crate::Result<Vol> {
+        let z_dim = self.cfg.z_dim;
+        if moments.c == z_dim {
+            return Ok(moments.clone());
+        }
+        if moments.c != 2 * z_dim {
+            return Err(crate::DiffusionError::ShapeMismatch {
+                expected: format!("{} or {} channels", z_dim, 2 * z_dim),
+                got: format!("{}", moments.c),
+            });
+        }
+        let plane = moments.plane();
+        let data = moments.data[..z_dim * plane].to_vec();
+        Ok(Vol::new(data, z_dim, moments.t, moments.h, moments.w))
+    }
+
+    /// Convert interleaved RGB8 frames (`[0..255]`, each `width * height * 3`
+    /// bytes) into a normalized `[-1, 1]` `[3, T, H, W]` [`Vol`] and encode via
+    /// [`Self::encode`], returning the `[2 * z_dim, T', H', W']` posterior
+    /// moments (mean + log-variance).
+    pub fn encode_rgb_frames_u8(
+        &self,
+        frames: &[&[u8]],
+        width: usize,
+        height: usize,
+    ) -> crate::Result<Vol> {
+        if frames.is_empty() {
+            return Err(crate::DiffusionError::Unsupported(
+                "encode_rgb_frames_u8: frames must not be empty".into(),
+            ));
+        }
+        if width == 0 || height == 0 {
+            return Err(crate::DiffusionError::Unsupported(
+                "encode_rgb_frames_u8: width and height must be positive".into(),
+            ));
+        }
+        let sc = self.cfg.spatial_compression();
+        if !height.is_multiple_of(sc) || !width.is_multiple_of(sc) {
+            return Err(crate::DiffusionError::ShapeMismatch {
+                expected: format!("width and height divisible by spatial compression {sc}"),
+                got: format!("{width}x{height}"),
+            });
+        }
+        let expected_bytes = width * height * 3;
+        for (fi, frame) in frames.iter().enumerate() {
+            if frame.len() != expected_bytes {
+                return Err(crate::DiffusionError::ShapeMismatch {
+                    expected: format!("{expected_bytes} RGB8 bytes for frame {fi} ({width}x{height}x3)"),
+                    got: format!("{}", frame.len()),
+                });
+            }
+        }
+
+        let t = frames.len();
+        let mut vol = Vol::zeros(3, t, height, width);
+        for (fi, frame) in frames.iter().enumerate() {
+            for y in 0..height {
+                for x in 0..width {
+                    let src = (y * width + x) * 3;
+                    for c in 0..3 {
+                        let idx = vol.idx(c, fi, y, x);
+                        vol.data[idx] = (frame[src + c] as f32) / 127.5 - 1.0;
+                    }
+                }
+            }
+        }
+        Ok(self.encode(&vol))
+    }
+
+    /// Decode a `[z_dim, T', H', W']` latent via [`Self::decode`] and convert
+    /// the resulting `[-1, 1]` `[3, T, H, W]` volume into interleaved RGB8
+    /// `(width, height, rgb)` frames.
+    pub fn decode_to_rgb_frames_u8(
+        &self,
+        latent: &Vol,
+    ) -> crate::Result<Vec<(usize, usize, Vec<u8>)>> {
+        if latent.t == 0 || latent.h == 0 || latent.w == 0 {
+            return Err(crate::DiffusionError::Unsupported(
+                "decode_to_rgb_frames_u8: latent spatial/temporal dims must be positive".into(),
+            ));
+        }
+        if latent.c != self.cfg.z_dim {
+            return Err(crate::DiffusionError::ShapeMismatch {
+                expected: format!("{} latent channels", self.cfg.z_dim),
+                got: format!("{}", latent.c),
+            });
+        }
+        let decoded = self.decode(latent);
+        let (t, h, w) = (decoded.t, decoded.h, decoded.w);
+        let mut frames = Vec::with_capacity(t);
+        for fi in 0..t {
+            let mut rgb = vec![0u8; h * w * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let dst = (y * w + x) * 3;
+                    for c in 0..3 {
+                        let v = decoded.at(c, fi, y, x).clamp(-1.0, 1.0);
+                        rgb[dst + c] = ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            frames.push((w, h, rgb));
+        }
+        Ok(frames)
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -167,6 +167,19 @@ fn collect_model_tensors(
                 push(out, prefix, format!("blk.{i}.symp.{l}.w_t"), vec![sb.hidden_dim, half_d], &sb.w_t);
                 push(out, prefix, format!("blk.{i}.symp.{l}.b_t"), vec![sb.hidden_dim], &sb.b_t);
             }
+        } else if let Some(ref ph) = blk.ph_mlp {
+            for (k, pb) in ph.blocks.iter().enumerate() {
+                let dm = pb.config.d_model;
+                let rs = pb.config.skew_rank;
+                let rd = pb.config.diss_rank;
+                let pm = pb.config.port_dim;
+                push(out, prefix, format!("blocks.{i}.ph.{k}.u_j"), vec![dm, rs], &pb.u_j);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.v_j"), vec![dm, rs], &pb.v_j);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.l_r"), vec![dm, rd], &pb.l_r);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.h_raw"), vec![dm], &pb.h_raw);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.alpha"), vec![dm], &pb.alpha);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.b_port"), vec![dm, pm], &pb.b_port);
+            }
         } else {
             push_lin(out, prefix, &format!("blk.{i}.mlp_gu"), &blk.mlp_gu);
             push_lin(out, prefix, &format!("blk.{i}.mlp_down"), &blk.mlp_down);
@@ -249,6 +262,15 @@ fn load_model_tensors(
                 sb.w_t = read(&format!("blk.{i}.symp.{l}.w_t"), sb.w_t.len())?;
                 sb.b_t = read(&format!("blk.{i}.symp.{l}.b_t"), sb.b_t.len())?;
             }
+        } else if let Some(ref mut ph) = blk.ph_mlp {
+            for (k, pb) in ph.blocks.iter_mut().enumerate() {
+                pb.u_j = read(&format!("blocks.{i}.ph.{k}.u_j"), pb.u_j.len())?;
+                pb.v_j = read(&format!("blocks.{i}.ph.{k}.v_j"), pb.v_j.len())?;
+                pb.l_r = read(&format!("blocks.{i}.ph.{k}.l_r"), pb.l_r.len())?;
+                pb.h_raw = read(&format!("blocks.{i}.ph.{k}.h_raw"), pb.h_raw.len())?;
+                pb.alpha = read(&format!("blocks.{i}.ph.{k}.alpha"), pb.alpha.len())?;
+                pb.b_port = read(&format!("blocks.{i}.ph.{k}.b_port"), pb.b_port.len())?;
+            }
         } else {
             load_lin(&format!("blk.{i}.mlp_gu"), &mut blk.mlp_gu)?;
             load_lin(&format!("blk.{i}.mlp_down"), &mut blk.mlp_down)?;
@@ -322,6 +344,15 @@ fn collect_grad_tensors(
                 push(out, prefix, format!("blk.{i}.symp.{l}.w_t"), &sb.dw_t);
                 push(out, prefix, format!("blk.{i}.symp.{l}.b_t"), &sb.db_t);
             }
+        } else if let Some(ref ph) = blk.ph_mlp {
+            for (k, pb) in ph.iter().enumerate() {
+                push(out, prefix, format!("blocks.{i}.ph.{k}.u_j"), &pb.d_u_j);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.v_j"), &pb.d_v_j);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.l_r"), &pb.d_l_r);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.h_raw"), &pb.d_h_raw);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.alpha"), &pb.d_alpha);
+                push(out, prefix, format!("blocks.{i}.ph.{k}.b_port"), &pb.d_b);
+            }
         } else {
             push_lin(out, prefix, &format!("blk.{i}.mlp_gu"), &blk.mlp_gu);
             push_lin(out, prefix, &format!("blk.{i}.mlp_down"), &blk.mlp_down);
@@ -384,6 +415,15 @@ fn load_grad_tensors(st: &SafeTensors<'_>, prefix: &str, g: &mut FlowGradients) 
                 sb.db_v = read(&format!("blk.{i}.symp.{l}.b_v"), sb.db_v.len())?;
                 sb.dw_t = read(&format!("blk.{i}.symp.{l}.w_t"), sb.dw_t.len())?;
                 sb.db_t = read(&format!("blk.{i}.symp.{l}.b_t"), sb.db_t.len())?;
+            }
+        } else if let Some(ref mut ph) = blk.ph_mlp {
+            for (k, pb) in ph.iter_mut().enumerate() {
+                pb.d_u_j = read(&format!("blocks.{i}.ph.{k}.u_j"), pb.d_u_j.len())?;
+                pb.d_v_j = read(&format!("blocks.{i}.ph.{k}.v_j"), pb.d_v_j.len())?;
+                pb.d_l_r = read(&format!("blocks.{i}.ph.{k}.l_r"), pb.d_l_r.len())?;
+                pb.d_h_raw = read(&format!("blocks.{i}.ph.{k}.h_raw"), pb.d_h_raw.len())?;
+                pb.d_alpha = read(&format!("blocks.{i}.ph.{k}.alpha"), pb.d_alpha.len())?;
+                pb.d_b = read(&format!("blocks.{i}.ph.{k}.b_port"), pb.d_b.len())?;
             }
         } else {
             load_lin(&format!("blk.{i}.mlp_gu"), &mut blk.mlp_gu)?;

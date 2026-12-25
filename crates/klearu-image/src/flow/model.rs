@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use crate::error::{ImageGenError, Result};
 use crate::exotic_arch::{NonAbelianCayleyRotor, SymplecticStack};
 pub use crate::model::ExoticMlpType;
+use crate::port_hamiltonian::{PortHamiltonianConfig, PortHamiltonianStack};
 use klearu_accel::etf::ZeroWeightEtfMlp;
 use klearu_accel::ldr::LdrOperator;
 use klearu_accel::wy::CompactWy;
@@ -171,6 +172,29 @@ impl FlowConfig {
                 if num_layers == 0 || !dt.is_finite() || dt == 0.0 {
                     return Err(ImageGenError::Config(format!(
                         "Symplectic MLP requires num_layers >= 1 and finite non-zero dt, got num_layers={num_layers}, dt={dt}"
+                    )));
+                }
+            }
+            ExoticMlpType::PortHamiltonian {
+                num_layers,
+                skew_rank,
+                diss_rank,
+                dt,
+            } => {
+                if num_layers == 0 {
+                    return Err(ImageGenError::Config(
+                        "PortHamiltonian MLP requires num_layers >= 1".into(),
+                    ));
+                }
+                if !dt.is_finite() || dt <= 0.0 {
+                    return Err(ImageGenError::Config(format!(
+                        "PortHamiltonian MLP requires finite dt > 0, got {dt}"
+                    )));
+                }
+                if skew_rank > self.hidden_size || diss_rank > self.hidden_size {
+                    return Err(ImageGenError::Config(format!(
+                        "PortHamiltonian MLP requires skew_rank ({skew_rank}) and diss_rank ({diss_rank}) <= hidden_size ({})",
+                        self.hidden_size
                     )));
                 }
             }
@@ -424,7 +448,7 @@ impl FlowRmsNorm {
 ///   - Optional Compact WY preconditioner + Fused QKV (`[3*d, d]`) + per-head QK-Norm +
 ///     2D RoPE + bidirectional (dense or tropical-pruned) SDPA + `o_proj` (dense or LDR FFT)
 ///     + optional non-Abelian `SO(d)` Cayley rotor
-///   - MLP: Fused SwiGLU (`mlp_gu` + `mlp_down`), `ZeroWeightEtfMlp`, or `SymplecticStack`
+///   - MLP: Fused SwiGLU (`mlp_gu` + `mlp_down`), `ZeroWeightEtfMlp`, `SymplecticStack`, or `PortHamiltonianStack`
 #[derive(Clone)]
 pub struct FlowBlock {
     /// Per-block AdaLN-Single offset `[6 * d]`: `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp)`.
@@ -436,10 +460,11 @@ pub struct FlowBlock {
     pub o_proj_ldr: Option<LdrOperator>,
     pub cayley_rotor: Option<NonAbelianCayleyRotor>,
     pub attn_wy: Option<CompactWy>,
-    pub mlp_gu: FlowLinear,   // [2*m, d], no bias (empty when etf_mlp/symplectic is Some)
-    pub mlp_down: FlowLinear, // [d, m], no bias (empty when etf_mlp/symplectic is Some)
+    pub mlp_gu: FlowLinear,   // [2*m, d], no bias (empty when etf_mlp/symplectic/ph_mlp is Some)
+    pub mlp_down: FlowLinear, // [d, m], no bias (empty when etf_mlp/symplectic/ph_mlp is Some)
     pub etf_mlp: Option<ZeroWeightEtfMlp>,
     pub symplectic: Option<SymplecticStack>,
+    pub ph_mlp: Option<PortHamiltonianStack>,
 }
 
 impl FlowBlock {
@@ -470,10 +495,11 @@ impl FlowBlock {
         } else {
             None
         };
-        let (mlp_gu, mlp_down, etf_mlp, symplectic) = match cfg.mlp_type {
+        let (mlp_gu, mlp_down, etf_mlp, symplectic, ph_mlp) = match cfg.mlp_type {
             ExoticMlpType::SwiGlu => (
                 FlowLinear::new(d, 2 * m, false),
                 FlowLinear::new(m, d, false),
+                None,
                 None,
                 None,
             ),
@@ -481,6 +507,7 @@ impl FlowBlock {
                 FlowLinear::new(0, 0, false),
                 FlowLinear::new(0, 0, false),
                 Some(ZeroWeightEtfMlp::new(d, num_bases, top_k)),
+                None,
                 None,
             ),
             ExoticMlpType::Symplectic { num_layers, dt } => (
@@ -494,7 +521,36 @@ impl FlowBlock {
                     dt,
                     seed.wrapping_add(0x57B9_1EC7_A123_4567),
                 )),
+                None,
             ),
+            ExoticMlpType::PortHamiltonian {
+                num_layers,
+                skew_rank,
+                diss_rank,
+                dt,
+            } => {
+                let ph_cfg = PortHamiltonianConfig {
+                    d_model: d,
+                    skew_rank,
+                    diss_rank,
+                    port_dim: 0,
+                    dt,
+                    substeps: 2,
+                };
+                let stack = PortHamiltonianStack::new(
+                    num_layers,
+                    ph_cfg,
+                    seed.wrapping_add(0x9077_4A11_1041_A123),
+                )
+                .expect("validated PortHamiltonianConfig in FlowBlock::new_with_seed");
+                (
+                    FlowLinear::new(0, 0, false),
+                    FlowLinear::new(0, 0, false),
+                    None,
+                    None,
+                    Some(stack),
+                )
+            }
         };
         Self {
             adaln_bias: vec![0.0; 6 * d],
@@ -509,6 +565,7 @@ impl FlowBlock {
             mlp_down,
             etf_mlp,
             symplectic,
+            ph_mlp,
         }
     }
 
@@ -528,6 +585,8 @@ impl FlowBlock {
                 .iter()
                 .map(|sb| sb.w_v.len() + sb.b_v.len() + sb.w_t.len() + sb.b_t.len())
                 .sum()
+        } else if let Some(ref ph) = self.ph_mlp {
+            ph.param_count()
         } else {
             self.mlp_gu.param_count() + self.mlp_down.param_count()
         };
@@ -694,6 +753,15 @@ impl FlowImageTransformer {
                     let dt = symp.blocks[0].dt;
                     let sseed = seed.wrapping_add((bi as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
                     *symp = SymplecticStack::new(nl, d, hd, dt, sseed);
+                }
+            }
+            if let Some(ref mut ph) = blk.ph_mlp {
+                if !ph.blocks.is_empty() {
+                    let nl = ph.blocks.len();
+                    let ph_cfg = ph.blocks[0].config.clone();
+                    let pseed = seed.wrapping_add((bi as u64 + 1).wrapping_mul(0x9077_4A11_1041_A123));
+                    *ph = PortHamiltonianStack::new(nl, ph_cfg, pseed)
+                        .expect("validated PortHamiltonianConfig in init_weights");
                 }
             }
         }

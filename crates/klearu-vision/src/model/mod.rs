@@ -11,6 +11,7 @@ pub mod eva02;
 pub mod convnext;
 pub mod swin;
 pub mod hiera;
+pub mod jepa;
 
 use crate::config::DaViTConfig;
 use davit_stage::DaViTStage;

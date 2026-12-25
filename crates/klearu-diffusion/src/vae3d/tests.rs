@@ -1542,7 +1542,6 @@ fn gpu_conv_matches_cpu_at_small_spatial_sizes() {
 #[cfg(feature = "metal")]
 #[test]
 fn gpu_pad_end_conv_matches_cpu() {
-    use crate::metal_backend::GpuTensor;
     use crate::vae3d::gpu::GpuCausalConv3d;
 
     let (in_c, out_c, h, w) = (3usize, 5usize, 8usize, 10usize);
@@ -1644,7 +1643,7 @@ fn real_encoder_conv_matches_cpu() {
 #[test]
 #[ignore]
 fn bisect_gpu_encoder_stages() {
-    use super::gpu::{upload_vol, GpuCausalConv3d, GpuFeatCache, GpuResidualDownBlock, GpuSlot};
+    use super::gpu::{upload_vol, GpuCausalConv3d, GpuFeatCache, GpuResidualDownBlock};
     use crate::weight::loader::ComponentTensors;
 
     let Ok(dir) = std::env::var("KLEARU_WAN_VAE") else {
@@ -1772,7 +1771,7 @@ fn bisect_gpu_encoder_stages() {
     }
 
     // Mid block, then the norm/silu/conv_out tail — the rest of the encoder.
-    let mut cm = e.mid_block.forward(&cy, Some(&mut ccache));
+    let cm = e.mid_block.forward(&cy, Some(&mut ccache));
     let genc = super::gpu::GpuEncoder3d::from_cpu(e, &vae.quant_conv);
     let mut gm = genc.mid_block.resnets[0].forward_slot(&gy, gt, gh, gw, &mut gcache).0;
     for (attn, resnet) in genc.mid_block.attentions.iter().zip(&genc.mid_block.resnets[1..]) {
@@ -1885,7 +1884,6 @@ fn gpu_encoder_matches_cpu_multi_chunk() {
 #[ignore]
 fn gpu_encoder_matches_cpu() {
     use super::gpu::GpuEncoder3d;
-    use crate::metal_backend::GpuTensor;
     use crate::weight::loader::ComponentTensors;
 
     let Ok(dir) = std::env::var("KLEARU_WAN_VAE") else {
@@ -3354,4 +3352,93 @@ fn qwen_image_vae_gpu_cost_by_resolution() {
 fn gpu_image_vae_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<super::gpu::GpuImageVae>();
+}
+
+#[test]
+fn wan_vae_rgb_frames_u8_roundtrip_and_load_from_dir() {
+    let cfg = tiny_cfg();
+    let vae = WanVae::new(cfg.clone());
+
+    // 5 pixel frames of 32x32 RGB8 -> 1 + ceil(4/4) = 2 latent frames, 32/16 = 2x2 spatial.
+    let (w, h) = (32usize, 32usize);
+    let frames_owned: Vec<Vec<u8>> = (0..5)
+        .map(|f| {
+            (0..w * h * 3)
+                .map(|i| ((i * 7 + f * 31) % 256) as u8)
+                .collect()
+        })
+        .collect();
+    let frame_refs: Vec<&[u8]> = frames_owned.iter().map(|f| f.as_slice()).collect();
+
+    let moments = vae.encode_rgb_frames_u8(&frame_refs, w, h).expect("encode_rgb_frames_u8");
+    assert_eq!(
+        (moments.c, moments.t, moments.h, moments.w),
+        (cfg.z_dim * 2, 2, 2, 2)
+    );
+    assert!(moments.data.iter().all(|v| v.is_finite()));
+
+    let mean = vae.posterior_mean(&moments).expect("posterior_mean");
+    assert_eq!((mean.c, mean.t, mean.h, mean.w), (cfg.z_dim, 2, 2, 2));
+
+    let decoded = vae.decode_to_rgb_frames_u8(&mean).expect("decode_to_rgb_frames_u8");
+    assert_eq!(decoded.len(), 5, "2 latent frames decode to 1 + 4 = 5 pixel frames");
+    for (fw, fh, rgb) in &decoded {
+        assert_eq!((*fw, *fh), (w, h));
+        assert_eq!(rgb.len(), w * h * 3);
+    }
+
+    // Validation checks.
+    assert!(vae.encode_rgb_frames_u8(&[], w, h).is_err());
+    assert!(vae.encode_rgb_frames_u8(&[&[0u8; 10]], w, h).is_err());
+    assert!(vae.decode_to_rgb_frames_u8(&moments).is_err(), "2*z_dim should be rejected");
+
+    // Verify load_from_dir loads config.json + safetensors weights in one call.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "klearu_wan_vae_load_dir_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_json = r#"{
+        "base_dim": 4, "decoder_base_dim": 4, "z_dim": 4,
+        "dim_mult": [1, 2, 4, 4], "num_res_blocks": 1,
+        "attn_scales": [], "temperal_downsample": [false, true, true],
+        "in_channels": 12, "out_channels": 12, "patch_size": 2,
+        "is_residual": true
+    }"#;
+    std::fs::write(tmp_dir.join("config.json"), cfg_json).unwrap();
+
+    let specs = vae.tensor_specs();
+    let owned_bufs: Vec<(String, Vec<u8>, usize)> = specs
+        .iter()
+        .map(|(name, n)| {
+            let bytes: Vec<u8> = (0..*n)
+                .flat_map(|i| (((i % 13) as f32 - 6.0) * 0.01).to_le_bytes())
+                .collect();
+            (name.clone(), bytes, *n)
+        })
+        .collect();
+    let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = owned_bufs
+        .iter()
+        .map(|(name, bytes, n)| {
+            (
+                name.clone(),
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![*n], bytes)
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let st_bytes = safetensors::tensor::serialize(
+        views.iter().map(|(n, v)| (n.as_str(), v)),
+        &None,
+    )
+    .unwrap();
+    std::fs::write(tmp_dir.join("diffusion_pytorch_model.safetensors"), st_bytes).unwrap();
+
+    let loaded = WanVae::load_from_dir(&tmp_dir).expect("load_from_dir");
+    let loaded_moments = loaded.encode_rgb_frames_u8(&frame_refs, w, h).expect("encode loaded");
+    let loaded_mean = loaded.posterior_mean(&loaded_moments).expect("mean loaded");
+    let loaded_frames = loaded.decode_to_rgb_frames_u8(&loaded_mean).expect("decode loaded");
+    assert_eq!(loaded_frames.len(), 5);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

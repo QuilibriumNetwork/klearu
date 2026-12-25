@@ -83,6 +83,8 @@ export interface LlmStatus {
   wy_rank?: number;
   tropical_kv?: boolean;
   bilinear_layers?: number;
+  device_label?: string | null;
+  max_context_len?: number | null;
 }
 
 export async function llmStatus(): Promise<LlmStatus> {
@@ -157,6 +159,7 @@ export interface SamplerInput {
   repetition_penalty?: number;
   max_new_tokens?: number;
   seed?: number;
+  enable_thinking?: boolean;
 }
 
 export type ToolResultPayload =
@@ -165,6 +168,7 @@ export type ToolResultPayload =
 
 export type StreamEvent =
   | { type: 'token'; text: string }
+  | { type: 'progress'; stage: string; current: number; total: number; detail?: string | null }
   | { type: 'iter_end'; iter: number; count: number }
   | { type: 'tool_call'; iter: number; name: string; args: unknown; parse_error: string | null }
   | { type: 'tool_result'; iter: number; name: string; result: ToolResultPayload }
@@ -247,6 +251,9 @@ export interface GenerateRequest {
    *  SD/SDXL ignore it and use their native size. */
   width?: number;
   height?: number;
+  /** Optional per-request System S wavelet band-selective shrinkage override
+   *  (`<scales:order:cutoff:gain[:tau[:end_frac]]>` or `"off"`). */
+  wavelet_smooth?: string | null;
 }
 
 export interface InpaintRequest {
@@ -259,6 +266,8 @@ export interface InpaintRequest {
   conversation_id?: number;
   width?: number;
   height?: number;
+  /** Optional per-request System S wavelet band-selective shrinkage override. */
+  wavelet_smooth?: string | null;
   /** PNG bytes of the source image (whatever the user dropped/picked). */
   input_bytes: Uint8Array;
   /** PNG bytes of the mask (white = regenerate, black = keep).
@@ -575,6 +584,62 @@ export interface JobTrainImageArgs {
   tropical_topk?: number;
 }
 
+export interface JobTrainFlowArgs {
+  dataset?: string;
+  synthetic?: number;
+  validation?: string;
+  preset?: string;
+  out: string;
+  steps: number;
+  batch_size?: number;
+  accumulate?: number;
+  lr?: number;
+  log_every?: number;
+  seed?: number;
+  resume?: string;
+  binary_path?: string;
+  label?: string;
+  optimizer?: string;
+  sinkhorn_ot?: number;
+  sigreg_weight?: number;
+  repa_weight?: number;
+  mlp_type?: string;
+  etf_bases?: number;
+  etf_topk?: number;
+  symplectic_layers?: number;
+  symplectic_dt?: number;
+  ph_layers?: number;
+  ph_skew_rank?: number;
+  ph_diss_rank?: number;
+  ph_dt?: number;
+  meanflow?: boolean;
+  meanflow_flow_ratio?: number;
+  meanflow_span_adapter?: boolean;
+  cayley_rank?: number;
+  ldr_rank?: number;
+  wy_rank?: number;
+  tropical_topk?: number;
+  gpu?: boolean;
+}
+
+export interface JobTrainJepaArgs {
+  jepa_dim?: number;
+  jepa_steps?: number;
+  jepa_sigreg_weight?: number;
+  jepa_sinkhorn_eps?: number;
+  batch_size?: number;
+  action_dim?: number;
+  skew_rank?: number;
+  lr?: number;
+  seed?: number;
+  jepa_kalman_dim?: number;
+  jepa_schur_ssm_rank?: number;
+  jepa_sylvester_lambda?: number;
+  jepa_ph_steps?: number;
+  binary_path?: string;
+  label?: string;
+}
+
 export interface JobDistillArgs {
   prompts: string;
   sdxl: string;
@@ -593,6 +658,17 @@ export interface JobDistillArgs {
   script?: string;
 }
 
+export interface JobSynthAudioArgs {
+  prompt: string;
+  steps?: number;
+  out?: string;
+  mode?: 'mel-agl' | 'codec' | string;
+  duration?: number;
+  sample_rate?: number;
+  binary_path?: string;
+  label?: string;
+}
+
 export async function jobList(limit = 50): Promise<JobRow[]> {
   return invoke<JobRow[]>('job_list', { limit });
 }
@@ -607,6 +683,15 @@ export async function jobLogTail(id: number, maxLines = 200): Promise<string[]> 
 }
 export async function jobTrainImage(args: JobTrainImageArgs): Promise<number> {
   return invoke<number>('job_train_image', { args });
+}
+export async function jobTrainFlow(args: JobTrainFlowArgs): Promise<number> {
+  return invoke<number>('job_train_flow', { args });
+}
+export async function jobTrainJepa(args: JobTrainJepaArgs): Promise<number> {
+  return invoke<number>('job_train_jepa', { args });
+}
+export async function jobSynthAudio(args: JobSynthAudioArgs): Promise<number> {
+  return invoke<number>('job_synth_audio', { args });
 }
 export async function jobDistill(args: JobDistillArgs): Promise<number> {
   return invoke<number>('job_distill', { args });
@@ -746,6 +831,10 @@ export async function incognitoStart(): Promise<IncognitoStatus> {
 
 export async function incognitoStop(): Promise<IncognitoStatus> {
   return invoke<IncognitoStatus>('incognito_stop');
+}
+
+export async function incognitoReset(): Promise<IncognitoStatus> {
+  return invoke<IncognitoStatus>('incognito_reset');
 }
 
 // ---- LAN sharing -----------------------------------------------------------

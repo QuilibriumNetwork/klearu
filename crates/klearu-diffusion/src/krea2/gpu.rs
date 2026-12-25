@@ -886,14 +886,16 @@ impl Krea2CfgContext {
     }
 }
 
-/// Opt-in TeaCache / TaylorSeer temporal cache across denoising steps for
-/// [`GpuKrea2Transformer`].
+/// Opt-in TeaCache / TaylorSeer / Rational AAA & Loewner temporal cache across
+/// denoising steps for [`GpuKrea2Transformer`].
 ///
 /// Off by default (100% lossless). Enable via:
 /// - `KLEARU_KREA2_TAYLOR=<f32>` (default 2nd-order TaylorSeer extrapolation;
-///   override with `KLEARU_KREA2_TAYLOR_ORDER=0|1|2` or `KLEARU_TAYLOR_ORDER`), or
+///   override order with `KLEARU_KREA2_TAYLOR_ORDER=0|1|2` or `KLEARU_TAYLOR_ORDER`,
+///   and mode with `KLEARU_KREA2_TAYLOR_MODE=taylor|aaa|loewner` or `KLEARU_TAYLOR_MODE`), or
 /// - legacy `KLEARU_KREA2_TEACACHE=<f32>` (default 0th-order hold; optionally
-///   upgrade with `KLEARU_KREA2_TAYLOR_ORDER` / `KLEARU_TAYLOR_ORDER`).
+///   upgrade with `KLEARU_KREA2_TAYLOR_ORDER` / `KLEARU_KREA2_TAYLOR_MODE` /
+///   `KLEARU_TAYLOR_MODE`).
 ///
 /// On interior steps (`can_skip = true`), tracks the accumulated relative L1
 /// change in `temb`; when below `threshold`, skips all 28 transformer blocks
@@ -902,11 +904,14 @@ impl Krea2CfgContext {
 pub struct Krea2TeaCache {
     pub threshold: f32,
     pub order: crate::temporal_cache::TaylorOrder,
+    pub mode: crate::temporal_cache::ExtrapolationMode,
     prev_temb: Option<Vec<f32>>,
     accum_delta: f32,
     step_idx: usize,
-    /// Newest-first ring of `(detached_residual, step_idx)` (up to 3 entries).
+    /// Newest-first ring of `(detached_residual, step_idx)` (up to `mode.max_history()`).
     history: Vec<(GpuTensor, usize)>,
+    /// Newest-first CPU `temb` snapshots at cached keyframes (only populated for rational modes).
+    cond_history: Vec<Vec<f32>>,
     pub hits: usize,
     pub total: usize,
 }
@@ -917,22 +922,34 @@ impl Krea2TeaCache {
     }
 
     pub fn with_order(threshold: f32, order: crate::temporal_cache::TaylorOrder) -> Self {
+        Self::with_mode(threshold, crate::temporal_cache::ExtrapolationMode::Taylor(order))
+    }
+
+    pub fn with_mode(threshold: f32, mode: crate::temporal_cache::ExtrapolationMode) -> Self {
+        let cap = mode.max_history();
         Self {
             threshold,
-            order,
+            order: mode.taylor_order(),
+            mode,
             prev_temb: None,
             accum_delta: 0.0,
             step_idx: 0,
-            history: Vec::with_capacity(order.max_history()),
+            history: Vec::with_capacity(cap),
+            cond_history: if mode.is_rational() {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
             hits: 0,
             total: 0,
         }
     }
 
     /// Build from `KLEARU_KREA2_TAYLOR=<f32>` (default 2nd-order TaylorSeer) or
-    /// legacy `KLEARU_KREA2_TEACACHE=<f32>` (default 0th-order TeaCache).
+    /// legacy `KLEARU_KREA2_TEACACHE=<f32>` (default 0th-order TeaCache), honoring
+    /// `KLEARU_KREA2_TAYLOR_MODE` / `KLEARU_TAYLOR_MODE` (`taylor|aaa|loewner`).
     pub fn from_env() -> Option<Self> {
-        use crate::temporal_cache::TaylorOrder;
+        use crate::temporal_cache::{ExtrapolationMode, TaylorOrder};
         let parse_pos = |key: &str| {
             std::env::var(key)
                 .ok()
@@ -940,14 +957,20 @@ impl Krea2TeaCache {
                 .filter(|v| v.is_finite() && *v > 0.0)
         };
         if let Some(thresh) = parse_pos("KLEARU_KREA2_TAYLOR") {
-            let order =
-                TaylorOrder::from_env_keys("KLEARU_KREA2_TAYLOR_ORDER", TaylorOrder::Second);
-            return Some(Self::with_order(thresh, order));
+            let mode = ExtrapolationMode::from_env_keys(
+                "KLEARU_KREA2_TAYLOR_MODE",
+                "KLEARU_KREA2_TAYLOR_ORDER",
+                TaylorOrder::Second,
+            );
+            return Some(Self::with_mode(thresh, mode));
         }
         parse_pos("KLEARU_KREA2_TEACACHE").map(|thresh| {
-            let order =
-                TaylorOrder::from_env_keys("KLEARU_KREA2_TAYLOR_ORDER", TaylorOrder::Zero);
-            Self::with_order(thresh, order)
+            let mode = ExtrapolationMode::from_env_keys(
+                "KLEARU_KREA2_TAYLOR_MODE",
+                "KLEARU_KREA2_TAYLOR_ORDER",
+                TaylorOrder::Zero,
+            );
+            Self::with_mode(thresh, mode)
         })
     }
 
@@ -971,6 +994,7 @@ impl Krea2TeaCache {
         self.prev_temb = Some(temb.to_vec());
         if self.history.first().is_some_and(|(r, _)| r.elements() != expected_elems) {
             self.history.clear();
+            self.cond_history.clear();
         }
         let has_cache = !self.history.is_empty();
         if can_skip && has_cache && (self.accum_delta + step_delta) < self.threshold {
@@ -984,11 +1008,18 @@ impl Krea2TeaCache {
     }
 
     fn apply_cached_residual(&self, dst: &mut GpuTensor) {
-        use crate::temporal_cache::{extrapolate_gpu, TaylorOrder};
-        if self.order != TaylorOrder::Zero && self.history.len() >= 2 {
+        use crate::temporal_cache::extrapolate_gpu_with_mode;
+        if !self.mode.is_zero_order() && self.history.len() >= 2 {
             let refs: Vec<(&GpuTensor, usize)> =
                 self.history.iter().map(|(t, s)| (t, *s)).collect();
-            let extrap = extrapolate_gpu(&refs, self.step_idx, self.order);
+            let extrap = if self.mode.is_rational() && self.cond_history.len() == self.history.len()
+            {
+                let cond_refs: Vec<&[f32]> =
+                    self.cond_history.iter().map(|c| c.as_slice()).collect();
+                extrapolate_gpu_with_mode(&refs, Some(&cond_refs), self.step_idx, self.mode)
+            } else {
+                extrapolate_gpu_with_mode(&refs, None, self.step_idx, self.mode)
+            };
             eadd_f16_gpu(dst, &extrap);
         } else {
             let (latest, _) = self.history.first().expect("cache hit requires non-empty history");
@@ -1003,9 +1034,17 @@ impl Krea2TeaCache {
         let detached = GpuTensor::from_buffer(res.into_buffer(), shape, dtype);
         if self.history.first().is_some_and(|(r, _)| r.elements() != detached.elements()) {
             self.history.clear();
+            self.cond_history.clear();
         }
+        let max_hist = self.mode.max_history();
         self.history.insert(0, (detached, self.step_idx));
-        self.history.truncate(self.order.max_history());
+        self.history.truncate(max_hist);
+        if self.mode.is_rational() {
+            if let Some(cond) = &self.prev_temb {
+                self.cond_history.insert(0, cond.clone());
+                self.cond_history.truncate(max_hist);
+            }
+        }
     }
 }
 

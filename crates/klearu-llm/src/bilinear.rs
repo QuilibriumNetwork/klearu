@@ -18,6 +18,7 @@ use std::path::Path;
 
 use klearu_accel::bf16::ContiguousBf16WeightStore;
 use klearu_accel::blas::{sgemm_nn, sgemm_nt, sgemm_tn};
+use klearu_accel::carleman::{CarlemanLayer, CarlemanStabilityCertificate};
 use klearu_accel::memory::ContiguousWeightStore;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -724,6 +725,376 @@ fn orthogonalize_and_normalize(v: &mut [f32], basis: &[Vec<f32>]) {
     }
 }
 
+// ============================================================================
+// Carleman (1932) Order-2 Linearization & Algebraic Layer Merging for Bilinear MLPs
+// ============================================================================
+
+/// Pure FP32 Bilinear MLP block `f(x) = W_down ((W_gate x) ⊙ (W_up x))` supporting
+/// exact Order-2 Carleman linearization, multi-layer algebraic merging, and stability
+/// certification.
+#[derive(Debug, Clone)]
+pub struct BilinearMlp {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    /// Row-major `[intermediate_size, hidden_size]`.
+    pub w_gate: Vec<f32>,
+    /// Row-major `[intermediate_size, hidden_size]`.
+    pub w_up: Vec<f32>,
+    /// Row-major `[hidden_size, intermediate_size]`.
+    pub w_down: Vec<f32>,
+}
+
+/// Projected (or exact full-space) Order-2 Carleman operator for one or more merged
+/// residual [`BilinearMlp`] layers.
+#[derive(Debug, Clone)]
+pub struct CarlemanBilinearProjection {
+    /// Ambient hidden dimension `H`.
+    pub full_dim: usize,
+    /// Active Carleman subspace dimension `r <= H` (`r == H` when `basis.is_none()`).
+    pub active_dim: usize,
+    /// Optional row-major orthonormal basis `P^T ∈ R^{r × H}` when `H > max_dim`.
+    /// When `None`, `P = I_H` (exact full-space Carleman linearization).
+    pub basis: Option<Vec<f32>>,
+    /// Order-2 Carleman linear operator on `R^{1 + r + r(r+1)/2}`.
+    pub carleman: CarlemanLayer,
+}
+
+impl CarlemanBilinearProjection {
+    /// Apply the Carleman-linearized residual map to `x ∈ R^{full_dim}`.
+    ///
+    /// When projected to a subspace `P ∈ R^{H × r}`, applies the Carleman update inside
+    /// `span(P)` while preserving the orthogonal complement `(I - P P^T) x` exactly.
+    pub fn apply_residual(&self, x: &[f32]) -> Vec<f32> {
+        assert_eq!(x.len(), self.full_dim, "x must have length full_dim");
+        match &self.basis {
+            None => {
+                let xf: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+                self.carleman
+                    .apply_state(&xf)
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect()
+            }
+            Some(pt) => {
+                let r = self.active_dim;
+                let h = self.full_dim;
+                // z = P^T x  [r]
+                let mut z = vec![0.0_f64; r];
+                for a in 0..r {
+                    let row = &pt[a * h..(a + 1) * h];
+                    let mut acc = 0.0_f64;
+                    for j in 0..h {
+                        acc += (row[j] as f64) * (x[j] as f64);
+                    }
+                    z[a] = acc;
+                }
+                let z_out = self.carleman.apply_state(&z);
+                // x_out = x + P (z_out - z)
+                let mut out: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+                for a in 0..r {
+                    let dz = z_out[a] - z[a];
+                    let row = &pt[a * h..(a + 1) * h];
+                    for j in 0..h {
+                        out[j] += dz * (row[j] as f64);
+                    }
+                }
+                out.into_iter().map(|v| v as f32).collect()
+            }
+        }
+    }
+
+    /// Return the Carleman stability and linearization validity certificate.
+    pub fn stability_certificate(&self) -> CarlemanStabilityCertificate {
+        self.carleman.stability_certificate()
+    }
+}
+
+impl BilinearMlp {
+    /// Construct from explicit FP32 row-major weight matrices.
+    pub fn new(
+        hidden_size: usize,
+        intermediate_size: usize,
+        w_gate: Vec<f32>,
+        w_up: Vec<f32>,
+        w_down: Vec<f32>,
+    ) -> Self {
+        assert_eq!(w_gate.len(), intermediate_size * hidden_size);
+        assert_eq!(w_up.len(), intermediate_size * hidden_size);
+        assert_eq!(w_down.len(), hidden_size * intermediate_size);
+        Self {
+            hidden_size,
+            intermediate_size,
+            w_gate,
+            w_up,
+            w_down,
+        }
+    }
+
+    /// Extract a [`BilinearMlp`] from an existing [`Mlp`].
+    pub fn from_mlp(mlp: &Mlp) -> Self {
+        Self::new(
+            mlp.gate_proj.in_features(),
+            mlp.intermediate_size(),
+            mlp.gate_proj.to_f32_row_major(),
+            mlp.up_proj.to_f32_row_major(),
+            mlp.down_proj.to_f32_row_major(),
+        )
+    }
+
+    /// Extract a [`BilinearMlp`] from a compact BF16 [`DistilledBilinearLayer`].
+    pub fn from_distilled(layer: &DistilledBilinearLayer) -> Self {
+        Self::new(
+            layer.hidden_size,
+            layer.intermediate_size,
+            layer.gate.to_f32_row_major(),
+            layer.up.to_f32_row_major(),
+            layer.down.to_f32_row_major(),
+        )
+    }
+
+    /// Evaluate the pure bilinear block `f(x) = W_down ((W_gate x) ⊙ (W_up x))`.
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let h = self.hidden_size;
+        let ib = self.intermediate_size;
+        assert_eq!(x.len(), h);
+        let mut g = vec![0.0_f32; ib];
+        let mut u = vec![0.0_f32; ib];
+        let mut out = vec![0.0_f32; h];
+        sgemm_nt(1, ib, h, 1.0, x, h, &self.w_gate, h, 0.0, &mut g, ib);
+        sgemm_nt(1, ib, h, 1.0, x, h, &self.w_up, h, 0.0, &mut u, ib);
+        for i in 0..ib {
+            g[i] *= u[i];
+        }
+        sgemm_nt(1, h, ib, 1.0, &g, ib, &self.w_down, ib, 0.0, &mut out, h);
+        out
+    }
+
+    /// Evaluate the residual bilinear layer `x' = x + f(x)`.
+    pub fn forward_residual(&self, x: &[f32]) -> Vec<f32> {
+        let mut y = self.forward(x);
+        for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+            *yi += xi;
+        }
+        y
+    }
+
+    /// Build an Order-2 Carleman linearization of the residual bilinear map
+    /// `x_{l+1} = residual_scale * x_l + W_down ((W_gate x_l) ⊙ (W_up x_l))`,
+    /// projecting onto the top-`min(H, max_dim)` active interaction subspace when `H > max_dim`.
+    pub fn to_carleman_layer_scaled(
+        &self,
+        max_dim: usize,
+        residual_scale: f64,
+    ) -> CarlemanBilinearProjection {
+        assert!(max_dim > 0, "max_dim must be > 0");
+        let h = self.hidden_size;
+        if h <= max_dim {
+            let carleman = CarlemanLayer::from_bilinear_factors(
+                h,
+                self.intermediate_size,
+                &self.w_gate,
+                &self.w_up,
+                &self.w_down,
+                residual_scale,
+            );
+            CarlemanBilinearProjection {
+                full_dim: h,
+                active_dim: h,
+                basis: None,
+                carleman,
+            }
+        } else {
+            let r = max_dim;
+            let basis = extract_bilinear_active_subspace(&[self], r);
+            let carleman = project_bilinear_to_carleman(self, &basis, r, residual_scale);
+            CarlemanBilinearProjection {
+                full_dim: h,
+                active_dim: r,
+                basis: Some(basis),
+                carleman,
+            }
+        }
+    }
+
+    /// Build the exact (or top-`max_dim` spectrally projected) Order-2 Carleman linearization
+    /// of the residual bilinear block `x' = x + BilinearMlp(x)`.
+    pub fn to_carleman_layer(&self, max_dim: usize) -> CarlemanBilinearProjection {
+        self.to_carleman_layer_scaled(max_dim, 1.0)
+    }
+
+    /// Compute the Carleman stability and linearization validity certificate for this layer.
+    pub fn carleman_stability_certificate(&self, max_dim: usize) -> CarlemanStabilityCertificate {
+        self.to_carleman_layer(max_dim).stability_certificate()
+    }
+}
+
+/// Extract the top-`r` orthonormal active interaction subspace `P^T ∈ R^{r × H}` across
+/// one or more [`BilinearMlp`] layers via deflated power iteration on the symmetrized
+/// bilinear interaction energy Gram matrix
+/// `G = sum_layers [ sum_s ||W_d[:, s]||^2 (w_{g,s} w_{g,s}^T + w_{u,s} w_{u,s}^T) + W_d W_d^T ]`.
+fn extract_bilinear_active_subspace(layers: &[&BilinearMlp], r: usize) -> Vec<f32> {
+    assert!(!layers.is_empty());
+    let h = layers[0].hidden_size;
+    let r = r.min(h);
+
+    let mut gram = vec![0.0_f32; h * h];
+    for mlp in layers {
+        assert_eq!(mlp.hidden_size, h);
+        let ib = mlp.intermediate_size;
+        // Weight each neuron's gate/up outer product by ||W_d[:, s]||_2^2.
+        let mut w_gs = mlp.w_gate.clone();
+        let mut w_us = mlp.w_up.clone();
+        for s in 0..ib {
+            let mut col_sq = 0.0_f64;
+            for k in 0..h {
+                let v = mlp.w_down[k * ib + s] as f64;
+                col_sq += v * v;
+            }
+            let scale = col_sq.sqrt() as f32;
+            for j in 0..h {
+                w_gs[s * h + j] *= scale;
+                w_us[s * h + j] *= scale;
+            }
+        }
+        // gram += W_gs^T W_gs + W_us^T W_us + W_d W_d^T
+        sgemm_tn(h, h, ib, 1.0, &w_gs, h, &w_gs, h, 1.0, &mut gram, h);
+        sgemm_tn(h, h, ib, 1.0, &w_us, h, &w_us, h, 1.0, &mut gram, h);
+        sgemm_nt(h, h, ib, 1.0, &mlp.w_down, ib, &mlp.w_down, ib, 1.0, &mut gram, h);
+    }
+    // Symmetrize gram exactly.
+    for i in 0..h {
+        for j in (i + 1)..h {
+            let v = 0.5 * (gram[i * h + j] + gram[j * h + i]);
+            gram[i * h + j] = v;
+            gram[j * h + i] = v;
+        }
+    }
+
+    let mut basis_vecs: Vec<Vec<f32>> = Vec::with_capacity(r);
+    let mut eigs: Vec<f32> = Vec::with_capacity(r);
+    let mut rng = StdRng::seed_from_u64(0xCA71_E50B);
+    let mut tmp = vec![0.0_f32; h];
+
+    for _ in 0..r {
+        let mut v: Vec<f32> = (0..h).map(|_| rng.gen::<f32>() - 0.5).collect();
+        orthogonalize_and_normalize(&mut v, &basis_vecs);
+        let mut lam = 0.0_f32;
+        for _ in 0..30 {
+            sgemm_nt(1, h, h, 1.0, &v, h, &gram, h, 0.0, &mut tmp, h);
+            for (b, &lb) in basis_vecs.iter().zip(eigs.iter()) {
+                let dot: f32 = b.iter().zip(v.iter()).map(|(a, c)| a * c).sum();
+                let coeff = lb * dot;
+                for (t, &bi) in tmp.iter_mut().zip(b.iter()) {
+                    *t -= coeff * bi;
+                }
+            }
+            lam = v.iter().zip(tmp.iter()).map(|(a, b)| a * b).sum();
+            let norm: f32 = tmp.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm < 1e-12 {
+                break;
+            }
+            for i in 0..h {
+                v[i] = tmp[i] / norm;
+            }
+            orthogonalize_and_normalize(&mut v, &basis_vecs);
+        }
+        eigs.push(lam);
+        basis_vecs.push(v);
+    }
+
+    let mut pt = vec![0.0_f32; r * h];
+    for (row, vec_b) in basis_vecs.iter().enumerate() {
+        pt[row * h..(row + 1) * h].copy_from_slice(vec_b);
+    }
+    pt
+}
+
+/// Project a [`BilinearMlp`] onto an orthonormal basis `pt` (`P^T ∈ R^{r × H}`) and build
+/// its exact Order-2 [`CarlemanLayer`] in `R^r`.
+fn project_bilinear_to_carleman(
+    mlp: &BilinearMlp,
+    pt: &[f32],
+    r: usize,
+    residual_scale: f64,
+) -> CarlemanLayer {
+    let h = mlp.hidden_size;
+    let ib = mlp.intermediate_size;
+    // W_g_proj[ib, r] = W_g[ib, h] @ P[h, r] = W_g @ (P^T)^T
+    let mut wg_p = vec![0.0_f32; ib * r];
+    let mut wu_p = vec![0.0_f32; ib * r];
+    let mut wd_p = vec![0.0_f32; r * ib];
+    sgemm_nt(ib, r, h, 1.0, &mlp.w_gate, h, pt, h, 0.0, &mut wg_p, r);
+    sgemm_nt(ib, r, h, 1.0, &mlp.w_up, h, pt, h, 0.0, &mut wu_p, r);
+    // W_d_proj[r, ib] = P^T[r, h] @ W_d[h, ib]
+    sgemm_nn(r, ib, h, 1.0, pt, h, &mlp.w_down, ib, 0.0, &mut wd_p, ib);
+    CarlemanLayer::from_bilinear_factors(r, ib, &wg_p, &wu_p, &wd_p, residual_scale)
+}
+
+/// Algebraically merge two adjacent residual [`BilinearMlp`] blocks (`first`, then `second`)
+/// into a single Order-2 Carleman linear operator `C_merged = C_second * C_first`.
+///
+/// When `hidden_size <= max_dim`, the merge is exact in full hidden space (error strictly
+/// `O(||x||^3)`). When `hidden_size > max_dim`, both layers are projected onto their shared
+/// top-`max_dim` active interaction subspace before composing.
+pub fn merge_adjacent_bilinear_carleman(
+    first: &BilinearMlp,
+    second: &BilinearMlp,
+    max_dim: usize,
+) -> CarlemanBilinearProjection {
+    assert_eq!(
+        first.hidden_size, second.hidden_size,
+        "merge_adjacent_bilinear_carleman requires matching hidden_size"
+    );
+    assert!(max_dim > 0, "max_dim must be > 0");
+    let h = first.hidden_size;
+    if h <= max_dim {
+        let c1 = CarlemanLayer::from_bilinear_factors(
+            h,
+            first.intermediate_size,
+            &first.w_gate,
+            &first.w_up,
+            &first.w_down,
+            1.0,
+        );
+        let c2 = CarlemanLayer::from_bilinear_factors(
+            h,
+            second.intermediate_size,
+            &second.w_gate,
+            &second.w_up,
+            &second.w_down,
+            1.0,
+        );
+        CarlemanBilinearProjection {
+            full_dim: h,
+            active_dim: h,
+            basis: None,
+            carleman: c1.compose(&c2),
+        }
+    } else {
+        let r = max_dim;
+        let basis = extract_bilinear_active_subspace(&[first, second], r);
+        let c1 = project_bilinear_to_carleman(first, &basis, r, 1.0);
+        let c2 = project_bilinear_to_carleman(second, &basis, r, 1.0);
+        CarlemanBilinearProjection {
+            full_dim: h,
+            active_dim: r,
+            basis: Some(basis),
+            carleman: c1.compose(&c2),
+        }
+    }
+}
+
+/// Compute the Carleman stability certificate for a [`BilinearMlp`] (optionally damped
+/// with `residual_scale < 1.0` to certify a finite contractive Lyapunov basin).
+pub fn carleman_stability_certificate(
+    mlp: &BilinearMlp,
+    max_dim: usize,
+    residual_scale: f64,
+) -> CarlemanStabilityCertificate {
+    mlp.to_carleman_layer_scaled(max_dim, residual_scale)
+        .stability_certificate()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,5 +1184,90 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded.layers.len(), 1);
         assert_eq!(loaded.layers[0].intermediate_size, 32);
+    }
+
+    #[test]
+    fn test_carleman_merge_adjacent_bilinear_mlps_and_stability_certificate() {
+        let mut rng = StdRng::seed_from_u64(0xCA71_B11E);
+        let (h, ib) = (12usize, 16usize);
+        let make_mlp = |rng: &mut StdRng| -> BilinearMlp {
+            let scale = 0.25_f32;
+            let wg: Vec<f32> = (0..ib * h).map(|_| (rng.gen::<f32>() - 0.5) * scale).collect();
+            let wu: Vec<f32> = (0..ib * h).map(|_| (rng.gen::<f32>() - 0.5) * scale).collect();
+            let wd: Vec<f32> = (0..h * ib).map(|_| (rng.gen::<f32>() - 0.5) * scale).collect();
+            BilinearMlp::new(h, ib, wg, wu, wd)
+        };
+        let mlp1 = make_mlp(&mut rng);
+        let mlp2 = make_mlp(&mut rng);
+
+        // 1. Single-layer full-space Carleman matches BilinearMlp::forward_residual exactly!
+        let c1 = mlp1.to_carleman_layer(16);
+        assert!(c1.basis.is_none());
+        let x: Vec<f32> = (0..h).map(|_| (rng.gen::<f32>() - 0.5) * 0.4).collect();
+        let exact1 = mlp1.forward_residual(&x);
+        let carl1 = c1.apply_residual(&x);
+        let err1: f64 = exact1
+            .iter()
+            .zip(carl1.iter())
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(err1 < 1e-5, "single-layer Carleman error={err1}");
+
+        // 2. Merged 2-layer Carleman operator C_2 * C_1 tracks stacked residual mlp2(mlp1(x))!
+        let merged = merge_adjacent_bilinear_carleman(&mlp1, &mlp2, 16);
+        let exact2 = mlp2.forward_residual(&exact1);
+        let carl2 = merged.apply_residual(&x);
+        let err2: f64 = exact2
+            .iter()
+            .zip(carl2.iter())
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let ref_norm: f64 = exact2.iter().map(|&v| (v as f64).powi(2)).sum::<f64>().sqrt();
+        let rel_err2 = err2 / ref_norm.max(1e-12);
+
+        // Verify O(||x||^3) scaling on halving x!
+        let x_half: Vec<f32> = x.iter().map(|&v| v * 0.5).collect();
+        let exact2_h = mlp2.forward_residual(&mlp1.forward_residual(&x_half));
+        let carl2_h = merged.apply_residual(&x_half);
+        let err2_h: f64 = exact2_h
+            .iter()
+            .zip(carl2_h.iter())
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let cubic_ratio = err2 / err2_h.max(1e-15);
+
+        eprintln!(
+            "[Carleman 2-layer BilinearMlp merge] abs_err={err2:.3e}, rel_err={rel_err2:.3e}, half-scale cubic ratio={cubic_ratio:.2}x"
+        );
+        assert!(rel_err2 < 1e-3, "2-layer Carleman relative error={rel_err2}");
+        assert!(
+            (cubic_ratio - 8.0).abs() < 1.5,
+            "expected ~8x cubic truncation ratio, got {cubic_ratio}"
+        );
+
+        // 3. Active-subspace projection when hidden_size > max_dim
+        let merged_sub = merge_adjacent_bilinear_carleman(&mlp1, &mlp2, 8);
+        assert_eq!(merged_sub.active_dim, 8);
+        assert!(merged_sub.basis.is_some());
+        let sub_out = merged_sub.apply_residual(&x);
+        let sub_err: f64 = exact2
+            .iter()
+            .zip(sub_out.iter())
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / ref_norm.max(1e-12);
+        assert!(sub_err < 5e-2, "projected Carleman rel_err={sub_err}");
+
+        // 4. Stability certificates (undamped linearization radius & damped contractive basin)
+        let cert_res = mlp1.carleman_stability_certificate(16);
+        assert!((cert_res.linear_op_norm - 1.0).abs() < 1e-6);
+        assert!(cert_res.linearization_radius > 1.0);
+        let cert_damped = carleman_stability_certificate(&mlp1, 16, 0.85);
+        assert!(cert_damped.is_contractive);
+        assert!(cert_damped.contractive_radius > 0.1);
     }
 }

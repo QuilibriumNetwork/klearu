@@ -269,14 +269,31 @@ pub fn dit_transpose_weights() -> bool {
     T.with(|v| *v)
 }
 
-pub fn dit_uses_half() -> bool {
-    // Read ONCE. Also automatically select BF16 when KLEARU_WEIGHT_QUANT is set,
-    // because quantized MMA kernels operate on bf16 activations.
-    thread_local! {
-        static HALF: bool = std::env::var_os("KLEARU_WAN_BF16").is_none()
-            && matches!(WeightQuant::from_env(), WeightQuant::Bf16);
+thread_local! {
+    static DIT_HALF_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+struct DitHalfGuard(Option<bool>);
+
+impl Drop for DitHalfGuard {
+    fn drop(&mut self) {
+        DIT_HALF_OVERRIDE.with(|c| c.set(self.0));
     }
-    HALF.with(|v| *v)
+}
+
+fn scoped_dit_half(use_half: bool) -> DitHalfGuard {
+    let prev = DIT_HALF_OVERRIDE.with(|c| c.replace(Some(use_half)));
+    DitHalfGuard(prev)
+}
+
+pub fn dit_uses_half() -> bool {
+    if let Some(v) = DIT_HALF_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    // Dynamic env check so switching `KLEARU_WEIGHT_QUANT` (e.g., SvdQ4_0 / Q8_0 / BF16) at
+    // runtime takes effect on reload instead of freezing to startup env on a worker thread.
+    std::env::var_os("KLEARU_WAN_BF16").is_none()
+        && matches!(WeightQuant::from_env(), WeightQuant::Bf16)
 }
 
 fn new_dit_tensor(shape: Vec<usize>) -> GpuTensor {
@@ -1045,10 +1062,14 @@ pub struct GpuWanDit {
     /// Identity affine parameters for the three non-affine LayerNorms.
     ones: Buffer,
     zeros: Buffer,
+    /// Activation storage precision locked at load time (`true` = IEEE f16, `false` = bf16/quantized).
+    use_half: bool,
 }
 
 impl GpuWanDit {
     pub fn from_cpu(m: &WanDit) -> Self {
+        let use_half = dit_uses_half();
+        let _dit_half = scoped_dit_half(use_half);
         let d = m.cfg.inner_dim();
         Self {
             patch_embedding: GpuLinear::from_cpu(&m.patch_embedding, "patch_embed"),
@@ -1060,6 +1081,7 @@ impl GpuWanDit {
             ones: upload_dit_weight(&vec![1.0_f32; d]),
             zeros: upload_dit_weight(&vec![0.0_f32; d]),
             cfg: m.cfg.clone(),
+            use_half,
         }
     }
 
@@ -1090,6 +1112,8 @@ impl GpuWanDit {
         }
         drop(probe);
 
+        let use_half = dit_uses_half();
+        let _dit_half = scoped_dit_half(use_half);
         let d = cfg.inner_dim();
         let (pt, ph, pw) = cfg.patch();
         let patch_vol = pt * ph * pw;
@@ -1115,6 +1139,7 @@ impl GpuWanDit {
             ones: upload_dit_weight(&vec![1.0_f32; d]),
             zeros: upload_dit_weight(&vec![0.0_f32; d]),
             cfg,
+            use_half,
         })
     }
 
@@ -1131,6 +1156,7 @@ impl GpuWanDit {
         enc: &[f32],
         n_ctx: usize,
     ) -> GpuWanContext {
+        let _dit_half = scoped_dit_half(self.use_half);
         let (pt, ph, pw) = self.cfg.patch();
         let (ppf, pph, ppw) = (dims.0 / pt, dims.1 / ph, dims.2 / pw);
         let enc_proj = self.cond.embed_text(enc, n_ctx);
@@ -1138,7 +1164,7 @@ impl GpuWanDit {
         let grid = token_grid(ppf, pph, ppw);
         let rope = GpuRope::build(&self.rope, &grid);
 
-        let _half_guard = scoped_sgemm_half_io(dit_uses_half());
+        let _half_guard = scoped_sgemm_half_io(self.use_half);
         let _f32_guard = scoped_f32_sgemm(use_f32_sgemm());
         if !prof::on() {
             begin_batch();
@@ -1206,7 +1232,8 @@ impl GpuWanDit {
         let nan_check = *NAN_CHECK_ENV
             .get_or_init(|| std::env::var_os("KLEARU_WAN_NAN_CHECK").is_some());
 
-        let _half_guard = scoped_sgemm_half_io(dit_uses_half());
+        let _dit_half = scoped_dit_half(self.use_half);
+        let _half_guard = scoped_sgemm_half_io(self.use_half);
         let _f32_guard = scoped_f32_sgemm(use_f32_sgemm());
 
         assert_eq!(

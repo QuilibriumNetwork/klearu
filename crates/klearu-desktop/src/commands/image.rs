@@ -97,6 +97,7 @@ async fn image_generate_in_process(
             conversation_id: req.conversation_id,
             width: req.width,
             height: req.height,
+            wavelet_smooth: req.wavelet_smooth.clone(),
         },
         on_event,
     )
@@ -121,6 +122,7 @@ struct InProcInputs {
     conversation_id: Option<i64>,
     width: Option<usize>,
     height: Option<usize>,
+    wavelet_smooth: Option<String>,
 }
 
 async fn run_in_process(
@@ -164,6 +166,7 @@ async fn run_in_process(
         cond_bias,
         width: inputs.width,
         height: inputs.height,
+        wavelet_smooth: inputs.wavelet_smooth,
     };
 
     let on_event_for_task = on_event.clone();
@@ -657,6 +660,9 @@ pub struct ImageInpaintArgs {
     pub width: Option<usize>,
     #[serde(default)]
     pub height: Option<usize>,
+    /// Optional per-request System S wavelet band-selective shrinkage override.
+    #[serde(default)]
+    pub wavelet_smooth: Option<String>,
     /// PNG bytes of the source image.
     pub input_bytes: Vec<u8>,
     /// PNG bytes of the grayscale mask (white = regenerate, black = keep).
@@ -690,6 +696,7 @@ pub async fn image_inpaint(
             conversation_id: args.conversation_id,
             width: args.width,
             height: args.height,
+            wavelet_smooth: args.wavelet_smooth.clone(),
         },
         on_event,
     )

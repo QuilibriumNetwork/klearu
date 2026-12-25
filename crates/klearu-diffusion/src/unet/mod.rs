@@ -35,7 +35,9 @@ pub use flux::{FluxConfig, FluxTransformer};
 pub use resnet_block::ResnetBlock2D;
 pub use text_time_embedding::TextTimeEmbedding;
 pub use time_embedding::{TimeEmbedding, sinusoidal_embedding};
-pub use transformer_2d::{BasicTransformerBlock, FeedForwardGeGLU, Transformer2DModel};
+pub use transformer_2d::{
+    BasicTransformerBlock, FeedForwardGeGLU, Transformer2DModel, VideoRefAttnConfig,
+};
 
 #[cfg(feature = "metal")]
 use std::sync::OnceLock;
@@ -817,7 +819,11 @@ impl UNet2DConditionModel {
         let (out_gpu, _, _) = self.conv_out.forward_gpu(&x, n, h_cur, w_cur);
 
         // Download fp16 → f32 — one boundary download per UNet step.
-        Ok(out_gpu.download_to_f32())
+        let out = out_gpu.download_to_f32();
+        if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+            dc.capture_gpu_sketches_after_flush();
+        }
+        Ok(out)
     }
 
     /// GPU-resident SDXL forward. Same structure as `forward_sdxl` but with
@@ -1065,7 +1071,11 @@ impl UNet2DConditionModel {
         let (out_gpu, _, _) = self.conv_out.forward_gpu(&x, n, h_cur, w_cur);
         tick("conv_out + norm", t);
 
-        Ok(out_gpu.download_to_f32())
+        let out = out_gpu.download_to_f32();
+        if let Some(ref mut dc) = *self.deepcache.borrow_mut() {
+            dc.capture_gpu_sketches_after_flush();
+        }
+        Ok(out)
     }
 
     /// Return a GPU copy of `text_embedding`, uploading at most once per
@@ -1348,12 +1358,57 @@ impl UNet2DConditionModel {
         motion: &crate::animatediff::MotionModules,
         num_frames: usize,
     ) -> Result<Vec<f32>> {
+        self.forward_video_sdxl_with_ref(
+            latent,
+            timestep,
+            text_embedding,
+            pooled_text_embedding,
+            additional_cond,
+            motion,
+            num_frames,
+            0.0,
+        )
+    }
+
+    /// Forward pass with AnimateDiff temporal attention AND optional Cross-Frame
+    /// Reference-Only Self-Attention identity lock (`ref_attn_strength` in `[0.0, 1.0]`).
+    ///
+    /// When `ref_attn_strength <= 0.0` (or `num_frames <= 1`), executes bit-for-bit
+    /// identically to [`Self::forward_video_sdxl`]. When active, applies `0.5 * s`
+    /// reference self-attention in CrossAttn Down blocks (preserving natural AnimateDiff
+    /// motion) and `1.0 * s` in Mid and CrossAttn Up blocks (locking subject identity
+    /// tightly to Frame 0 while maintaining CFG independence).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_video_sdxl_with_ref(
+        &self,
+        latent: &[f32],
+        timestep: f32,
+        text_embedding: &[f32],
+        pooled_text_embedding: &[f32],
+        additional_cond: SDXLAdditionalConditioning,
+        motion: &crate::animatediff::MotionModules,
+        num_frames: usize,
+        ref_attn_strength: f32,
+    ) -> Result<Vec<f32>> {
         let h = self.config.sample_size;
         let w = self.config.sample_size;
         let bf = (latent.len() / (self.config.in_channels * h * w)).max(1);
         let batch = bf / num_frames;
         let n = bf; // UNet sees bf samples
         let text_seq = text_embedding.len() / (n * self.config.cross_attention_dim);
+
+        let clamped_ref = if ref_attn_strength.is_finite() {
+            ref_attn_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (down_ref_cfg, mid_up_ref_cfg) = if clamped_ref > 0.0 && num_frames >= 2 {
+            let full = VideoRefAttnConfig::new(num_frames, clamped_ref);
+            let down = full.scaled(0.5);
+            (Some(down), Some(full))
+        } else {
+            (None, None)
+        };
 
         // Time embedding (same timestep for all frames in the batch).
         let mut time_emb = self.time_embedding.forward(timestep);
@@ -1395,7 +1450,9 @@ impl UNet2DConditionModel {
             for (layer_idx, resnet) in db.resnets.iter().enumerate() {
                 x = resnet.forward(&x, n, h_cur, w_cur, &time_emb);
                 if let Some(attns) = &db.attentions {
-                    x = attns[layer_idx].forward(&x, n, h_cur, w_cur, text_embedding, text_seq);
+                    x = attns[layer_idx].forward_with_ref(
+                        &x, n, h_cur, w_cur, text_embedding, text_seq, down_ref_cfg,
+                    );
                 }
                 // Temporal attention — injected after each resnet (+
                 // optional spatial attention). The adapter has modules at
@@ -1418,7 +1475,9 @@ impl UNet2DConditionModel {
 
         // ---- Mid block with temporal injection ---
         x = self.mid_block.resnet_1.forward(&x, n, h_cur, w_cur, &time_emb);
-        x = self.mid_block.attn.forward(&x, n, h_cur, w_cur, text_embedding, text_seq);
+        x = self.mid_block.attn.forward_with_ref(
+            &x, n, h_cur, w_cur, text_embedding, text_seq, mid_up_ref_cfg,
+        );
         if !motion.mid.is_empty() {
             motion.mid[0].forward(&mut x, batch, num_frames, h_cur, w_cur);
         }
@@ -1449,7 +1508,9 @@ impl UNet2DConditionModel {
                 }
                 x = resnet.forward(&cat, n, h_cur, w_cur, &time_emb);
                 if let Some(attns) = &ub.attentions {
-                    x = attns[layer_idx].forward(&x, n, h_cur, w_cur, text_embedding, text_seq);
+                    x = attns[layer_idx].forward_with_ref(
+                        &x, n, h_cur, w_cur, text_embedding, text_seq, mid_up_ref_cfg,
+                    );
                 }
                 // Temporal attention — all blocks, not just those with spatial attn.
                 if ub_idx < motion.up.len() && layer_idx < motion.up[ub_idx].len() {
@@ -1474,18 +1535,6 @@ impl UNet2DConditionModel {
 
     /// GPU-accelerated video forward with AnimateDiff temporal attention.
     ///
-    /// Strategy: run each frame through the EXISTING proven-working
-    /// `forward_sdxl_gpu_with_controlnet` (identical code path to image
-    /// gen — no new GPU code). Then apply temporal attention on CPU to
-    /// the collected per-frame noise predictions. This is a per-step
-    /// temporal mix (coarser than the per-block injection AnimateDiff
-    /// originally uses) but it avoids all Metal command-buffer management
-    /// issues and reuses the battle-tested GPU forward.
-    /// GPU video forward: all frames processed simultaneously in ONE
-    /// command buffer with GPU temporal attention injected after each
-    /// spatial block. Avoids the Apple Silicon Metal bug where per-block
-    /// command buffers produce NaN.
-    ///
     /// n = cfg_batch * num_frames samples go through the spatial UNet
     /// as a single batch. After each resnet+attn, temporal attention
     /// runs on GPU (reshaping [B*F, C, H, W] ↔ [B*H*W, F, C]).
@@ -1500,6 +1549,38 @@ impl UNet2DConditionModel {
         motion: &crate::animatediff::MotionModules,
         num_frames: usize,
     ) -> Result<Vec<f32>> {
+        self.forward_video_sdxl_gpu_with_ref(
+            latent,
+            timestep,
+            text_embedding,
+            pooled_text_embedding,
+            additional_cond,
+            motion,
+            num_frames,
+            0.0,
+        )
+    }
+
+    /// GPU-accelerated video forward with AnimateDiff temporal attention AND optional
+    /// Cross-Frame Reference-Only Self-Attention identity lock (`ref_attn_strength` in `[0.0, 1.0]`).
+    ///
+    /// When `ref_attn_strength <= 0.0` (or `num_frames <= 1`), executes bit-for-bit
+    /// identically to [`Self::forward_video_sdxl_gpu`]. When active, applies `0.5 * s`
+    /// reference self-attention in CrossAttn Down blocks and `1.0 * s` in Mid and
+    /// CrossAttn Up blocks natively on Metal GPU.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_video_sdxl_gpu_with_ref(
+        &self,
+        latent: &[f32],
+        timestep: f32,
+        text_embedding: &[f32],       // [cfg_batch * num_frames, text_seq, cad]
+        pooled_text_embedding: &[f32], // [cfg_batch, pooled_dim]
+        additional_cond: SDXLAdditionalConditioning,
+        motion: &crate::animatediff::MotionModules,
+        num_frames: usize,
+        ref_attn_strength: f32,
+    ) -> Result<Vec<f32>> {
         use crate::metal_backend::*;
 
         let h = self.config.sample_size;
@@ -1507,6 +1588,19 @@ impl UNet2DConditionModel {
         let n = latent.len() / (self.config.in_channels * h * w);
         let cfg_batch = n / num_frames;
         let text_seq = text_embedding.len() / (n * self.config.cross_attention_dim);
+
+        let clamped_ref = if ref_attn_strength.is_finite() {
+            ref_attn_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (down_ref_cfg, mid_up_ref_cfg) = if clamped_ref > 0.0 && num_frames >= 2 {
+            let full = VideoRefAttnConfig::new(num_frames, clamped_ref);
+            let down = full.scaled(0.5);
+            (Some(down), Some(full))
+        } else {
+            (None, None)
+        };
 
         // Time embedding (CPU, small). Replicate for all n samples,
         // then add per-sample TextTimeEmbedding (same order as
@@ -1553,9 +1647,10 @@ impl UNet2DConditionModel {
             for (li, resnet) in db.resnets.iter().enumerate() {
                 x = resnet.forward_gpu_with_temb(&x, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
                 if let Some(attns) = &db.attentions {
-                    x = run_transformer_gpu(
+                    x = run_transformer_gpu_with_ref(
                         &attns[li], &x, n, h_cur, w_cur,
                         text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                        down_ref_cfg,
                     );
                 }
                 if di < motion.down.len() && li < motion.down[di].len() {
@@ -1574,9 +1669,10 @@ impl UNet2DConditionModel {
 
         // Mid block.
         x = self.mid_block.resnet_1.forward_gpu_with_temb(&x, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
-        x = run_transformer_gpu(
+        x = run_transformer_gpu_with_ref(
             &self.mid_block.attn, &x, n, h_cur, w_cur,
             text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+            mid_up_ref_cfg,
         );
         if !motion.mid.is_empty() {
             motion.mid[0].forward_gpu(&mut x, cfg_batch, num_frames, h_cur, w_cur);
@@ -1594,9 +1690,10 @@ impl UNet2DConditionModel {
                 x = resnet.forward_gpu_with_temb(&cat, n, h_cur, w_cur, Some(&time_emb_silu_gpu));
                 drop(cat);
                 if let Some(attns) = &ub.attentions {
-                    x = run_transformer_gpu(
+                    x = run_transformer_gpu_with_ref(
                         &attns[li], &x, n, h_cur, w_cur,
                         text_embedding, &text_emb_gpu, text_seq, text_emb_key,
+                        mid_up_ref_cfg,
                     );
                 }
                 if ui < motion.up.len() && li < motion.up[ui].len() {
@@ -1641,10 +1738,30 @@ fn run_transformer_gpu(
     text_seq: usize,
     text_emb_key: u64,
 ) -> crate::metal_backend::GpuTensor {
+    run_transformer_gpu_with_ref(
+        attn, x, n, h, w, text_emb_cpu, text_emb_gpu, text_seq, text_emb_key, None,
+    )
+}
+
+#[cfg(feature = "metal")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run_transformer_gpu_with_ref(
+    attn: &Transformer2DModel,
+    x: &crate::metal_backend::GpuTensor,
+    n: usize, h: usize, w: usize,
+    text_emb_cpu: &[f32],
+    text_emb_gpu: &crate::metal_backend::GpuTensor,
+    text_seq: usize,
+    text_emb_key: u64,
+    ref_attn: Option<VideoRefAttnConfig>,
+) -> crate::metal_backend::GpuTensor {
     if transformer_2d::disable_gpu_transformer() {
-        attn.forward_gpu(x, n, h, w, text_emb_cpu, text_seq)
+        attn.forward_gpu_with_ref(x, n, h, w, text_emb_cpu, text_seq, ref_attn)
     } else {
-        attn.forward_gpu_with_text(x, n, h, w, text_emb_gpu, text_seq, text_emb_key)
+        attn.forward_gpu_with_text_and_ref(
+            x, n, h, w, text_emb_gpu, text_seq, text_emb_key, ref_attn,
+        )
     }
 }
 
@@ -2104,5 +2221,298 @@ mod tests {
         let y_tk = unet.forward(&latent, 500.0, &text).unwrap();
         assert_eq!(y_tk.len(), base.len());
         assert!(y_tk.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_animatediff_video_ref_attn_bit_exact_and_identity_lock() {
+        use crate::animatediff::MotionModules;
+
+        let cfg = UNetConfig {
+            sample_size: 4,
+            in_channels: 4,
+            out_channels: 4,
+            layers_per_block: 1,
+            block_out_channels: vec![16, 16],
+            down_block_types: vec![
+                "CrossAttnDownBlock2D".into(),
+                "CrossAttnDownBlock2D".into(),
+            ],
+            up_block_types: vec![
+                "CrossAttnUpBlock2D".into(),
+                "CrossAttnUpBlock2D".into(),
+            ],
+            attention_head_dim: AttentionHeadDim::Single(2),
+            cross_attention_dim: 16,
+            act_fn: "silu".into(),
+            norm_num_groups: 4,
+            norm_eps: 1e-5,
+            use_linear_projection: true,
+            only_cross_attention: OnlyCrossAttention::Bool(false),
+            dual_cross_attention: false,
+            class_embed_type: None,
+            time_embedding_type: None,
+            transformer_layers_per_block: Some(TransformerLayersPerBlock::Single(1)),
+            addition_embed_type: None,
+            addition_time_embed_dim: None,
+            addition_embed_type_num_heads: None,
+            projection_class_embeddings_input_dim: None,
+        };
+
+        let mut unet = UNet2DConditionModel::from_config(cfg);
+        // Compact, well-scaled weights so bf16 Metal GPU matches CPU within < 1e-3
+        // while self-attention strongly drives cross-frame identity pull.
+        let fill_small = |v: &mut [f32], seed: usize, scale: f32| {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = (((i.wrapping_mul(31).wrapping_add(seed.wrapping_mul(17))) % 29) as f32 / 29.0
+                    - 0.5)
+                    * scale;
+            }
+        };
+        let fill_t2d_identity_sensitive = |t: &mut Transformer2DModel, seed: usize| {
+            let c = t.channels;
+            match &mut t.proj_in {
+                transformer_2d::ProjIn::Linear(l) => {
+                    for i in 0..c { l.weight[i * c + i] = 0.08; }
+                }
+                transformer_2d::ProjIn::Conv(cv) => fill_small(&mut cv.weight, seed, 0.04),
+            }
+            for blk in &mut t.blocks {
+                for i in 0..c {
+                    blk.self_attn.to_q.weight[i * c + i] = 0.06;
+                    blk.self_attn.to_k.weight[i * c + i] = 0.06;
+                    blk.self_attn.to_v.weight[i * c + i] = 0.40;
+                    blk.self_attn.to_out.weight[i * c + i] = 0.40;
+                }
+                fill_small(&mut blk.cross_attn.to_q.weight, seed + 1, 0.015);
+                fill_small(&mut blk.cross_attn.to_k.weight, seed + 2, 0.015);
+                fill_small(&mut blk.cross_attn.to_v.weight, seed + 3, 0.015);
+                fill_small(&mut blk.cross_attn.to_out.weight, seed + 4, 0.015);
+                fill_small(&mut blk.ff.proj_in.weight, seed + 5, 0.01);
+                fill_small(&mut blk.ff.proj_out.weight, seed + 6, 0.01);
+            }
+            match &mut t.proj_out {
+                transformer_2d::ProjOut::Linear(l) => {
+                    for i in 0..c { l.weight[i * c + i] = 0.35; }
+                }
+                transformer_2d::ProjOut::Conv(cv) => fill_small(&mut cv.weight, seed + 9, 0.04),
+            }
+        };
+
+        // Structured center-tap conv_in (4 -> 16) and conv_out (16 -> 4) so the 4-channel
+        // intra-group subject pattern survives cleanly end-to-end through GroupNorm and UNet.
+        for oc in 0..16 {
+            let ic = oc % 4;
+            let idx = ((oc * 4 + ic) * 3 + 1) * 3 + 1;
+            unet.conv_in.weight[idx] = 0.25;
+        }
+        fill_small(&mut unet.time_embedding.linear_1.weight, 2, 0.02);
+        fill_small(&mut unet.time_embedding.linear_2.weight, 3, 0.02);
+        for (i, db) in unet.down_blocks.iter_mut().enumerate() {
+            for (j, r) in db.resnets.iter_mut().enumerate() {
+                fill_small(&mut r.conv1.weight, 10 + i * 20 + j, 0.01);
+                fill_small(&mut r.conv2.weight, 15 + i * 20 + j, 0.01);
+            }
+            if let Some(attns) = &mut db.attentions {
+                for (j, t) in attns.iter_mut().enumerate() {
+                    fill_t2d_identity_sensitive(t, 40 + i * 20 + j);
+                }
+            }
+            if let Some(d) = &mut db.downsample {
+                fill_small(&mut d.conv.weight, 80 + i, 0.02);
+            }
+        }
+        fill_small(&mut unet.mid_block.resnet_1.conv1.weight, 101, 0.01);
+        fill_small(&mut unet.mid_block.resnet_1.conv2.weight, 102, 0.01);
+        fill_t2d_identity_sensitive(&mut unet.mid_block.attn, 110);
+        fill_small(&mut unet.mid_block.resnet_2.conv1.weight, 121, 0.01);
+        fill_small(&mut unet.mid_block.resnet_2.conv2.weight, 122, 0.01);
+        for (i, ub) in unet.up_blocks.iter_mut().enumerate() {
+            for (j, r) in ub.resnets.iter_mut().enumerate() {
+                fill_small(&mut r.conv1.weight, 200 + i * 20 + j, 0.01);
+                fill_small(&mut r.conv2.weight, 205 + i * 20 + j, 0.01);
+                if let Some(sc) = &mut r.conv_shortcut {
+                    // Pass current-branch channels (0..16) cleanly through shortcut
+                    for oc in 0..16 {
+                        let ic = oc;
+                        let idx = oc * r.in_channels + ic;
+                        sc.weight[idx] = 0.5;
+                    }
+                }
+            }
+            if let Some(attns) = &mut ub.attentions {
+                for (j, t) in attns.iter_mut().enumerate() {
+                    fill_t2d_identity_sensitive(t, 240 + i * 20 + j);
+                }
+            }
+            if let Some(up) = &mut ub.upsample {
+                fill_small(&mut up.conv.weight, 280 + i, 0.02);
+            }
+        }
+        // Center-tap readout (16 -> 4) with small scale so bf16 ULP validates strict < 1e-3 parity.
+        for oc in 0..4 {
+            for k in 0..4 {
+                let ic = k * 4 + oc;
+                let idx = ((oc * 16 + ic) * 3 + 1) * 3 + 1;
+                unet.conv_out.weight[idx] = 0.005;
+            }
+        }
+
+        let motion_empty = MotionModules {
+            down: vec![],
+            mid: vec![],
+            up: vec![],
+        };
+
+        let num_frames = 4usize;
+        let cfg_batch = 2usize;
+        let n = cfg_batch * num_frames;
+        let frame_len = 4 * 4 * 4;
+        let text_seq = 4usize;
+
+        let mut latent = vec![0.0f32; n * frame_len];
+        for b in 0..cfg_batch {
+            for f in 0..num_frames {
+                let idx = b * num_frames + f;
+                let off = idx * frame_len;
+                let sign = if b == 0 { 1.0f32 } else { -1.0f32 };
+                for ch in 0..4 {
+                    // Frame 0: [+1, +1, -1, -1]; Frames 1..F-1: orthogonal [+1, -1, +1, -1].
+                    let subj = if f == 0 {
+                        sign * if ch < 2 { 0.12 } else { -0.12 }
+                    } else {
+                        sign * if ch % 2 == 0 { 0.12 } else { -0.12 }
+                    };
+                    for p in 0..16 {
+                        let i = ch * 16 + p;
+                        latent[off + i] = subj
+                            + if f == 0 {
+                                sign * (((i * 7 + 3) % 13) as f32 / 13.0 - 0.5) * 0.05
+                            } else {
+                                sign * (((i * (11 + f * 3) + f * 5) % 17) as f32 / 17.0 - 0.5)
+                                    * 0.05
+                            };
+                    }
+                }
+            }
+        }
+        let mut text = vec![0.0f32; n * text_seq * 16];
+        fill_small(&mut text, 77, 0.05);
+        let addl = SDXLAdditionalConditioning::default_1024();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let cosine_sim = |a: &[f32], b: &[f32]| -> f32 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+        };
+
+        // 1. ref_attn_strength == 0.0 is bit-exact identical to forward_video_sdxl on CPU & Metal.
+        let cpu_std = unet
+            .forward_video_sdxl(&latent, 500.0, &text, &[], addl, &motion_empty, num_frames)
+            .unwrap();
+        let cpu_zero = unet
+            .forward_video_sdxl_with_ref(
+                &latent, 500.0, &text, &[], addl, &motion_empty, num_frames, 0.0,
+            )
+            .unwrap();
+        assert_eq!(max_diff(&cpu_std, &cpu_zero), 0.0);
+
+        let gpu_std = unet
+            .forward_video_sdxl_gpu(&latent, 500.0, &text, &[], addl, &motion_empty, num_frames)
+            .unwrap();
+        let gpu_zero = unet
+            .forward_video_sdxl_gpu_with_ref(
+                &latent, 500.0, &text, &[], addl, &motion_empty, num_frames, 0.0,
+            )
+            .unwrap();
+        assert_eq!(max_diff(&gpu_std, &gpu_zero), 0.0);
+
+        // 2. Frame 0 invariance under ref_attn_strength = 1.0 (< 1e-5 CPU, < 1e-3 Metal)
+        //    + CPU vs Metal GPU parity (< 1e-3) + cross-frame identity pull.
+        let cpu_ref1 = unet
+            .forward_video_sdxl_with_ref(
+                &latent, 500.0, &text, &[], addl, &motion_empty, num_frames, 1.0,
+            )
+            .unwrap();
+        let gpu_ref1 = unet
+            .forward_video_sdxl_gpu_with_ref(
+                &latent, 500.0, &text, &[], addl, &motion_empty, num_frames, 1.0,
+            )
+            .unwrap();
+
+        let parity_1 = max_diff(&cpu_ref1, &gpu_ref1);
+        assert!(
+            parity_1 < 1e-3,
+            "UNet video ref_attn=1.0 CPU vs Metal GPU max_diff={parity_1}"
+        );
+
+        for b in 0..cfg_batch {
+            let f0 = (b * num_frames) * frame_len;
+            let cpu_f0_diff = max_diff(&cpu_std[f0..f0 + frame_len], &cpu_ref1[f0..f0 + frame_len]);
+            let gpu_f0_diff = max_diff(&gpu_std[f0..f0 + frame_len], &gpu_ref1[f0..f0 + frame_len]);
+            assert!(
+                cpu_f0_diff < 1e-5,
+                "CPU UNet Frame 0 (batch {b}) drifted under ref_attn=1.0: {cpu_f0_diff}"
+            );
+            assert!(
+                gpu_f0_diff < 1e-3,
+                "Metal UNet Frame 0 (batch {b}) drifted under ref_attn=1.0: {gpu_f0_diff}"
+            );
+        }
+
+        // 3. Partial blend (ref_attn_strength = 0.70): higher cross-frame cosine similarity
+        //    vs ref_attn == 0.0 on BOTH CPU and Metal GPU, plus CPU/GPU parity < 1e-3.
+        let cpu_ref07 = unet
+            .forward_video_sdxl_with_ref(
+                &latent, 500.0, &text, &[], addl, &motion_empty, num_frames, 0.70,
+            )
+            .unwrap();
+        let gpu_ref07 = unet
+            .forward_video_sdxl_gpu_with_ref(
+                &latent, 500.0, &text, &[], addl, &motion_empty, num_frames, 0.70,
+            )
+            .unwrap();
+        let parity_07 = max_diff(&cpu_ref07, &gpu_ref07);
+        assert!(
+            parity_07 < 1e-3,
+            "UNet video ref_attn=0.70 CPU vs Metal GPU max_diff={parity_07}"
+        );
+
+        let mean_anchor_sim = |out: &[f32]| -> f32 {
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for b in 0..cfg_batch {
+                let f0 = (b * num_frames) * frame_len;
+                for f in 1..num_frames {
+                    let ff = (b * num_frames + f) * frame_len;
+                    sum += cosine_sim(&out[f0..f0 + frame_len], &out[ff..ff + frame_len]);
+                    cnt += 1;
+                }
+            }
+            sum / cnt as f32
+        };
+        let cpu_sim_0 = mean_anchor_sim(&cpu_std);
+        let cpu_sim_1 = mean_anchor_sim(&cpu_ref1);
+        let gpu_sim_0 = mean_anchor_sim(&gpu_std);
+        let gpu_sim_1 = mean_anchor_sim(&gpu_ref1);
+        assert!(
+            cpu_sim_1 > cpu_sim_0,
+            "CPU UNet cross-frame cosine sim did not improve: std={cpu_sim_0:.4}, ref={cpu_sim_1:.4}"
+        );
+        assert!(
+            gpu_sim_1 > gpu_sim_0,
+            "Metal UNet cross-frame cosine sim did not improve: std={gpu_sim_0:.4}, ref={gpu_sim_1:.4}"
+        );
     }
 }

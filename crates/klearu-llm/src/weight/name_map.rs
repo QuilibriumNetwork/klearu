@@ -10,11 +10,16 @@ pub enum WeightTarget {
     LayerKProj(usize),
     LayerVProj(usize),
     LayerOProj(usize),
+    // Optional attention projection biases (Qwen2 / Qwen2.5)
+    LayerQBias(usize),
+    LayerKBias(usize),
+    LayerVBias(usize),
+    LayerOBias(usize),
     LayerGateProj(usize),
     LayerUpProj(usize),
     LayerDownProj(usize),
 
-    // Qwen3.5 gated full attention
+    // Per-head Q/K RMSNorm (Qwen3 standard RMSNorm & Qwen3.5 one-plus RMSNorm)
     LayerQNorm(usize),
     LayerKNorm(usize),
 
@@ -72,7 +77,13 @@ pub fn parse_weight_name(name: &str) -> Option<WeightTarget> {
             "self_attn.v_proj.weight" => Some(WeightTarget::LayerVProj(layer_idx)),
             "self_attn.o_proj.weight" => Some(WeightTarget::LayerOProj(layer_idx)),
 
-            // Q/K RMSNorm (Qwen3.5 gated full attention)
+            // Optional attention projection biases (Qwen2 / Qwen2.5)
+            "self_attn.q_proj.bias" => Some(WeightTarget::LayerQBias(layer_idx)),
+            "self_attn.k_proj.bias" => Some(WeightTarget::LayerKBias(layer_idx)),
+            "self_attn.v_proj.bias" => Some(WeightTarget::LayerVBias(layer_idx)),
+            "self_attn.o_proj.bias" => Some(WeightTarget::LayerOBias(layer_idx)),
+
+            // Q/K RMSNorm (Qwen3 standard RMSNorm & Qwen3.5 one-plus RMSNorm)
             "self_attn.q_norm.weight" => Some(WeightTarget::LayerQNorm(layer_idx)),
             "self_attn.k_norm.weight" => Some(WeightTarget::LayerKNorm(layer_idx)),
 
@@ -272,6 +283,43 @@ mod tests {
         assert_eq!(
             parse_weight_name("model.visual.blocks.0.attn.proj.weight"),
             None
+        );
+    }
+
+    #[test]
+    fn test_qwen2_qkv_and_o_biases() {
+        assert_eq!(
+            parse_weight_name("model.layers.0.self_attn.q_proj.bias"),
+            Some(WeightTarget::LayerQBias(0))
+        );
+        assert_eq!(
+            parse_weight_name("model.layers.4.self_attn.k_proj.bias"),
+            Some(WeightTarget::LayerKBias(4))
+        );
+        assert_eq!(
+            parse_weight_name("model.layers.7.self_attn.v_proj.bias"),
+            Some(WeightTarget::LayerVBias(7))
+        );
+        assert_eq!(
+            parse_weight_name("model.layers.2.self_attn.o_proj.bias"),
+            Some(WeightTarget::LayerOBias(2))
+        );
+        // Also works with nested language_model prefix
+        assert_eq!(
+            parse_weight_name("model.language_model.layers.1.self_attn.q_proj.bias"),
+            Some(WeightTarget::LayerQBias(1))
+        );
+    }
+
+    #[test]
+    fn test_qwen3_qk_norms() {
+        assert_eq!(
+            parse_weight_name("model.layers.0.self_attn.q_norm.weight"),
+            Some(WeightTarget::LayerQNorm(0))
+        );
+        assert_eq!(
+            parse_weight_name("model.layers.15.self_attn.k_norm.weight"),
+            Some(WeightTarget::LayerKNorm(15))
         );
     }
 }

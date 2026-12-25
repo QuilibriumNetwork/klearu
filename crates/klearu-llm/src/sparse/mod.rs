@@ -33,11 +33,7 @@ struct SparseDecodeScratch {
 
 impl SparseDecodeScratch {
     fn new(config: &LlmConfig) -> Self {
-        let max_seq = if config.is_qwen35() {
-            config.max_seq_len.min(8192)
-        } else {
-            config.max_seq_len
-        };
+        let max_seq = config.runtime_max_seq_len();
         Self {
             norm_buf: vec![0.0; config.hidden_size],
             attn_out: vec![0.0; config.hidden_size],

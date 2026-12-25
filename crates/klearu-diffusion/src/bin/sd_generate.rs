@@ -448,6 +448,7 @@ fn main() -> ExitCode {
     let mut text_e8: Option<String> = None;
     let mut exotic_attn: Option<String> = None;
     let mut amg_denoise: Option<String> = None;
+    let mut wavelet_smooth: Option<String> = None;
     let mut deepcache: Option<String> = None;
     let mut tome: Option<String> = None;
     let mut toca_keep: Option<String> = None;
@@ -490,7 +491,8 @@ fn main() -> ExitCode {
             "--text-leech" => { i += 1; text_leech = Some(args[i].clone()); }
             "--text-e8" => { i += 1; text_e8 = Some(args[i].clone()); }
             "--exotic-attn" => { i += 1; exotic_attn = Some(args[i].clone()); }
-            "--amg-denoise" => { i += 1; amg_denoise = Some(args[i].clone()); }
+            "--amg-denoise" | "--amg-smooth" => { i += 1; amg_denoise = Some(args[i].clone()); }
+            "--wavelet-smooth" => { i += 1; wavelet_smooth = Some(args[i].clone()); }
             "--deepcache" => { i += 1; deepcache = Some(args[i].clone()); }
             "--tome" => { i += 1; tome = Some(args[i].clone()); }
             "--toca-keep" => { i += 1; toca_keep = Some(args[i].clone()); }
@@ -514,6 +516,8 @@ fn main() -> ExitCode {
                 eprintln!("  --text-e8 2|3           Quantize text encoders with E8 lattice (2 or 3 bpw).");
                 eprintln!("  --exotic-attn SPEC      Sub-quadratic self-attention (none|maxvol[:r]|fmm[:leaf]|hss).");
                 eprintln!("  --amg-denoise SPEC      AMG multigrid latent V-cycle denoise (<levels>[:<blend>]).");
+                eprintln!("  --wavelet-smooth SPEC   System S Chebyshev band-selective wavelet latent smoother");
+                eprintln!("                          (<scales:order:cutoff:gain[:tau[:end_frac]]>, e.g. 3:16:0:0.85).");
                 eprintln!("  --deepcache N           DeepCache skip-branch cache interval (N >= 2).");
                 eprintln!("  --tome RATIO            ToMeSD 2D-strided token merging ratio in (0, 0.75].");
                 eprintln!("  --toca-keep RATIO       ToCa selective token keep ratio in [0.05, 0.95].");
@@ -589,6 +593,7 @@ fn main() -> ExitCode {
         }
     }
     if let Some(ref v) = amg_denoise { std::env::set_var("KLEARU_AMG_DENOISE", v); }
+    if let Some(ref v) = wavelet_smooth { std::env::set_var("KLEARU_WAVELET_SMOOTH", v); }
     if let Some(ref v) = deepcache { std::env::set_var("KLEARU_SD_DEEPCACHE", v); }
     if let Some(ref v) = tome { std::env::set_var("KLEARU_TOME_RATIO", v); }
     if let Some(ref v) = toca_keep { std::env::set_var("KLEARU_TOCA_KEEP", v); }
@@ -1368,6 +1373,32 @@ fn main() -> ExitCode {
     // skip is only for the naive img2img blending path.
     let effective_start_step = if native_inpaint { 0 } else { start_step };
     let amg_cfg = klearu_diffusion::exotic_attn::AmgDenoiseConfig::from_env();
+    let wavelet_cfg = klearu_diffusion::pipeline::WaveletSmoothConfig::from_env();
+    let wavelet_denoiser = match &wavelet_cfg {
+        Some(cfg) => match cfg.build_denoiser() {
+            Ok(d) => {
+                eprintln!(
+                    "[wavelet-smooth] enabled: scales={}, order={}, cutoff={}, low_gain={}, high_tau={}, end_frac={}",
+                    cfg.denoiser.num_scales,
+                    cfg.denoiser.poly_order,
+                    cfg.denoiser.low_band_cutoff,
+                    cfg.denoiser.low_band_gain,
+                    cfg.denoiser.high_band_soft_threshold,
+                    cfg.end_frac
+                );
+                Some(d)
+            }
+            Err(e) => {
+                eprintln!("[wavelet-smooth] invalid config ({e}) — disabled");
+                None
+            }
+        },
+        None => None,
+    };
+    let mut wavelet_total_us: u128 = 0;
+    let mut wavelet_applied_steps: usize = 0;
+    unet.reset_deepcache();
+    let denoise_t0 = std::time::Instant::now();
 
     for (step_idx, &t) in scheduler.timesteps().to_vec().iter().enumerate() {
         // Inpainting / img2img: skip the high-noise steps (sigma > start σ).
@@ -1589,6 +1620,20 @@ fn main() -> ExitCode {
                 );
             }
         }
+        if let (Some(ref w_cfg), Some(ref w_den)) = (&wavelet_cfg, &wavelet_denoiser) {
+            if w_cfg.should_apply(step_idx, total_steps) {
+                let wt0 = std::time::Instant::now();
+                klearu_diffusion::pipeline::apply_wavelet_smooth_chw(
+                    &mut latent,
+                    latent_c,
+                    latent_h,
+                    latent_w,
+                    w_den,
+                );
+                wavelet_total_us += wt0.elapsed().as_micros();
+                wavelet_applied_steps += 1;
+            }
+        }
 
         // ===== Inpainting / img2img per-step blend =====
         // Native-inpaint UNets handle mask via the 9-channel input; no
@@ -1637,6 +1682,29 @@ fn main() -> ExitCode {
             let elapsed = step_start.elapsed();
             eprintln!("  step {step_idx}/{} (t={t}) [{:.1}s]", scheduler.timesteps().len(), elapsed.as_secs_f32());
         }
+    }
+
+    let denoise_elapsed_s = denoise_t0.elapsed().as_secs_f32();
+    let final_latent_lap_rms = klearu_diffusion::pipeline::latent_laplacian_rms_chw(
+        &latent, latent_c, latent_h, latent_w,
+    );
+    eprintln!(
+        "denoise complete in {:.3}s (latent_final laplacian_rms={:.6}{})",
+        denoise_elapsed_s,
+        final_latent_lap_rms,
+        if wavelet_applied_steps > 0 {
+            format!(
+                ", wavelet_smooth={} steps / {:.2}ms total ({:.2}ms/step)",
+                wavelet_applied_steps,
+                wavelet_total_us as f64 / 1000.0,
+                (wavelet_total_us as f64 / 1000.0) / (wavelet_applied_steps as f64)
+            )
+        } else {
+            String::new()
+        }
+    );
+    if let Some((hits, tot)) = unet.deepcache_stats() {
+        eprintln!("deepcache stats: {hits}/{tot} skipped steps");
     }
 
     // Compare final latent (pre-VAE-scale) to diffusers reference.

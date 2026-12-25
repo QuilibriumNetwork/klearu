@@ -1,30 +1,33 @@
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use std::sync::Arc;
 
 use rand::SeedableRng;
 
 use klearu_accel::e8::E8Bits;
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use klearu_accel::gpu::GpuBackendKind;
 use klearu_accel::leech::LeechBits;
 use klearu_llm::bilinear::BilinearCheckpoint;
 use klearu_llm::cats_teal::{CatsTealCalibration, RuntimeSparsityConfig};
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use klearu_llm::config::LlmConfig;
+use klearu_llm::config::ExpertCacheMode;
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
+use klearu_llm::ds41_sidecar::HotExpertManifest;
 use klearu_llm::generate::chat_template::{ChatMessage, ChatTemplate};
 use klearu_llm::generate::pipeline::{detect_eos_tokens, GenerateConfig, Pipeline};
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use klearu_llm::generate::sampler::sample;
 use klearu_llm::generate::sampler::SamplerConfig;
 #[cfg(feature = "sparse")]
 use klearu_llm::generate::sparse_pipeline::SparsePipeline;
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use klearu_llm::gpu::{GpuLlmBackend, GpuLlmKvCache, GpuLlmModel};
 use klearu_llm::model::attention::KvSparsityConfig;
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use klearu_llm::tokenizer::Tokenizer;
 
 // --- Per-user steering-vector support (frozen-body continual learning) ---
@@ -685,13 +688,13 @@ macro_rules! run_chat_loop {
     }};
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 struct GpuChatModel {
     gpu: GpuLlmModel,
     kv: GpuLlmKvCache,
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 impl GpuChatModel {
     fn config(&self) -> &LlmConfig {
         self.gpu.config()
@@ -725,13 +728,13 @@ impl GpuChatModel {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 struct GpuChatPipeline {
     model: GpuChatModel,
     tokenizer: Tokenizer,
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 impl GpuChatPipeline {
     fn generate_streaming(
         &mut self,
@@ -761,28 +764,126 @@ impl GpuChatPipeline {
                 .map_err(|e| e.to_string())?
         };
 
-        for step in 0..config.max_new_tokens {
-            let next_token = sample(&mut logits, &config.sampler, &all_ids, rng);
-            if config.eos_token_ids.contains(&next_token) {
-                break;
-            }
-            all_ids.push(next_token);
-            generated.push(next_token);
+        let spec_draft_k: usize = if self.model.gpu.supports_self_speculation() {
+            std::env::var("KLEARU_DS41_SPEC_DRAFT_K")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|k| k.min(8))
+                .unwrap_or_else(|| self.model.gpu.recommended_speculative_draft_k())
+        } else {
+            0
+        };
 
-            let token_text = self
-                .tokenizer
-                .decode(&[next_token])
-                .map_err(|e| e.to_string())?;
-            if !on_token(&token_text) {
-                break;
-            }
+        let max_new = config
+            .max_new_tokens
+            .min(self.model.kv.max_seq().saturating_sub(all_ids.len()));
 
-            if step + 1 < config.max_new_tokens {
-                logits = self
-                    .model
-                    .gpu
-                    .decode_token(next_token, &mut self.model.kv)
+        if max_new > 0 {
+            let decode_t0 = std::time::Instant::now();
+            let mut total_draft_proposed = 0usize;
+            let mut total_draft_accepted = 0usize;
+            let mut spec_steps = 0usize;
+
+            let first_tok = sample(&mut logits, &config.sampler, &all_ids, rng);
+            if !config.eos_token_ids.contains(&first_tok) {
+                all_ids.push(first_tok);
+                generated.push(first_tok);
+
+                let first_text = self
+                    .tokenizer
+                    .decode(&[first_tok])
                     .map_err(|e| e.to_string())?;
+                if on_token(&first_text) {
+                    let mut pending_token = first_tok;
+                    while generated.len() < max_new {
+                        let remain = max_new - generated.len();
+                        let kv_room = self
+                            .model
+                            .kv
+                            .max_seq()
+                            .saturating_sub(self.model.kv.len() + 2);
+                        let eff_spec_k = self.model.gpu.adaptive_speculative_draft_k(spec_draft_k);
+                        let k = eff_spec_k.min(remain.saturating_sub(1)).min(kv_room);
+                        if k >= 1 {
+                            let outcome = self
+                                .model
+                                .gpu
+                                .speculative_decode_step(
+                                    pending_token,
+                                    &mut self.model.kv,
+                                    k,
+                                    &config.sampler,
+                                    &all_ids,
+                                    &config.eos_token_ids,
+                                    rng,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            total_draft_proposed += outcome.draft_proposed;
+                            total_draft_accepted += outcome.draft_accepted;
+                            spec_steps += 1;
+
+                            let mut stop = false;
+                            for &tok in &outcome.accepted_tokens {
+                                if config.eos_token_ids.contains(&tok) {
+                                    stop = true;
+                                    break;
+                                }
+                                all_ids.push(tok);
+                                generated.push(tok);
+                                let token_text = self
+                                    .tokenizer
+                                    .decode(&[tok])
+                                    .map_err(|e| e.to_string())?;
+                                if !on_token(&token_text) || generated.len() >= max_new {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            if stop || outcome.accepted_tokens.is_empty() {
+                                break;
+                            }
+                            pending_token = *outcome.accepted_tokens.last().unwrap();
+                        } else {
+                            let mut next_logits = self
+                                .model
+                                .gpu
+                                .decode_token(pending_token, &mut self.model.kv)
+                                .map_err(|e| e.to_string())?;
+                            let next_token =
+                                sample(&mut next_logits, &config.sampler, &all_ids, rng);
+                            if config.eos_token_ids.contains(&next_token) {
+                                break;
+                            }
+                            all_ids.push(next_token);
+                            generated.push(next_token);
+                            let token_text = self
+                                .tokenizer
+                                .decode(&[next_token])
+                                .map_err(|e| e.to_string())?;
+                            if !on_token(&token_text) {
+                                break;
+                            }
+                            pending_token = next_token;
+                        }
+                    }
+                }
+            }
+
+            if spec_steps > 0 {
+                let dec_s = decode_t0.elapsed().as_secs_f64();
+                let tps = generated.len() as f64 / dec_s.max(1e-6);
+                let acc = if total_draft_proposed > 0 {
+                    100.0 * total_draft_accepted as f64 / total_draft_proposed as f64
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "\n[spec {}] {} tok in {:.2}s ({:.2} tok/s, accept={total_draft_accepted}/{total_draft_proposed} = {acc:.1}%)",
+                    if self.model.gpu.has_dspark_mtp() { "dspark-mtp" } else { "self-spec" },
+                    generated.len(),
+                    dec_s,
+                    tps,
+                );
             }
         }
 
@@ -879,11 +980,12 @@ impl GpuChatPipeline {
 
 fn is_valid_device_spec(spec: &str) -> bool {
     let s = spec.trim().to_ascii_lowercase();
-    if matches!(s.as_str(), "cpu" | "auto" | "cuda" | "hip" | "rocm") {
+    if matches!(s.as_str(), "cpu" | "auto" | "metal" | "mps" | "cuda" | "hip" | "rocm") {
         return true;
     }
     if let Some(ord) = s
-        .strip_prefix("cuda:")
+        .strip_prefix("metal:")
+        .or_else(|| s.strip_prefix("cuda:"))
         .or_else(|| s.strip_prefix("hip:"))
         .or_else(|| s.strip_prefix("rocm:"))
     {
@@ -905,7 +1007,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage: {} <model_dir> [--device <cpu|auto|cuda|hip>] [--temp <f32>] [--top-k <n>] [--top-p <f32>] [--max-tokens <n>] [--rep-penalty <f32>] [--template <name>] [--system <msg>] [--e8-bits <2|3>] [--e8-all] [--leech-bits <1.5|2.5>] [--leech-all] [--wy-rank <k>] [--bilinear <path.kbl1>] [--cats-keep <f32>] [--cats-cal <path>] [--teal-keep <f32>] [--kv-sparse] [--tropical-kv] [--tropical-topk <k>] [--sparse] [--head-keep <f32>] [--neuron-keep <f32>] [--user <dir>] [--alpha <f32>] [--library <dir>] [--calibration <name>] [--profiles <path>] [--cache <path>] [--cache-threshold <f32>]",
+            "Usage: {} <model_dir> [--device <cpu|auto|metal|cuda|hip>] [--temp <f32>] [--top-k <n>] [--top-p <f32>] [--max-tokens <n>] [--rep-penalty <f32>] [--template <name>] [--system <msg>] [--expert-cache-mode <auto|mxfp4|q2|t158|mixed>] [--cold-skip-thresh <f32>] [--cold-min-keep <n>] [--adaptive-k <true|false>] [--s3fifo <true|false>] [--router-prefetch <true|false>] [--hot-experts <path.json>] [--prewarm] [--expert-sidecar <path.kdsq2|.kdst158>] [--expert-mask <path.json>] [--e8-bits <2|3>] [--e8-all] [--leech-bits <1.5|2.5>] [--leech-auto <target_bpw>] [--leech-all] [--wy-rank <k>] [--bilinear <path.kbl1>] [--cats-keep <f32>] [--cats-cal <path>] [--teal-keep <f32>] [--kv-sparse] [--tropical-kv] [--tropical-topk <k>] [--sparse] [--head-keep <f32>] [--neuron-keep <f32>] [--user <dir>] [--alpha <f32>] [--library <dir>] [--calibration <name>] [--profiles <path>] [--cache <path>] [--cache-threshold <f32>]",
             args[0]
         );
         eprintln!();
@@ -956,6 +1058,10 @@ fn main() {
             "2.5" | "2.67" | "25" => Some(LeechBits::Bit2_5),
             _ => None,
         });
+    let mut leech_auto: Option<f32> = std::env::var("KLEARU_LLM_LEECH_AUTO")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|&v| v.is_finite() && v > 0.0);
     let mut leech_all = std::env::var("KLEARU_LLM_LEECH_ALL")
         .ok()
         .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
@@ -967,6 +1073,29 @@ fn main() {
     let mut profiles_path: Option<PathBuf> = None;
     let mut cache_path: Option<PathBuf> = None;
     let mut cache_threshold: f32 = 0.95;
+    let mut expert_cache_mode: Option<ExpertCacheMode> = None;
+    let mut cold_skip_thresh: Option<f32> = None;
+    let mut cold_min_keep: Option<usize> = None;
+    let mut adaptive_k: Option<bool> = None;
+    let mut s3fifo: Option<bool> = None;
+    let mut router_prefetch: Option<bool> = None;
+    #[allow(unused_variables, unused_assignments)]
+    let mut hot_experts_path: Option<PathBuf> = None;
+    #[allow(unused_variables, unused_assignments)]
+    let mut prewarm_flag = false;
+    let mut expert_sidecar_path: Option<PathBuf> = None;
+    let mut expert_mask_path: Option<PathBuf> = None;
+
+    let parse_bool_flag = |raw: &str, flag: &str| -> bool {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            other => {
+                eprintln!("Invalid boolean '{other}' for {flag} (expected true/false)");
+                std::process::exit(1);
+            }
+        }
+    };
 
     let mut i = 2;
     while i < args.len() {
@@ -1046,6 +1175,16 @@ fn main() {
                     _ => panic!("--leech-bits must be 1.5 or 2.5"),
                 });
             }
+            "--leech-auto" => {
+                let v: f32 = next_arg(&args, &mut i, "--leech-auto")
+                    .parse()
+                    .expect("Invalid --leech-auto (expected positive target bpw, e.g. 2.1)");
+                if !v.is_finite() || v <= 0.0 {
+                    eprintln!("Invalid --leech-auto '{v}' (must be finite and > 0)");
+                    std::process::exit(1);
+                }
+                leech_auto = Some(v);
+            }
             "--leech-all" => {
                 leech_all = true;
             }
@@ -1082,6 +1221,49 @@ fn main() {
             "--cache-threshold" => {
                 cache_threshold = next_arg(&args, &mut i, "--cache-threshold").parse().expect("Invalid cache-threshold");
             }
+            "--expert-cache-mode" => {
+                let raw = next_arg(&args, &mut i, "--expert-cache-mode");
+                expert_cache_mode = Some(ExpertCacheMode::parse(raw).unwrap_or_else(|| {
+                    eprintln!("Invalid --expert-cache-mode '{raw}' (expected auto, mxfp4, q2, t158, or mixed)");
+                    std::process::exit(1);
+                }));
+            }
+            "--cold-skip-thresh" => {
+                let v: f32 = next_arg(&args, &mut i, "--cold-skip-thresh")
+                    .parse()
+                    .expect("Invalid --cold-skip-thresh");
+                cold_skip_thresh = Some(v.clamp(0.0, 0.45));
+            }
+            "--cold-min-keep" => {
+                let v: usize = next_arg(&args, &mut i, "--cold-min-keep")
+                    .parse()
+                    .expect("Invalid --cold-min-keep");
+                cold_min_keep = Some(v.max(1));
+            }
+            "--adaptive-k" => {
+                let raw = next_arg(&args, &mut i, "--adaptive-k");
+                adaptive_k = Some(parse_bool_flag(raw, "--adaptive-k"));
+            }
+            "--s3fifo" => {
+                let raw = next_arg(&args, &mut i, "--s3fifo");
+                s3fifo = Some(parse_bool_flag(raw, "--s3fifo"));
+            }
+            "--router-prefetch" => {
+                let raw = next_arg(&args, &mut i, "--router-prefetch");
+                router_prefetch = Some(parse_bool_flag(raw, "--router-prefetch"));
+            }
+            "--hot-experts" => {
+                hot_experts_path = Some(PathBuf::from(next_arg(&args, &mut i, "--hot-experts")));
+            }
+            "--prewarm" => {
+                prewarm_flag = true;
+            }
+            "--expert-sidecar" => {
+                expert_sidecar_path = Some(PathBuf::from(next_arg(&args, &mut i, "--expert-sidecar")));
+            }
+            "--expert-mask" => {
+                expert_mask_path = Some(PathBuf::from(next_arg(&args, &mut i, "--expert-mask")));
+            }
             other => {
                 eprintln!("Unknown argument: {other}");
                 std::process::exit(1);
@@ -1092,10 +1274,20 @@ fn main() {
 
     if !is_valid_device_spec(&device_spec) {
         eprintln!(
-            "Invalid --device '{device_spec}' (expected cpu, auto, cuda, cuda:<id>, hip, hip:<id>)"
+            "Invalid --device '{device_spec}' (expected cpu, auto, metal, cuda, cuda:<id>, hip, hip:<id>)"
         );
         std::process::exit(1);
     }
+
+    // Apply DeepSeek-V4.1 wired MoE runtime overrides if specified on CLI.
+    klearu_llm::set_ds41_expert_cache_mode_override(expert_cache_mode);
+    klearu_llm::set_ds41_cold_skip_thresh_override(cold_skip_thresh);
+    klearu_llm::set_ds41_cold_min_keep_override(cold_min_keep);
+    klearu_llm::set_ds41_adaptive_k_override(adaptive_k);
+    klearu_llm::set_ds41_s3fifo_override(s3fifo);
+    klearu_llm::set_ds41_router_prefetch_override(router_prefetch);
+    klearu_llm::set_ds41_expert_sidecar_override(expert_sidecar_path);
+    klearu_llm::set_ds41_expert_mask_override(expert_mask_path);
 
     if let Some(ref cal_path) = cats_cal_path {
         let cal = CatsTealCalibration::load(cal_path).unwrap_or_else(|e| {
@@ -1126,6 +1318,7 @@ fn main() {
         "llama2" => ChatTemplate::Llama2,
         "llama3" => ChatTemplate::Llama3,
         "mistral" => ChatTemplate::MistralInstruct,
+        "deepseek_v41" | "deepseek" => ChatTemplate::DeepSeekV41,
         "raw" => ChatTemplate::Raw,
         other => {
             eprintln!("Unknown template: {other}");
@@ -1210,7 +1403,25 @@ fn main() {
                 bpath.display()
             );
         }
-        if let Some(bits) = leech_bits {
+        if let Some(target_bpw) = leech_auto {
+            let (before, after, summary) =
+                pipeline
+                    .model
+                    .quantize_auto_mixed_leech(target_bpw, wy_rank, leech_all);
+            eprintln!(
+                "Hutchinson++ Auto-Mixed Leech (target={:.2} bpw, realized={:.2} bpw, scope={}, wy_rank={}): BF16={} layers, Leech 2.5b={} layers, Leech 1.5b={} layers | {:.1} MB -> {:.1} MB ({:.2}x smaller)",
+                summary.target_bpw,
+                summary.realized_bpw,
+                if leech_all { "all" } else { "mlp" },
+                wy_rank,
+                summary.bf16_layers,
+                summary.leech_2_5_layers,
+                summary.leech_1_5_layers,
+                before as f64 / (1024.0 * 1024.0),
+                after as f64 / (1024.0 * 1024.0),
+                before as f64 / after.max(1) as f64,
+            );
+        } else if let Some(bits) = leech_bits {
             let (before, after) = if leech_all {
                 pipeline.model.quantize_all_to_leech_with_wy(bits, wy_rank)
             } else {
@@ -1311,13 +1522,13 @@ fn main() {
         });
 
         if device_spec != "cpu" {
-            #[cfg(not(any(feature = "cuda", feature = "hip")))]
+            #[cfg(not(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos"))))]
             {
                 eprintln!(
-                    "Note: --device {device_spec} requested, but klearu-llm was compiled without `cuda`/`hip` features; falling back to CPU."
+                    "Note: --device {device_spec} requested, but klearu-llm was compiled without `metal`/`cuda`/`hip` features; falling back to CPU."
                 );
             }
-            #[cfg(any(feature = "cuda", feature = "hip"))]
+            #[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
             {
                 if let Some(backend) = GpuLlmBackend::parse(&device_spec) {
                     match backend.open() {
@@ -1337,12 +1548,30 @@ fn main() {
                                             GpuBackendKind::Metal => "Metal",
                                         };
                                         eprintln!(
-                                            "Running LLM on {kind} device: {} (ordinal {}, {:.1} MB weights, KV cache max_seq={})",
+                                            "Running LLM on {kind} device: {} (ordinal {}, {:.1} MB weights, KV cache max_seq={}, expert_cache={})",
                                             dev.device_name(),
                                             dev.device_ordinal(),
                                             gpu_model.vram_weight_bytes() as f64 / (1024.0 * 1024.0),
                                             kv.max_seq(),
+                                            gpu_model.expert_cache_mode().as_str(),
                                         );
+                                        if prewarm_flag || hot_experts_path.is_some() {
+                                            let manifest_opt = hot_experts_path
+                                                .as_deref()
+                                                .and_then(|p| HotExpertManifest::load(p).ok())
+                                                .or_else(|| gpu_model.default_bias_hot_expert_manifest(96));
+                                            if let Some(m) = manifest_opt {
+                                                let t_pw = std::time::Instant::now();
+                                                match gpu_model.prewarm_experts_blocking(&m, None) {
+                                                    Ok(n) if n > 0 => eprintln!(
+                                                        "Pre-warmed {n} hot experts into wired pool in {:.2}s",
+                                                        t_pw.elapsed().as_secs_f64()
+                                                    ),
+                                                    Ok(_) => {}
+                                                    Err(e) => eprintln!("Pre-warm warning: {e}"),
+                                                }
+                                            }
+                                        }
                                         let Pipeline { model: _drop_cpu, tokenizer } = pipeline;
                                         drop(_drop_cpu);
                                         let mut gpu_pipeline = GpuChatPipeline {
@@ -1361,6 +1590,17 @@ fn main() {
                                             cache_path,
                                             cache_threshold
                                         );
+                                        if let Some(ref hp) = hot_experts_path {
+                                            if let Some(exported) = gpu_pipeline.model.gpu.export_hot_expert_manifest(128) {
+                                                let mut merged = HotExpertManifest::load(hp).unwrap_or_default();
+                                                merged.merge_counts(&exported, 0.8, 128);
+                                                if let Err(e) = merged.save(hp) {
+                                                    eprintln!("Warning: failed to save hot-expert manifest {}: {e}", hp.display());
+                                                } else {
+                                                    eprintln!("Saved hot-expert manifest -> {}", hp.display());
+                                                }
+                                            }
+                                        }
                                         return;
                                     }
                                     Err(e) => {

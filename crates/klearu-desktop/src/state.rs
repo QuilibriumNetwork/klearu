@@ -7,6 +7,7 @@
 //! `Pipeline` mutates its KV caches during generation.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -32,6 +33,13 @@ pub struct Workspace {
     pub data_dir: RwLock<PathBuf>,
     pub memory: Arc<MemoryStore>,
     pub llm: Arc<Mutex<LlmEngine>>,
+    /// Lock-free abort flag shared with `LlmEngine` so `chat_abort` can
+    /// interrupt in-flight token generation immediately without blocking on
+    /// `self.llm.lock()`.
+    pub llm_abort: Arc<AtomicBool>,
+    /// Lock-free incognito flag shared with `LlmEngine` so `.kdskv` KV prefix
+    /// caches are never written to disk in incognito.
+    pub llm_incognito: Arc<AtomicBool>,
     pub diffusion: DiffusionEngine,
     pub vision: Arc<Mutex<VisionEngine>>,
     pub clip: Arc<Mutex<ClipEngine>>,
@@ -53,7 +61,10 @@ impl Workspace {
         // missing-dir error before the first generation.
         let _ = std::fs::create_dir_all(data_dir.join("images"));
         let memory = Arc::new(MemoryStore::open(&data_dir.join("klearu.sqlite"))?);
-        let llm = Arc::new(Mutex::new(LlmEngine::new()));
+        let llm_engine = LlmEngine::new();
+        let llm_abort = llm_engine.abort_handle();
+        let llm_incognito = llm_engine.incognito_handle();
+        let llm = Arc::new(Mutex::new(llm_engine));
         let diffusion = DiffusionEngine::new();
         // Hydrate diffusion config from settings if anything was saved.
         diffusion.set_config(diffusion_config_from_settings(&memory));
@@ -68,6 +79,8 @@ impl Workspace {
             data_dir: RwLock::new(data_dir),
             memory,
             llm,
+            llm_abort,
+            llm_incognito,
             diffusion,
             vision,
             clip,

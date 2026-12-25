@@ -12,7 +12,7 @@
 //! path consumes them via channel-wise concatenation before each resnet.
 
 use crate::layers::{Downsample, Upsample};
-use crate::unet::{ResnetBlock2D, Transformer2DModel};
+use crate::unet::{ResnetBlock2D, Transformer2DModel, VideoRefAttnConfig};
 
 /// Concatenate two NCHW tensors along the channel axis.
 /// `a` is [N, Ca, H, W], `b` is [N, Cb, H, W]; result is [N, Ca+Cb, H, W].
@@ -55,6 +55,22 @@ impl DownBlock2D {
         text_emb: &[f32],
         text_seq: usize,
     ) -> (Vec<f32>, Vec<Vec<f32>>, Vec<usize>, usize, usize) {
+        self.forward_with_ref(input, n, h, w, time_emb, text_emb, text_seq, None)
+    }
+
+    /// Forward with optional cross-frame Reference-Only self-attention (`VideoRefAttnConfig`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_ref(
+        &self,
+        input: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+        ref_attn: Option<VideoRefAttnConfig>,
+    ) -> (Vec<f32>, Vec<Vec<f32>>, Vec<usize>, usize, usize) {
         let mut x = input.to_vec();
         let mut h_cur = h;
         let mut w_cur = w;
@@ -63,7 +79,7 @@ impl DownBlock2D {
         for (i, resnet) in self.resnets.iter().enumerate() {
             x = resnet.forward(&x, n, h_cur, w_cur, time_emb);
             if let Some(attns) = &self.attentions {
-                x = attns[i].forward(&x, n, h_cur, w_cur, text_emb, text_seq);
+                x = attns[i].forward_with_ref(&x, n, h_cur, w_cur, text_emb, text_seq, ref_attn);
             }
             skips.push(x.clone());
             skip_channels.push(self.channels_out);
@@ -120,6 +136,24 @@ impl DownBlock2D {
           Vec<crate::metal_backend::GpuTensor>,
           Vec<usize>,
           usize, usize) {
+        self.forward_gpu_with_ref(input, n, h, w, time_emb, text_emb, text_seq, None)
+    }
+
+    /// GPU-resident forward with optional cross-frame Reference-Only self-attention.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu_with_ref(
+        &self,
+        input: &crate::metal_backend::GpuTensor,
+        n: usize, h: usize, w: usize,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+        ref_attn: Option<VideoRefAttnConfig>,
+    ) -> (crate::metal_backend::GpuTensor,
+          Vec<crate::metal_backend::GpuTensor>,
+          Vec<usize>,
+          usize, usize) {
         let mut x = input.clone_data();
         let mut h_cur = h;
         let mut w_cur = w;
@@ -145,7 +179,7 @@ impl DownBlock2D {
             x = resnet.forward_gpu(&x, n, h_cur, w_cur, time_emb);
             trace_stat(&format!("resnet[{i}]"), &x);
             if let Some(attns) = &self.attentions {
-                x = attns[i].forward_gpu(&x, n, h_cur, w_cur, text_emb, text_seq);
+                x = attns[i].forward_gpu_with_ref(&x, n, h_cur, w_cur, text_emb, text_seq, ref_attn);
                 trace_stat(&format!("transformer[{i}]"), &x);
             }
             skips.push(x.clone_data());
@@ -180,8 +214,24 @@ impl MidBlock {
         text_emb: &[f32],
         text_seq: usize,
     ) -> Vec<f32> {
+        self.forward_with_ref(input, n, h, w, time_emb, text_emb, text_seq, None)
+    }
+
+    /// Forward with optional cross-frame Reference-Only self-attention (`VideoRefAttnConfig`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_ref(
+        &self,
+        input: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+        ref_attn: Option<VideoRefAttnConfig>,
+    ) -> Vec<f32> {
         let mut x = self.resnet_1.forward(input, n, h, w, time_emb);
-        x = self.attn.forward(&x, n, h, w, text_emb, text_seq);
+        x = self.attn.forward_with_ref(&x, n, h, w, text_emb, text_seq, ref_attn);
         x = self.resnet_2.forward(&x, n, h, w, time_emb);
         x
     }
@@ -195,8 +245,23 @@ impl MidBlock {
         text_emb: &[f32],
         text_seq: usize,
     ) -> crate::metal_backend::GpuTensor {
+        self.forward_gpu_with_ref(input, n, h, w, time_emb, text_emb, text_seq, None)
+    }
+
+    /// GPU-resident forward with optional cross-frame Reference-Only self-attention.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu_with_ref(
+        &self,
+        input: &crate::metal_backend::GpuTensor,
+        n: usize, h: usize, w: usize,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+        ref_attn: Option<VideoRefAttnConfig>,
+    ) -> crate::metal_backend::GpuTensor {
         let mut x = self.resnet_1.forward_gpu(input, n, h, w, time_emb);
-        x = self.attn.forward_gpu(&x, n, h, w, text_emb, text_seq);
+        x = self.attn.forward_gpu_with_ref(&x, n, h, w, text_emb, text_seq, ref_attn);
         x = self.resnet_2.forward_gpu(&x, n, h, w, time_emb);
         x
     }
@@ -229,6 +294,35 @@ impl UpBlock2D {
         text_emb: &[f32],
         text_seq: usize,
     ) -> (Vec<f32>, usize, usize) {
+        self.forward_with_ref(
+            input,
+            n,
+            h,
+            w,
+            skip_states,
+            skip_channels,
+            time_emb,
+            text_emb,
+            text_seq,
+            None,
+        )
+    }
+
+    /// Forward with optional cross-frame Reference-Only self-attention (`VideoRefAttnConfig`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_ref(
+        &self,
+        input: &[f32],
+        n: usize,
+        h: usize,
+        w: usize,
+        skip_states: &mut Vec<Vec<f32>>,
+        skip_channels: &mut Vec<usize>,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+        ref_attn: Option<VideoRefAttnConfig>,
+    ) -> (Vec<f32>, usize, usize) {
         let mut x = input.to_vec();
         // Recover the current channel count from the buffer length rather
         // than tracking it through self.skip_channels — that struct field
@@ -238,11 +332,10 @@ impl UpBlock2D {
             let skip = skip_states.pop().expect("ran out of skip states");
             let sc = skip_channels.pop().expect("ran out of skip channels");
             x = cat_channels(&x, x_c, &skip, sc, n, h, w);
-            x_c += sc;
             x = resnet.forward(&x, n, h, w, time_emb);
             x_c = resnet.out_channels;
             if let Some(attns) = &self.attentions {
-                x = attns[i].forward(&x, n, h, w, text_emb, text_seq);
+                x = attns[i].forward_with_ref(&x, n, h, w, text_emb, text_seq, ref_attn);
             }
         }
         let _ = x_c;
@@ -268,6 +361,34 @@ impl UpBlock2D {
         text_emb: &[f32],
         text_seq: usize,
     ) -> (crate::metal_backend::GpuTensor, usize, usize) {
+        self.forward_gpu_with_ref(
+            input,
+            n,
+            h,
+            w,
+            skip_states,
+            skip_channels,
+            time_emb,
+            text_emb,
+            text_seq,
+            None,
+        )
+    }
+
+    /// GPU-resident forward with optional cross-frame Reference-Only self-attention.
+    #[cfg(feature = "metal")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_gpu_with_ref(
+        &self,
+        input: &crate::metal_backend::GpuTensor,
+        n: usize, h: usize, w: usize,
+        skip_states: &mut Vec<crate::metal_backend::GpuTensor>,
+        skip_channels: &mut Vec<usize>,
+        time_emb: &[f32],
+        text_emb: &[f32],
+        text_seq: usize,
+        ref_attn: Option<VideoRefAttnConfig>,
+    ) -> (crate::metal_backend::GpuTensor, usize, usize) {
         use crate::metal_backend::*;
         let mut x = input.clone_data();
         let mut x_c = if n * h * w > 0 { x.elements() / (n * h * w) } else { 0 };
@@ -275,11 +396,10 @@ impl UpBlock2D {
             let skip = skip_states.pop().expect("ran out of skip states");
             let sc = skip_channels.pop().expect("ran out of skip channels");
             x = cat_channels_f16_gpu(&x, x_c, &skip, sc, n, h, w);
-            x_c += sc;
             x = resnet.forward_gpu(&x, n, h, w, time_emb);
             x_c = resnet.out_channels;
             if let Some(attns) = &self.attentions {
-                x = attns[i].forward_gpu(&x, n, h, w, text_emb, text_seq);
+                x = attns[i].forward_gpu_with_ref(&x, n, h, w, text_emb, text_seq, ref_attn);
             }
         }
         let _ = x_c;

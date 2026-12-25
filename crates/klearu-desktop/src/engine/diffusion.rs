@@ -113,6 +113,12 @@ pub struct DiffusionConfig {
     /// `"none"` or `"<levels>[:<blend>]"`, e.g. `"3:0.15"`.
     #[serde(default)]
     pub amg_denoise: Option<String>,
+    /// System S Chebyshev band-selective wavelet latent shrinkage
+    /// (`image.wavelet_smooth`): `"none"` / `"off"` or
+    /// `"<scales>:<order>:<cutoff>:<gain>[:<tau>[:<end_frac>]]"`,
+    /// e.g. `"3:16:0:1.0:0.005"`.
+    #[serde(default)]
+    pub wavelet_smooth: Option<String>,
     /// SD/SDXL DeepCache skip-branch reuse interval (`image.deepcache`: `0` = off, `2` / `3`).
     #[serde(default)]
     pub deepcache_interval: usize,
@@ -123,6 +129,14 @@ pub struct DiffusionConfig {
     /// `None` / `"auto"` | `"metal"` | `"cuda"` | `"hip"` | `"cpu"`.
     #[serde(default)]
     pub gpu_backend: Option<String>,
+    /// Temporal step-cache threshold for HiDream, Flux, and Krea 2
+    /// (`image.temporal_cache_threshold`: e.g. `0.15`, `0.25`, `0.35`).
+    #[serde(default)]
+    pub temporal_cache_threshold: Option<f32>,
+    /// Temporal cache extrapolator mode (`image.temporal_cache_mode`:
+    /// `"aaa"` | `"loewner"` | `"taylor"`).
+    #[serde(default)]
+    pub temporal_cache_mode: Option<String>,
 }
 
 /// Process-wide tracker for `KLEARU_*` environment variables mutated by
@@ -177,6 +191,7 @@ impl DiffusionConfig {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&n| n > 0),
             amg_denoise: get("image.amg_denoise"),
+            wavelet_smooth: get("image.wavelet_smooth"),
             deepcache_interval: get("image.deepcache")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0),
@@ -184,15 +199,20 @@ impl DiffusionConfig {
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|&r| r.is_finite() && r > 0.0),
             gpu_backend: get("image.gpu_backend"),
+            temporal_cache_threshold: get("image.temporal_cache_threshold")
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|&t| t.is_finite() && t > 0.0),
+            temporal_cache_mode: get("image.temporal_cache_mode"),
         }
     }
 
     /// Canonical resident-cache signature fragment for load-time quantization
     /// settings (`weight_quant`, `wy_rank`, `text_encoder_quant`).
     ///
-    /// Runtime-only knobs (`exotic_attn`, `amg_denoise`, `deepcache_interval`,
-    /// `tome_ratio`) are deliberately excluded so changing them takes effect
-    /// immediately without triggering a multi-GB resident reload.
+    /// Runtime-only knobs (`exotic_attn`, `amg_denoise`, `wavelet_smooth`,
+    /// `deepcache_interval`, `tome_ratio`, `temporal_cache_threshold`,
+    /// `temporal_cache_mode`) are deliberately excluded so changing them takes
+    /// effect immediately without triggering a multi-GB resident reload.
     pub fn quant_signature(&self) -> String {
         let wq = self
             .weight_quant
@@ -354,6 +374,19 @@ impl DiffusionConfig {
             None => clear_env(&mut owned, "KLEARU_AMG_DENOISE", false),
         }
 
+        // 5b. System S Chebyshev band-selective wavelet shrinkage (`KLEARU_WAVELET_SMOOTH`)
+        match self.wavelet_smooth.as_deref() {
+            Some(raw) => {
+                let t = raw.trim().to_ascii_lowercase();
+                if t.is_empty() || matches!(t.as_str(), "none" | "off" | "0" | "false") {
+                    clear_env(&mut owned, "KLEARU_WAVELET_SMOOTH", true);
+                } else {
+                    set_env(&mut owned, "KLEARU_WAVELET_SMOOTH", &t);
+                }
+            }
+            None => clear_env(&mut owned, "KLEARU_WAVELET_SMOOTH", false),
+        }
+
         // 6. SD/SDXL DeepCache skip-branch reuse interval (`KLEARU_SD_DEEPCACHE`)
         if self.deepcache_interval >= 2 {
             let s = self.deepcache_interval.to_string();
@@ -385,6 +418,30 @@ impl DiffusionConfig {
                 }
             }
             None => clear_env(&mut owned, "KLEARU_GPU_BACKEND", false),
+        }
+
+        // 9. Temporal step cache for HiDream, Flux & Krea 2
+        //    (`KLEARU_HIDREAM_TAYLOR`, `KLEARU_FLUX_TAYLOR`, `KLEARU_KREA2_TAYLOR`, `KLEARU_TAYLOR_MODE`)
+        if let Some(thresh) = self
+            .temporal_cache_threshold
+            .filter(|&t| t.is_finite() && t > 0.0)
+        {
+            let s = format!("{thresh}");
+            set_env(&mut owned, "KLEARU_HIDREAM_TAYLOR", &s);
+            set_env(&mut owned, "KLEARU_FLUX_TAYLOR", &s);
+            set_env(&mut owned, "KLEARU_KREA2_TAYLOR", &s);
+            let mode = self
+                .temporal_cache_mode
+                .as_deref()
+                .map(|m| m.trim().to_ascii_lowercase())
+                .filter(|m| matches!(m.as_str(), "taylor" | "aaa" | "loewner"))
+                .unwrap_or_else(|| "aaa".to_string());
+            set_env(&mut owned, "KLEARU_TAYLOR_MODE", &mode);
+        } else {
+            clear_env(&mut owned, "KLEARU_HIDREAM_TAYLOR", false);
+            clear_env(&mut owned, "KLEARU_FLUX_TAYLOR", false);
+            clear_env(&mut owned, "KLEARU_KREA2_TAYLOR", false);
+            clear_env(&mut owned, "KLEARU_TAYLOR_MODE", false);
         }
     }
 }
@@ -907,6 +964,12 @@ pub struct GenerateRequest {
     /// `image_clip_*` user vector × α.
     #[serde(default)]
     pub cond_bias_path: Option<PathBuf>,
+
+    /// Optional per-request System S wavelet band-selective shrinkage spec
+    /// (`"<scales>:<order>:<cutoff>:<gain>[:<tau>[:<end_frac>]]"`, or `"off"`).
+    /// Overrides the persisted `image.wavelet_smooth` setting when present.
+    #[serde(default)]
+    pub wavelet_smooth: Option<String>,
 }
 
 /// Streaming event emitted while a job is running. Forwarded to the
@@ -1050,7 +1113,11 @@ impl DiffusionEngine {
             ));
         }
 
-        let cfg = self.config.lock().clone();
+        let mut cfg = self.config.lock().clone();
+        if let Some(ref ws) = req.wavelet_smooth {
+            cfg.wavelet_smooth = Some(ws.clone());
+        }
+        validate_wavelet_smooth_opt(cfg.wavelet_smooth.as_deref())?;
         cfg.apply_runtime_env();
         let binary = resolve_binary(cfg.sd_generate_path.as_deref())?;
         let checkpoint = cfg
@@ -1265,7 +1332,11 @@ impl DiffusionEngine {
             ));
         }
 
-        let cfg = self.config.lock().clone();
+        let mut cfg = self.config.lock().clone();
+        if let Some(ref ws) = req.wavelet_smooth {
+            cfg.wavelet_smooth = Some(ws.clone());
+        }
+        validate_wavelet_smooth_opt(cfg.wavelet_smooth.as_deref())?;
         cfg.apply_runtime_env();
         let checkpoint = cfg
             .checkpoint
@@ -1927,6 +1998,7 @@ impl DiffusionEngine {
                 height: req.height,
                 fps: req.fps,
                 cfg_interval: req.cfg_interval,
+                teacache_thresh: None,
                 start_image: req.start_image_bytes,
                 end_image: req.end_image_bytes,
             };
@@ -2060,6 +2132,9 @@ pub struct InProcessRequest {
     /// Requested output size; see [`GenerateRequest::width`].
     pub width: Option<usize>,
     pub height: Option<usize>,
+    /// Optional per-request System S wavelet shrinkage override; see
+    /// [`GenerateRequest::wavelet_smooth`].
+    pub wavelet_smooth: Option<String>,
 }
 
 /// Returned by [`DiffusionEngine::generate_in_process`]. Bytes-in-memory —
@@ -2074,6 +2149,25 @@ pub struct InProcessResult {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// Validate an optional System S wavelet shrinkage specification using
+/// [`klearu_diffusion::pipeline::WaveletSmoothConfig::parse_str`]. Empty or
+/// explicit off values (`"none"`, `"off"`, `"0"`, `"false"`) are accepted.
+pub fn validate_wavelet_smooth_opt(raw: Option<&str>) -> Result<()> {
+    let Some(s) = raw.map(str::trim) else {
+        return Ok(());
+    };
+    let lower = s.to_ascii_lowercase();
+    if lower.is_empty() || matches!(lower.as_str(), "none" | "off" | "0" | "false") {
+        return Ok(());
+    }
+    if klearu_diffusion::pipeline::WaveletSmoothConfig::parse_str(s).is_none() {
+        return Err(DesktopError::bad_input(format!(
+            "invalid wavelet_smooth spec {s:?}; expected <scales:order:cutoff:gain[:tau[:end_frac]]> (e.g. 3:16:0:1.0:0.005)"
+        )));
+    }
+    Ok(())
+}
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -2324,9 +2418,14 @@ mod tests {
             "KLEARU_EXOTIC_ATTN",
             "KLEARU_HSS_ATTN",
             "KLEARU_AMG_DENOISE",
+            "KLEARU_WAVELET_SMOOTH",
             "KLEARU_SD_DEEPCACHE",
             "KLEARU_TOME_RATIO",
             "KLEARU_GPU_BACKEND",
+            "KLEARU_HIDREAM_TAYLOR",
+            "KLEARU_FLUX_TAYLOR",
+            "KLEARU_KREA2_TAYLOR",
+            "KLEARU_TAYLOR_MODE",
         ];
         let saved: Vec<(&str, Option<String>)> = env_keys
             .iter()
@@ -2342,9 +2441,12 @@ mod tests {
         store.settings_set("image.exotic_attn", "maxvol").unwrap();
         store.settings_set("image.exotic_attn_param", "48").unwrap();
         store.settings_set("image.amg_denoise", "3:0.15").unwrap();
+        store.settings_set("image.wavelet_smooth", "3:16:0:1.0:0.005").unwrap();
         store.settings_set("image.deepcache", "2").unwrap();
         store.settings_set("image.tome_ratio", "0.25").unwrap();
         store.settings_set("image.gpu_backend", "cuda").unwrap();
+        store.settings_set("image.temporal_cache_threshold", "0.25").unwrap();
+        store.settings_set("image.temporal_cache_mode", "aaa").unwrap();
 
         let cfg = DiffusionConfig::from_memory(&store);
         assert_eq!(cfg.weight_quant.as_deref(), Some("leech2.5"));
@@ -2353,9 +2455,12 @@ mod tests {
         assert_eq!(cfg.exotic_attn.as_deref(), Some("maxvol"));
         assert_eq!(cfg.exotic_attn_param, Some(48));
         assert_eq!(cfg.amg_denoise.as_deref(), Some("3:0.15"));
+        assert_eq!(cfg.wavelet_smooth.as_deref(), Some("3:16:0:1.0:0.005"));
         assert_eq!(cfg.deepcache_interval, 2);
         assert!((cfg.tome_ratio.unwrap() - 0.25).abs() < 1e-6);
         assert_eq!(cfg.gpu_backend.as_deref(), Some("cuda"));
+        assert!((cfg.temporal_cache_threshold.unwrap() - 0.25).abs() < 1e-6);
+        assert_eq!(cfg.temporal_cache_mode.as_deref(), Some("aaa"));
 
         // Resident cache signature changes when load-time quant/WY/text-encoder changes,
         // but remains identical when runtime-only knobs change.
@@ -2366,8 +2471,11 @@ mod tests {
         let mut cfg_runtime_change = cfg.clone();
         cfg_runtime_change.exotic_attn = Some("fmm".into());
         cfg_runtime_change.amg_denoise = Some("none".into());
+        cfg_runtime_change.wavelet_smooth = Some("3:16:0:1.0:0.01".into());
         cfg_runtime_change.deepcache_interval = 3;
         cfg_runtime_change.tome_ratio = Some(0.5);
+        cfg_runtime_change.temporal_cache_threshold = Some(0.35);
+        cfg_runtime_change.temporal_cache_mode = Some("loewner".into());
         assert_eq!(sig1, sd_resident_signature(ck, tok, None, &cfg_runtime_change));
 
         let mut cfg_quant_change = cfg.clone();
@@ -2396,22 +2504,36 @@ mod tests {
         assert_eq!(std::env::var("KLEARU_EXOTIC_ATTN").ok().as_deref(), Some("maxvol:48"));
         assert!(std::env::var("KLEARU_HSS_ATTN").is_err());
         assert_eq!(std::env::var("KLEARU_AMG_DENOISE").ok().as_deref(), Some("3:0.15"));
+        assert_eq!(
+            std::env::var("KLEARU_WAVELET_SMOOTH").ok().as_deref(),
+            Some("3:16:0:1.0:0.005")
+        );
         assert_eq!(std::env::var("KLEARU_SD_DEEPCACHE").ok().as_deref(), Some("2"));
         assert_eq!(std::env::var("KLEARU_TOME_RATIO").ok().as_deref(), Some("0.25"));
         assert_eq!(std::env::var("KLEARU_GPU_BACKEND").ok().as_deref(), Some("cuda"));
+        assert_eq!(std::env::var("KLEARU_HIDREAM_TAYLOR").ok().as_deref(), Some("0.25"));
+        assert_eq!(std::env::var("KLEARU_FLUX_TAYLOR").ok().as_deref(), Some("0.25"));
+        assert_eq!(std::env::var("KLEARU_KREA2_TAYLOR").ok().as_deref(), Some("0.25"));
+        assert_eq!(std::env::var("KLEARU_TAYLOR_MODE").ok().as_deref(), Some("aaa"));
 
-        // Switching to HSS + E8 text encoder + ROCm/HIP swaps env vars cleanly.
+        // Switching to HSS + E8 text encoder + ROCm/HIP + Loewner swaps env vars cleanly.
         let mut cfg_hss = cfg.clone();
         cfg_hss.exotic_attn = Some("hss".into());
         cfg_hss.exotic_attn_param = None;
         cfg_hss.text_encoder_quant = Some("e8-3".into());
         cfg_hss.gpu_backend = Some("rocm".into());
+        cfg_hss.temporal_cache_threshold = Some(0.35);
+        cfg_hss.temporal_cache_mode = Some("loewner".into());
         cfg_hss.apply_runtime_env();
         assert_eq!(std::env::var("KLEARU_HSS_ATTN").ok().as_deref(), Some("1"));
         assert!(std::env::var("KLEARU_EXOTIC_ATTN").is_err());
         assert_eq!(std::env::var("KLEARU_TEXT_ENCODER_E8").ok().as_deref(), Some("3"));
         assert!(std::env::var("KLEARU_TEXT_ENCODER_LEECH").is_err());
         assert_eq!(std::env::var("KLEARU_GPU_BACKEND").ok().as_deref(), Some("hip"));
+        assert_eq!(std::env::var("KLEARU_HIDREAM_TAYLOR").ok().as_deref(), Some("0.35"));
+        assert_eq!(std::env::var("KLEARU_FLUX_TAYLOR").ok().as_deref(), Some("0.35"));
+        assert_eq!(std::env::var("KLEARU_KREA2_TAYLOR").ok().as_deref(), Some("0.35"));
+        assert_eq!(std::env::var("KLEARU_TAYLOR_MODE").ok().as_deref(), Some("loewner"));
 
         // Resetting everything clears Desktop-owned env vars cleanly.
         DiffusionConfig::default().apply_runtime_env();
@@ -2426,5 +2548,18 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_wavelet_smooth_specs() {
+        assert!(validate_wavelet_smooth_opt(None).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("")).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("off")).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("none")).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("3:16:0:1.0:0.005")).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("3:16:0:1.0:0.01")).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("3:16:0:0.85:0.005:0.7")).is_ok());
+        assert!(validate_wavelet_smooth_opt(Some("not-a-spec")).is_err());
+        assert!(validate_wavelet_smooth_opt(Some("3:1:0:0.85")).is_err()); // poly_order < 2
     }
 }

@@ -111,7 +111,10 @@ fn dispatch_sdpa_gpu(
     ) {
         return;
     }
-    if disable_mpsgraph || force_flash_attn() {
+    // For short temporal sequences (e.g. AnimateDiff 4..32 frames with d=40/80/160),
+    // our native bf16-in / f32-acc `flash_attention_f16_gpu` kernel stays inside the
+    // open Metal command batch with zero MPSGraph flush/sync or f16 conversion overhead.
+    if disable_mpsgraph || force_flash_attn() || (!prefer_mpsgraph && l_q <= 32 && l_kv <= 32) {
         flash_attention_f16_gpu(q_perm, k_perm, v_perm, o_perm, n, h, l_q, l_kv, d, scale);
     } else {
         mpsgraph_sdpa_bf16_gpu(q_perm, k_perm, v_perm, o_perm, n, h, l_q, l_kv, d, scale);

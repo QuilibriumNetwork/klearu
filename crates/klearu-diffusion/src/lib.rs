@@ -41,6 +41,7 @@ pub mod exotic_attn;
 pub mod flux_runner;
 pub mod image_io;
 pub mod layers;
+pub mod ode_exotic;
 pub mod pipeline;
 pub mod scheduler;
 pub mod temporal_cache;

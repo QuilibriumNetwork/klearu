@@ -15,6 +15,12 @@ path = "src/lib.rs"
 name = "klearu"
 path = "src/main.rs"
 
+[features]
+default = []
+cuda = ["klearu-desktop/cuda"]
+hip = ["klearu-desktop/hip"]
+metal = ["klearu-desktop/metal"]
+
 [build-dependencies]
 tauri-build = { workspace = true }
 

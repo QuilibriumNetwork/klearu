@@ -40,6 +40,15 @@ pub enum ExoticMlpType {
         num_layers: usize,
         dt: f32,
     },
+    /// Open dissipative Port-Hamiltonian dynamical MLP stack
+    /// (`dx/dt = (J - R) ∇H(x)`) with skew-symmetric interconnection
+    /// `J = U_J V_J^T - V_J U_J^T` and PSD dissipation `R = L_R L_R^T`.
+    PortHamiltonian {
+        num_layers: usize,
+        skew_rank: usize,
+        diss_rank: usize,
+        dt: f32,
+    },
 }
 
 /// Hyperparameters for the image transformer.
@@ -464,6 +473,13 @@ impl ImageBlock {
                     dt,
                     seed.wrapping_add(0x57B9_1EC7_A123_4567),
                 )),
+            ),
+            ExoticMlpType::PortHamiltonian { .. } => (
+                LinearNoBias::new(d, m),
+                LinearNoBias::new(d, m),
+                LinearNoBias::new(m, d),
+                None,
+                None,
             ),
         };
         Self {

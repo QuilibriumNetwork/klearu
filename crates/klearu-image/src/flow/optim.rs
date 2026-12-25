@@ -1,11 +1,23 @@
-//! Gradients, decoupled AdamW optimizer, and EMA shadow weights for [`FlowImageTransformer`].
+//! Gradients, decoupled AdamW / Muon / Zolotarev-Muon optimizer, and EMA shadow
+//! weights for [`FlowImageTransformer`].
+//!
+//! When [`OptimizerKind::Muon`] or [`OptimizerKind::ZolotarevMuon`] is selected,
+//! all 2D weight matrices (`patch_in`, `text_in`, `pooled_in`, `t_mlp1`, `t_mlp2`,
+//! `shared_adaln`, `qkv_proj`, `o_proj`, `mlp_gu`, `mlp_down`, `final_adaln`,
+//! `patch_out`, and symplectic `w_v`/`w_t`) use orthogonalized Nesterov-momentum
+//! Muon updates via [`klearu_accel::zolotarev::zolotarev_muon_update_2d`] (reusing
+//! `self.m` directly as the momentum buffer with zero extra memory overhead),
+//! while 1D biases, RMSNorm gammas, per-block `adaln_bias`, learned embeddings,
+//! Cayley rotors, LDR low-rank factors, and ETF scaling parameters use AdamW.
 
 use rayon::prelude::*;
 
 use crate::exotic_arch::SymplecticBlockGrads;
 use crate::flow::model::{FlowBlock, FlowImageTransformer, FlowLinear};
-use crate::optim::LrSchedule;
+use crate::optim::{LrSchedule, OptimizerKind};
+use crate::port_hamiltonian::PortHamiltonianGrads;
 use klearu_accel::etf::ZeroWeightEtfMlpGrads;
+use klearu_accel::zolotarev::{zolotarev_muon_update_2d, ZolotarevMuonConfig};
 
 /// Gradient buffers mirroring [`FlowLinear`].
 #[derive(Clone)]
@@ -39,6 +51,7 @@ pub struct FlowBlockGrad {
     pub mlp_down: FlowLinearGrad,
     pub etf_mlp: Option<ZeroWeightEtfMlpGrads>,
     pub symplectic: Option<Vec<SymplecticBlockGrads>>,
+    pub ph_mlp: Option<Vec<PortHamiltonianGrads>>,
 }
 
 impl FlowBlockGrad {
@@ -58,6 +71,9 @@ impl FlowBlockGrad {
             etf_mlp: blk.etf_mlp.as_ref().map(|e| ZeroWeightEtfMlpGrads::new(e.num_atoms())),
             symplectic: blk.symplectic.as_ref().map(|s| {
                 s.blocks.iter().map(SymplecticBlockGrads::zeros_for).collect()
+            }),
+            ph_mlp: blk.ph_mlp.as_ref().map(|ph| {
+                ph.blocks.iter().map(PortHamiltonianGrads::zeros_for).collect()
             }),
         }
     }
@@ -142,6 +158,16 @@ impl FlowGradients {
                     f(&sb.db_t);
                 }
             }
+            if let Some(ref ph) = blk.ph_mlp {
+                for pb in ph {
+                    f(&pb.d_u_j);
+                    f(&pb.d_v_j);
+                    f(&pb.d_l_r);
+                    f(&pb.d_h_raw);
+                    f(&pb.d_alpha);
+                    f(&pb.d_b);
+                }
+            }
         }
         visit_lin(&self.final_adaln, &mut f);
         visit_lin(&self.patch_out, &mut f);
@@ -187,6 +213,16 @@ impl FlowGradients {
                     f(&mut sb.db_v);
                     f(&mut sb.dw_t);
                     f(&mut sb.db_t);
+                }
+            }
+            if let Some(ref mut ph) = blk.ph_mlp {
+                for pb in ph.iter_mut() {
+                    f(&mut pb.d_u_j);
+                    f(&mut pb.d_v_j);
+                    f(&mut pb.d_l_r);
+                    f(&mut pb.d_h_raw);
+                    f(&mut pb.d_alpha);
+                    f(&mut pb.d_b);
                 }
             }
         }
@@ -277,14 +313,30 @@ impl Default for FlowAdamWConfig {
     }
 }
 
-/// Decoupled AdamW optimizer for [`FlowImageTransformer`].
+/// Decoupled AdamW / Muon / Zolotarev-Muon optimizer for [`FlowImageTransformer`].
 ///
-/// Weight decay is applied strictly to 2D linear `.weight` matrices — never to
-/// biases, RMSNorm gammas, per-block `adaln_bias`, or learned embeddings
-/// (`ref_type_embed`, `null_text_embed`, `null_pooled_embed`).
+/// Weight decay is applied strictly to 2D linear `.weight` matrices (and LDR/symplectic
+/// weight matrices) — never to biases, RMSNorm gammas, per-block `adaln_bias`, ETF
+/// scaling parameters, Cayley rotors, or learned embeddings (`ref_type_embed`,
+/// `null_text_embed`, `null_pooled_embed`).
+///
+/// When `kind` is [`OptimizerKind::Muon`] or [`OptimizerKind::ZolotarevMuon`], all 2D
+/// weight matrices dispatch to [`zolotarev_muon_update_2d`] reusing `self.m` as the
+/// Nesterov momentum buffer with zero extra memory overhead, while 1D/bias/norm/ETF/
+/// embedding/structured parameters use AdamW.
 pub struct FlowAdamW {
     pub config: FlowAdamWConfig,
     pub schedule: LrSchedule,
+    /// Active optimizer family (`AdamW` by default, or `Muon` / `ZolotarevMuon` for 2D weights).
+    pub kind: OptimizerKind,
+    /// Zolotarev rational order `r` for `OptimizerKind::ZolotarevMuon` (default `4`).
+    pub zolotarev_r: usize,
+    /// Zolotarev iteration count for `OptimizerKind::ZolotarevMuon` (default `2`).
+    pub zolotarev_iters: usize,
+    /// Newton–Schulz step count for `OptimizerKind::Muon` (default `5`).
+    pub ns_steps: usize,
+    /// Nesterov momentum factor for Muon / Zolotarev-Muon (default `0.95`).
+    pub muon_momentum: f32,
     pub m: FlowGradients,
     pub v: FlowGradients,
     pub step: u64,
@@ -292,7 +344,15 @@ pub struct FlowAdamW {
 
 impl FlowAdamW {
     pub fn new(model: &FlowImageTransformer, config: FlowAdamWConfig) -> Self {
-        Self::with_schedule(model, config, LrSchedule::Constant)
+        Self::with_schedule_and_kind(model, config, LrSchedule::Constant, OptimizerKind::AdamW)
+    }
+
+    pub fn with_kind(
+        model: &FlowImageTransformer,
+        config: FlowAdamWConfig,
+        kind: OptimizerKind,
+    ) -> Self {
+        Self::with_schedule_and_kind(model, config, LrSchedule::Constant, kind)
     }
 
     pub fn with_schedule(
@@ -300,13 +360,33 @@ impl FlowAdamW {
         config: FlowAdamWConfig,
         schedule: LrSchedule,
     ) -> Self {
+        Self::with_schedule_and_kind(model, config, schedule, OptimizerKind::AdamW)
+    }
+
+    pub fn with_schedule_and_kind(
+        model: &FlowImageTransformer,
+        config: FlowAdamWConfig,
+        schedule: LrSchedule,
+        kind: OptimizerKind,
+    ) -> Self {
         Self {
             config,
             schedule,
+            kind,
+            zolotarev_r: 4,
+            zolotarev_iters: 2,
+            ns_steps: 5,
+            muon_momentum: 0.95,
             m: FlowGradients::zeros_for(model),
             v: FlowGradients::zeros_for(model),
             step: 0,
         }
+    }
+
+    /// Switch the optimizer family (`AdamW`, `Muon`, or `ZolotarevMuon`) without
+    /// altering checkpoint-restored moment buffers or step counters.
+    pub fn set_kind(&mut self, kind: OptimizerKind) {
+        self.kind = kind;
     }
 
     pub fn step(&mut self, model: &mut FlowImageTransformer, grad: &FlowGradients) {
@@ -320,6 +400,18 @@ impl FlowAdamW {
         let lr_t = cfg.lr * bc2.sqrt() / bc1;
         cfg.eps *= bc2.sqrt();
 
+        let kind = self.kind;
+        let muon_cfg = ZolotarevMuonConfig {
+            lr: cfg.lr,
+            momentum: self.muon_momentum,
+            nesterov: true,
+            weight_decay: cfg.weight_decay,
+            zolotarev_r: self.zolotarev_r,
+            zolotarev_iters: self.zolotarev_iters,
+            ns_steps: self.ns_steps,
+            use_zolotarev: matches!(kind, OptimizerKind::ZolotarevMuon),
+        };
+
         update_linear(
             &mut model.patch_in,
             &grad.patch_in,
@@ -327,6 +419,8 @@ impl FlowAdamW {
             &mut self.v.patch_in,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
         update_buf(
             &mut model.ref_type_embed,
@@ -344,6 +438,8 @@ impl FlowAdamW {
             &mut self.v.text_in,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
         update_buf(
             &mut model.text_in_norm.gamma,
@@ -370,6 +466,8 @@ impl FlowAdamW {
             &mut self.v.pooled_in,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
         update_buf(
             &mut model.null_pooled_embed,
@@ -387,6 +485,8 @@ impl FlowAdamW {
             &mut self.v.t_mlp1,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
         update_linear(
             &mut model.t_mlp2,
@@ -395,6 +495,8 @@ impl FlowAdamW {
             &mut self.v.t_mlp2,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
         update_linear(
             &mut model.shared_adaln,
@@ -403,6 +505,8 @@ impl FlowAdamW {
             &mut self.v.shared_adaln,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
 
         for i in 0..model.blocks.len() {
@@ -426,6 +530,8 @@ impl FlowAdamW {
                 &mut vb.qkv_proj,
                 &cfg,
                 lr_t,
+                kind,
+                &muon_cfg,
             );
             update_buf(
                 &mut b.q_norm.gamma,
@@ -468,6 +574,8 @@ impl FlowAdamW {
                     &mut vb.o_proj,
                     &cfg,
                     lr_t,
+                    kind,
+                    &muon_cfg,
                 );
             }
             if let Some(ref mut rotor) = b.cayley_rotor {
@@ -498,10 +606,49 @@ impl FlowAdamW {
                 let sm = mb.symplectic.as_mut().expect("missing m.symplectic");
                 let sv = vb.symplectic.as_mut().expect("missing v.symplectic");
                 for l in 0..symp.blocks.len() {
-                    update_buf(&mut symp.blocks[l].w_v, &sg[l].dw_v, &mut sm[l].dw_v, &mut sv[l].dw_v, &cfg, lr_t, true);
+                    let rows = symp.blocks[l].hidden_dim;
+                    let cols = symp.blocks[l].dim / 2;
+                    update_matrix_2d(
+                        &mut symp.blocks[l].w_v,
+                        &sg[l].dw_v,
+                        &mut sm[l].dw_v,
+                        &mut sv[l].dw_v,
+                        rows,
+                        cols,
+                        &cfg,
+                        lr_t,
+                        kind,
+                        &muon_cfg,
+                    );
                     update_buf(&mut symp.blocks[l].b_v, &sg[l].db_v, &mut sm[l].db_v, &mut sv[l].db_v, &cfg, lr_t, false);
-                    update_buf(&mut symp.blocks[l].w_t, &sg[l].dw_t, &mut sm[l].dw_t, &mut sv[l].dw_t, &cfg, lr_t, true);
+                    update_matrix_2d(
+                        &mut symp.blocks[l].w_t,
+                        &sg[l].dw_t,
+                        &mut sm[l].dw_t,
+                        &mut sv[l].dw_t,
+                        rows,
+                        cols,
+                        &cfg,
+                        lr_t,
+                        kind,
+                        &muon_cfg,
+                    );
                     update_buf(&mut symp.blocks[l].b_t, &sg[l].db_t, &mut sm[l].db_t, &mut sv[l].db_t, &cfg, lr_t, false);
+                }
+            } else if let Some(ref mut ph) = b.ph_mlp {
+                let pg = bg.ph_mlp.as_ref().expect("missing ph_mlp grad");
+                let pm = mb.ph_mlp.as_mut().expect("missing m.ph_mlp");
+                let pv = vb.ph_mlp.as_mut().expect("missing v.ph_mlp");
+                for l in 0..ph.blocks.len() {
+                    let pb = &mut ph.blocks[l];
+                    update_buf(&mut pb.u_j, &pg[l].d_u_j, &mut pm[l].d_u_j, &mut pv[l].d_u_j, &cfg, lr_t, true);
+                    update_buf(&mut pb.v_j, &pg[l].d_v_j, &mut pm[l].d_v_j, &mut pv[l].d_v_j, &cfg, lr_t, true);
+                    update_buf(&mut pb.l_r, &pg[l].d_l_r, &mut pm[l].d_l_r, &mut pv[l].d_l_r, &cfg, lr_t, true);
+                    update_buf(&mut pb.h_raw, &pg[l].d_h_raw, &mut pm[l].d_h_raw, &mut pv[l].d_h_raw, &cfg, lr_t, false);
+                    update_buf(&mut pb.alpha, &pg[l].d_alpha, &mut pm[l].d_alpha, &mut pv[l].d_alpha, &cfg, lr_t, false);
+                    if !pb.b_port.is_empty() {
+                        update_buf(&mut pb.b_port, &pg[l].d_b, &mut pm[l].d_b, &mut pv[l].d_b, &cfg, lr_t, true);
+                    }
                 }
             } else {
                 update_linear(
@@ -511,6 +658,8 @@ impl FlowAdamW {
                     &mut vb.mlp_gu,
                     &cfg,
                     lr_t,
+                    kind,
+                    &muon_cfg,
                 );
                 update_linear(
                     &mut b.mlp_down,
@@ -519,6 +668,8 @@ impl FlowAdamW {
                     &mut vb.mlp_down,
                     &cfg,
                     lr_t,
+                    kind,
+                    &muon_cfg,
                 );
             }
         }
@@ -530,6 +681,8 @@ impl FlowAdamW {
             &mut self.v.final_adaln,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
         update_linear(
             &mut model.patch_out,
@@ -538,10 +691,35 @@ impl FlowAdamW {
             &mut self.v.patch_out,
             &cfg,
             lr_t,
+            kind,
+            &muon_cfg,
         );
     }
 }
 
+/// Dispatch a 2D weight matrix update to AdamW, Newton–Schulz Muon, or Zolotarev-Muon.
+#[allow(clippy::too_many_arguments)]
+fn update_matrix_2d(
+    param: &mut [f32],
+    grad: &[f32],
+    m: &mut [f32],
+    v: &mut [f32],
+    rows: usize,
+    cols: usize,
+    cfg: &FlowAdamWConfig,
+    lr_t: f32,
+    kind: OptimizerKind,
+    muon_cfg: &ZolotarevMuonConfig,
+) {
+    match kind {
+        OptimizerKind::AdamW => update_buf(param, grad, m, v, cfg, lr_t, true),
+        OptimizerKind::Muon | OptimizerKind::ZolotarevMuon => {
+            zolotarev_muon_update_2d(param, grad, m, rows, cols, muon_cfg);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_linear(
     lin: &mut FlowLinear,
     grad: &FlowLinearGrad,
@@ -549,8 +727,21 @@ fn update_linear(
     v: &mut FlowLinearGrad,
     cfg: &FlowAdamWConfig,
     lr_t: f32,
+    kind: OptimizerKind,
+    muon_cfg: &ZolotarevMuonConfig,
 ) {
-    update_buf(&mut lin.weight, &grad.weight, &mut m.weight, &mut v.weight, cfg, lr_t, true);
+    update_matrix_2d(
+        &mut lin.weight,
+        &grad.weight,
+        &mut m.weight,
+        &mut v.weight,
+        lin.out_features,
+        lin.in_features,
+        cfg,
+        lr_t,
+        kind,
+        muon_cfg,
+    );
     if let (Some(pb), Some(gb), Some(mb), Some(vb)) = (
         lin.bias.as_mut(),
         grad.bias.as_ref(),
@@ -668,6 +859,15 @@ impl FlowEma {
                     ema_slice(&mut sl.b_v, &ml.b_v, d);
                     ema_slice(&mut sl.w_t, &ml.w_t, d);
                     ema_slice(&mut sl.b_t, &ml.b_t, d);
+                }
+            } else if let (Some(sp), Some(mp)) = (sb.ph_mlp.as_mut(), mb.ph_mlp.as_ref()) {
+                for (sl, ml) in sp.blocks.iter_mut().zip(mp.blocks.iter()) {
+                    ema_slice(&mut sl.u_j, &ml.u_j, d);
+                    ema_slice(&mut sl.v_j, &ml.v_j, d);
+                    ema_slice(&mut sl.l_r, &ml.l_r, d);
+                    ema_slice(&mut sl.h_raw, &ml.h_raw, d);
+                    ema_slice(&mut sl.alpha, &ml.alpha, d);
+                    ema_slice(&mut sl.b_port, &ml.b_port, d);
                 }
             } else {
                 ema_linear(&mut sb.mlp_gu, &mb.mlp_gu, d);

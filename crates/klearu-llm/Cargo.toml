@@ -14,6 +14,7 @@ vision = ["dep:klearu-vision"]
 parallel = ["dep:rayon"]
 cuda = ["klearu-accel/cuda"]
 hip = ["klearu-accel/hip"]
+metal = ["klearu-accel/metal"]
 
 [dependencies]
 klearu-core = { workspace = true, optional = true }
@@ -58,6 +59,11 @@ required-features = ["sparse", "native-io"]
 [[bin]]
 name = "distill-bilinear"
 path = "src/bin/distill_bilinear.rs"
+required-features = ["native-io"]
+
+[[bin]]
+name = "ds41-compress"
+path = "src/bin/ds41_compress.rs"
 required-features = ["native-io"]
 
 [dev-dependencies]

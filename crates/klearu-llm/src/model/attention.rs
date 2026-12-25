@@ -148,26 +148,37 @@ impl KvSparsityConfig {
 }
 
 /// Multi-head attention with Grouped Query Attention (GQA), KV cache,
-/// and optional Qwen3.5 features (output gate, Q/K RMSNorm, partial RoPE).
+/// optional QKV/O biases (Qwen2 / Qwen2.5), standard or one-plus Q/K RMSNorm
+/// (Qwen3 / Qwen3.5), and optional Qwen3.5 sigmoid output gate & partial RoPE.
 pub struct Attention {
     pub q_proj: Linear,
     pub k_proj: Linear,
     pub v_proj: Linear,
     pub o_proj: Linear,
+    /// Optional Q projection bias `[q_proj.out_features()]` (Qwen2 / Qwen2.5).
+    pub q_bias: Option<Vec<f32>>,
+    /// Optional K projection bias `[num_kv_heads * head_dim]` (Qwen2 / Qwen2.5).
+    pub k_bias: Option<Vec<f32>>,
+    /// Optional V projection bias `[num_kv_heads * head_dim]` (Qwen2 / Qwen2.5).
+    pub v_bias: Option<Vec<f32>>,
+    /// Optional O projection bias `[hidden_size]`.
+    pub o_bias: Option<Vec<f32>>,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
     gqa_group_size: usize,
 
-    // Qwen3.5 gated full attention features
-    /// If true, q_proj output is doubled: first half = query, second half = sigmoid gate.
+    // Qwen3 / Qwen3.5 full-attention features
+    /// If true, q_proj output is doubled: first half = query, second half = sigmoid gate (Qwen3.5).
     pub output_gate: bool,
-    /// Per-head_dim RMSNorm for Q (Qwen3.5). Uses (1 + weight) scaling.
+    /// Per-head_dim RMSNorm for Q (`x / rms * w` for Qwen3, `x / rms * (1 + w)` for Qwen3.5).
     pub q_norm_weight: Option<Vec<f32>>,
-    /// Per-head_dim RMSNorm for K (Qwen3.5). Uses (1 + weight) scaling.
+    /// Per-head_dim RMSNorm for K (`x / rms * w` for Qwen3, `x / rms * (1 + w)` for Qwen3.5).
     pub k_norm_weight: Option<Vec<f32>>,
     /// Epsilon for Q/K RMSNorm.
     pub qk_norm_eps: f32,
+    /// Whether Q/K RMSNorm uses `(1.0 + weight)` one-plus scaling (`true` for Qwen3.5, `false` for Qwen3).
+    pub qk_norm_one_plus: bool,
 }
 
 impl Attention {
@@ -195,6 +206,10 @@ impl Attention {
             k_proj: Linear::new(hidden_size, kv_dim),
             v_proj: Linear::new(hidden_size, kv_dim),
             o_proj: Linear::new(q_dim, hidden_size),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -203,6 +218,7 @@ impl Attention {
             q_norm_weight: None,
             k_norm_weight: None,
             qk_norm_eps: 1e-6,
+            qk_norm_one_plus: true,
         }
     }
 
@@ -220,6 +236,10 @@ impl Attention {
             k_proj: Linear::new_placeholder(hidden_size, kv_dim),
             v_proj: Linear::new_placeholder(hidden_size, kv_dim),
             o_proj: Linear::new_placeholder(q_dim, hidden_size),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -228,6 +248,79 @@ impl Attention {
             q_norm_weight: None,
             k_norm_weight: None,
             qk_norm_eps: 1e-6,
+            qk_norm_one_plus: true,
+        }
+    }
+
+    /// Create an attention layer with per-head Q/K RMSNorm (no output gate).
+    ///
+    /// Used by Qwen3 (`one_plus = false`, standard RMSNorm `x / rms * w`, weights
+    /// initialized to `1.0`) and ungated Qwen3.5 full-attention layers (`one_plus = true`,
+    /// one-plus RMSNorm `x / rms * (1 + w)`, weights initialized to `0.0`).
+    /// Cleanly supports non-square `q_dim = num_heads * head_dim != hidden_size`.
+    pub fn new_with_qk_norm(
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rms_norm_eps: f32,
+        one_plus: bool,
+    ) -> Self {
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let init_val = if one_plus { 0.0 } else { 1.0 };
+
+        Self {
+            q_proj: Linear::new(hidden_size, q_dim),
+            k_proj: Linear::new(hidden_size, kv_dim),
+            v_proj: Linear::new(hidden_size, kv_dim),
+            o_proj: Linear::new(q_dim, hidden_size),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            gqa_group_size: num_heads / num_kv_heads,
+            output_gate: false,
+            q_norm_weight: Some(vec![init_val; head_dim]),
+            k_norm_weight: Some(vec![init_val; head_dim]),
+            qk_norm_eps: rms_norm_eps,
+            qk_norm_one_plus: one_plus,
+        }
+    }
+
+    pub(crate) fn new_with_qk_norm_placeholder(
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rms_norm_eps: f32,
+        one_plus: bool,
+    ) -> Self {
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let init_val = if one_plus { 0.0 } else { 1.0 };
+
+        Self {
+            q_proj: Linear::new_placeholder(hidden_size, q_dim),
+            k_proj: Linear::new_placeholder(hidden_size, kv_dim),
+            v_proj: Linear::new_placeholder(hidden_size, kv_dim),
+            o_proj: Linear::new_placeholder(q_dim, hidden_size),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            gqa_group_size: num_heads / num_kv_heads,
+            output_gate: false,
+            q_norm_weight: Some(vec![init_val; head_dim]),
+            k_norm_weight: Some(vec![init_val; head_dim]),
+            qk_norm_eps: rms_norm_eps,
+            qk_norm_one_plus: one_plus,
         }
     }
 
@@ -249,6 +342,10 @@ impl Attention {
             k_proj: Linear::new(hidden_size, kv_dim),
             v_proj: Linear::new(hidden_size, kv_dim),
             o_proj: Linear::new(q_dim, hidden_size),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -257,6 +354,7 @@ impl Attention {
             q_norm_weight: Some(vec![0.0; head_dim]),
             k_norm_weight: Some(vec![0.0; head_dim]),
             qk_norm_eps: rms_norm_eps,
+            qk_norm_one_plus: true,
         }
     }
 
@@ -275,6 +373,10 @@ impl Attention {
             k_proj: Linear::new_placeholder(hidden_size, kv_dim),
             v_proj: Linear::new_placeholder(hidden_size, kv_dim),
             o_proj: Linear::new_placeholder(q_dim, hidden_size),
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
             num_heads,
             num_kv_heads,
             head_dim,
@@ -283,6 +385,7 @@ impl Attention {
             q_norm_weight: Some(vec![0.0; head_dim]),
             k_norm_weight: Some(vec![0.0; head_dim]),
             qk_norm_eps: rms_norm_eps,
+            qk_norm_one_plus: true,
         }
     }
 
@@ -419,12 +522,21 @@ impl Attention {
         let mut k = vec![0.0f32; kv_dim];
         let mut v = vec![0.0f32; kv_dim];
         self.k_proj.forward(input, &mut k);
+        if let Some(ref kb) = self.k_bias {
+            add_bias_inplace(&mut k, kb);
+        }
         self.v_proj.forward(input, &mut v);
+        if let Some(ref vb) = self.v_bias {
+            add_bias_inplace(&mut v, vb);
+        }
 
         // Project Q (and gate if output_gate)
         let (mut q, gate) = if self.output_gate {
             let mut q_gate = vec![0.0f32; q_dim * 2];
             self.q_proj.forward(input, &mut q_gate);
+            if let Some(ref qb) = self.q_bias {
+                add_bias_inplace(&mut q_gate, qb);
+            }
             let mut q = vec![0.0f32; q_dim];
             let mut gate = vec![0.0f32; q_dim];
             for h in 0..self.num_heads {
@@ -440,20 +552,33 @@ impl Attention {
         } else {
             let mut q = vec![0.0f32; q_dim];
             self.q_proj.forward(input, &mut q);
+            if let Some(ref qb) = self.q_bias {
+                add_bias_inplace(&mut q, qb);
+            }
             (q, None)
         };
 
-        // Apply per-head Q/K RMSNorm if present (Qwen3.5, uses 1+weight scaling)
+        // Apply per-head Q/K RMSNorm if present (standard for Qwen3, 1+weight for Qwen3.5)
         if let Some(ref qw) = self.q_norm_weight {
             for h in 0..self.num_heads {
                 let offset = h * self.head_dim;
-                rms_norm_one_plus(&mut q[offset..offset + self.head_dim], qw, self.qk_norm_eps);
+                apply_qk_norm_head(
+                    &mut q[offset..offset + self.head_dim],
+                    qw,
+                    self.qk_norm_eps,
+                    self.qk_norm_one_plus,
+                );
             }
         }
         if let Some(ref kw) = self.k_norm_weight {
             for h in 0..self.num_kv_heads {
                 let offset = h * self.head_dim;
-                rms_norm_one_plus(&mut k[offset..offset + self.head_dim], kw, self.qk_norm_eps);
+                apply_qk_norm_head(
+                    &mut k[offset..offset + self.head_dim],
+                    kw,
+                    self.qk_norm_eps,
+                    self.qk_norm_one_plus,
+                );
             }
         }
 
@@ -550,6 +675,10 @@ impl Attention {
         // Output projection
         output.iter_mut().for_each(|v| *v = 0.0);
         self.o_proj.forward(&attn_concat, output);
+        if let Some(ref ob) = self.o_bias {
+            let hidden_size = self.o_proj.out_features();
+            add_bias_inplace(&mut output[..hidden_size], ob);
+        }
     }
 
     /// Forward pass using pre-allocated scratch buffers (dense KV attention).
@@ -585,11 +714,20 @@ impl Attention {
 
         // Project K, V
         self.k_proj.forward(input, &mut scratch.k[..kv_dim]);
+        if let Some(ref kb) = self.k_bias {
+            add_bias_inplace(&mut scratch.k[..kv_dim], kb);
+        }
         self.v_proj.forward(input, &mut scratch.v[..kv_dim]);
+        if let Some(ref vb) = self.v_bias {
+            add_bias_inplace(&mut scratch.v[..kv_dim], vb);
+        }
 
         // Project Q (and gate if output_gate)
         let has_gate = if self.output_gate {
             self.q_proj.forward(input, &mut scratch.q_gate[..q_dim * 2]);
+            if let Some(ref qb) = self.q_bias {
+                add_bias_inplace(&mut scratch.q_gate[..q_dim * 2], qb);
+            }
             for h in 0..self.num_heads {
                 let src_offset = h * self.head_dim * 2;
                 let dst_offset = h * self.head_dim;
@@ -602,6 +740,9 @@ impl Attention {
             true
         } else {
             self.q_proj.forward(input, &mut scratch.q[..q_dim]);
+            if let Some(ref qb) = self.q_bias {
+                add_bias_inplace(&mut scratch.q[..q_dim], qb);
+            }
             false
         };
 
@@ -609,20 +750,22 @@ impl Attention {
         if let Some(ref qw) = self.q_norm_weight {
             for h in 0..self.num_heads {
                 let offset = h * self.head_dim;
-                rms_norm_one_plus(
+                apply_qk_norm_head(
                     &mut scratch.q[offset..offset + self.head_dim],
                     qw,
                     self.qk_norm_eps,
+                    self.qk_norm_one_plus,
                 );
             }
         }
         if let Some(ref kw) = self.k_norm_weight {
             for h in 0..self.num_kv_heads {
                 let offset = h * self.head_dim;
-                rms_norm_one_plus(
+                apply_qk_norm_head(
                     &mut scratch.k[offset..offset + self.head_dim],
                     kw,
                     self.qk_norm_eps,
+                    self.qk_norm_one_plus,
                 );
             }
         }
@@ -710,6 +853,10 @@ impl Attention {
         // Output projection
         output.iter_mut().for_each(|v| *v = 0.0);
         self.o_proj.forward(&scratch.attn_concat[..q_dim], output);
+        if let Some(ref ob) = self.o_bias {
+            let hidden_size = self.o_proj.out_features();
+            add_bias_inplace(&mut output[..hidden_size], ob);
+        }
     }
 
     /// Batched causal prefill forward pass for `batch_len` contiguous tokens starting
@@ -753,12 +900,27 @@ impl Attention {
         let mut k_all = vec![0.0f32; batch_len * kv_dim];
         let mut v_all = vec![0.0f32; batch_len * kv_dim];
         self.k_proj.forward_batch(input, batch_len, &mut k_all);
+        if let Some(ref kb) = self.k_bias {
+            for t in 0..batch_len {
+                add_bias_inplace(&mut k_all[t * kv_dim..(t + 1) * kv_dim], kb);
+            }
+        }
         self.v_proj.forward_batch(input, batch_len, &mut v_all);
+        if let Some(ref vb) = self.v_bias {
+            for t in 0..batch_len {
+                add_bias_inplace(&mut v_all[t * kv_dim..(t + 1) * kv_dim], vb);
+            }
+        }
 
         // 2. Batched Q (and optional output gate) projection
         let (mut q_all, gate_all) = if self.output_gate {
             let mut qg_all = vec![0.0f32; batch_len * q_dim * 2];
             self.q_proj.forward_batch(input, batch_len, &mut qg_all);
+            if let Some(ref qb) = self.q_bias {
+                for t in 0..batch_len {
+                    add_bias_inplace(&mut qg_all[t * q_dim * 2..(t + 1) * q_dim * 2], qb);
+                }
+            }
             let mut q_all = vec![0.0f32; batch_len * q_dim];
             let mut gate_all = vec![0.0f32; batch_len * q_dim];
             for t in 0..batch_len {
@@ -778,6 +940,11 @@ impl Attention {
         } else {
             let mut q_all = vec![0.0f32; batch_len * q_dim];
             self.q_proj.forward_batch(input, batch_len, &mut q_all);
+            if let Some(ref qb) = self.q_bias {
+                for t in 0..batch_len {
+                    add_bias_inplace(&mut q_all[t * q_dim..(t + 1) * q_dim], qb);
+                }
+            }
             (q_all, None)
         };
 
@@ -792,13 +959,23 @@ impl Attention {
             if let Some(ref qw) = self.q_norm_weight {
                 for h in 0..self.num_heads {
                     let off = h * self.head_dim;
-                    rms_norm_one_plus(&mut q_tok[off..off + self.head_dim], qw, self.qk_norm_eps);
+                    apply_qk_norm_head(
+                        &mut q_tok[off..off + self.head_dim],
+                        qw,
+                        self.qk_norm_eps,
+                        self.qk_norm_one_plus,
+                    );
                 }
             }
             if let Some(ref kw) = self.k_norm_weight {
                 for h in 0..self.num_kv_heads {
                     let off = h * self.head_dim;
-                    rms_norm_one_plus(&mut k_tok[off..off + self.head_dim], kw, self.qk_norm_eps);
+                    apply_qk_norm_head(
+                        &mut k_tok[off..off + self.head_dim],
+                        kw,
+                        self.qk_norm_eps,
+                        self.qk_norm_one_plus,
+                    );
                 }
             }
 
@@ -1073,6 +1250,11 @@ impl Attention {
 
         // 6. Batched output projection
         self.o_proj.forward_batch(&attn_concat, batch_len, output);
+        if let Some(ref ob) = self.o_bias {
+            for t in 0..batch_len {
+                add_bias_inplace(&mut output[t * hidden_size..(t + 1) * hidden_size], ob);
+            }
+        }
     }
 }
 
@@ -1434,7 +1616,29 @@ impl AttentionScratch {
     }
 }
 
-/// In-place RMSNorm with (1 + weight) scaling (shared with sparse_attention).
+#[inline]
+fn add_bias_inplace(dst: &mut [f32], bias: &[f32]) {
+    debug_assert_eq!(dst.len(), bias.len());
+    for (d, &b) in dst.iter_mut().zip(bias.iter()) {
+        *d += b;
+    }
+}
+
+/// In-place standard RMSNorm: `x_i = x_i / rms * weight_i` (Qwen3 per-head Q/K norm).
+pub(crate) fn rms_norm_standard(x: &mut [f32], weight: &[f32], eps: f32) {
+    let n = x.len();
+    debug_assert_eq!(n, weight.len());
+
+    let sum_sq = dense_dot_dense_simd(x, x);
+    let rms = (sum_sq / n as f32 + eps).sqrt();
+    let inv_rms = 1.0 / rms;
+
+    for (xi, &wi) in x.iter_mut().zip(weight.iter()) {
+        *xi = *xi * inv_rms * wi;
+    }
+}
+
+/// In-place RMSNorm with (1 + weight) scaling (Qwen3.5 per-head Q/K norm; shared with sparse_attention).
 pub(crate) fn rms_norm_one_plus(x: &mut [f32], weight: &[f32], eps: f32) {
     let n = x.len();
     debug_assert_eq!(n, weight.len());
@@ -1445,6 +1649,15 @@ pub(crate) fn rms_norm_one_plus(x: &mut [f32], weight: &[f32], eps: f32) {
 
     for (xi, &wi) in x.iter_mut().zip(weight.iter()) {
         *xi = *xi * inv_rms * (1.0 + wi);
+    }
+}
+
+#[inline]
+fn apply_qk_norm_head(x: &mut [f32], weight: &[f32], eps: f32, one_plus: bool) {
+    if one_plus {
+        rms_norm_one_plus(x, weight, eps);
+    } else {
+        rms_norm_standard(x, weight, eps);
     }
 }
 
@@ -1593,6 +1806,28 @@ mod tests {
         rms_norm_one_plus(&mut x, &weight, 1e-6);
         for (a, b) in x.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn test_rms_norm_standard_vs_one_plus() {
+        let weight = vec![0.5, 1.5, 2.0, -0.5];
+        let input = vec![1.0, 2.0, 3.0, 4.0];
+        let expected_rms = (7.5f32 + 1e-6).sqrt();
+
+        let mut x_std = input.clone();
+        rms_norm_standard(&mut x_std, &weight, 1e-6);
+        for i in 0..4 {
+            let expected = input[i] / expected_rms * weight[i];
+            assert!((x_std[i] - expected).abs() < 1e-5, "std[{i}]: {} != {expected}", x_std[i]);
+        }
+
+        let mut x_op = input.clone();
+        rms_norm_one_plus(&mut x_op, &weight, 1e-6);
+        for i in 0..4 {
+            let expected = input[i] / expected_rms * (1.0 + weight[i]);
+            assert!((x_op[i] - expected).abs() < 1e-5, "one_plus[{i}]: {} != {expected}", x_op[i]);
+            assert!((x_std[i] - x_op[i]).abs() > 0.1, "std and one_plus must differ");
         }
     }
 
@@ -1989,6 +2224,86 @@ mod tests {
             assert!(
                 (seq_out[i] - batch_out[i]).abs() < 1e-4,
                 "tropical batch mismatch at idx {i}: seq={} batch={}",
+                seq_out[i],
+                batch_out[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_attention_qkv_and_o_bias_buffered_and_batch_parity() {
+        let (hidden_size, num_heads, num_kv_heads, head_dim) = (16, 4, 2, 4);
+        let mut attn = Attention::new(hidden_size, num_heads, num_kv_heads, head_dim);
+        for r in 0..attn.q_proj.out_features() {
+            let row: Vec<f32> = (0..hidden_size)
+                .map(|c| ((r * 3 + c) as f32 * 0.1).sin() * 0.2)
+                .collect();
+            attn.q_proj.weights.set_weights(r, &row);
+        }
+        for r in 0..attn.k_proj.out_features() {
+            let row: Vec<f32> = (0..hidden_size)
+                .map(|c| ((r * 5 + c) as f32 * 0.1).cos() * 0.2)
+                .collect();
+            attn.k_proj.weights.set_weights(r, &row);
+            attn.v_proj.weights.set_weights(r, &row);
+        }
+        for r in 0..attn.o_proj.out_features() {
+            let row: Vec<f32> = (0..attn.o_proj.in_features())
+                .map(|c| ((r + c * 2) as f32 * 0.1).sin() * 0.2)
+                .collect();
+            attn.o_proj.weights.set_weights(r, &row);
+        }
+        attn.q_bias = Some((0..num_heads * head_dim).map(|i| (i as f32 * 0.19).sin() * 0.3).collect());
+        attn.k_bias = Some((0..num_kv_heads * head_dim).map(|i| (i as f32 * 0.23).cos() * 0.3).collect());
+        attn.v_bias = Some((0..num_kv_heads * head_dim).map(|i| (i as f32 * 0.17).sin() * 0.4).collect());
+        attn.o_bias = Some((0..hidden_size).map(|i| (i as f32 * 0.29).cos() * 0.25).collect());
+
+        let rope = RotaryEmbedding::new(head_dim, 32, 10000.0);
+        let seq_len = 6;
+        let inputs: Vec<f32> = (0..seq_len * hidden_size)
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+
+        let mut kv_seq = KvCache::new(num_kv_heads, 32, head_dim);
+        let mut seq_out = vec![0.0f32; seq_len * hidden_size];
+        for t in 0..seq_len {
+            attn.forward_into(
+                &inputs[t * hidden_size..(t + 1) * hidden_size],
+                t,
+                &rope,
+                &mut kv_seq,
+                &mut seq_out[t * hidden_size..(t + 1) * hidden_size],
+            );
+        }
+
+        let mut kv_buf = KvCache::new(num_kv_heads, 32, head_dim);
+        let mut buf_out = vec![0.0f32; seq_len * hidden_size];
+        let mut scratch = AttentionScratch::new(num_heads, num_kv_heads, head_dim, 32, false);
+        for t in 0..seq_len {
+            attn.forward_into_buffered(
+                &inputs[t * hidden_size..(t + 1) * hidden_size],
+                t,
+                &rope,
+                &mut kv_buf,
+                &mut buf_out[t * hidden_size..(t + 1) * hidden_size],
+                &mut scratch,
+            );
+        }
+
+        let mut kv_batch = KvCache::new(num_kv_heads, 32, head_dim);
+        let mut batch_out = vec![0.0f32; seq_len * hidden_size];
+        attn.forward_batch_into(&inputs, seq_len, 0, &rope, &mut kv_batch, &mut batch_out, None);
+
+        for i in 0..seq_out.len() {
+            assert!(
+                (seq_out[i] - buf_out[i]).abs() < 1e-6,
+                "buffered mismatch at {i}: seq={} buf={}",
+                seq_out[i],
+                buf_out[i]
+            );
+            assert!(
+                (seq_out[i] - batch_out[i]).abs() < 1e-4,
+                "batch mismatch at {i}: seq={} batch={}",
                 seq_out[i],
                 batch_out[i]
             );

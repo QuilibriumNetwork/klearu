@@ -49,9 +49,12 @@ const SETTING_KEYS = [
   'image.exotic_attn',
   'image.exotic_attn_param',
   'image.amg_denoise',
+  'image.wavelet_smooth',
   'image.deepcache',
   'image.tome_ratio',
   'image.gpu_backend',
+  'image.temporal_cache_threshold',
+  'image.temporal_cache_mode',
 ] as const;
 
 type SettingKey = typeof SETTING_KEYS[number];
@@ -81,9 +84,12 @@ interface ImageSettings {
   'image.exotic_attn'?: string;
   'image.exotic_attn_param'?: string;
   'image.amg_denoise'?: string;
+  'image.wavelet_smooth'?: string;
   'image.deepcache'?: string;
   'image.tome_ratio'?: string;
   'image.gpu_backend'?: string;
+  'image.temporal_cache_threshold'?: string;
+  'image.temporal_cache_mode'?: string;
 }
 
 export default function ImagePanel({ onUseAsInput }: { onUseAsInput?: (img: StoredImage) => void } = {}) {
@@ -351,9 +357,28 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
   const [showAllRaw, setShowAllRaw] = useState(false);
   const [attnParamDraft, setAttnParamDraft] = useState(settings['image.exotic_attn_param'] || '');
 
+  const waveletPresetSet = useMemo(() => new Set(['', '3:16:0:1.0:0.005', '3:16:0:1.0:0.01']), []);
+  const normalizeWavelet = (raw?: string) => {
+    const t = (raw || '').trim();
+    return (t === '' || t === 'none' || t === 'off' || t === '0' || t === 'false') ? '' : t;
+  };
+  const waveletSmoothVal = normalizeWavelet(settings['image.wavelet_smooth']);
+  const [waveletCustomMode, setWaveletCustomMode] = useState(
+    () => waveletSmoothVal !== '' && !waveletPresetSet.has(waveletSmoothVal),
+  );
+  const [waveletCustomDraft, setWaveletCustomDraft] = useState(waveletSmoothVal);
+
   useEffect(() => {
     setAttnParamDraft(settings['image.exotic_attn_param'] || '');
   }, [settings['image.exotic_attn_param']]);
+
+  useEffect(() => {
+    const norm = normalizeWavelet(settings['image.wavelet_smooth']);
+    setWaveletCustomDraft(norm);
+    if (norm !== '' && !waveletPresetSet.has(norm)) {
+      setWaveletCustomMode(true);
+    }
+  }, [settings['image.wavelet_smooth'], waveletPresetSet]);
 
   const weightQuantVal = settings['image.weight_quant'] || 'bf16';
   const wyRankVal = settings['image.wy_rank'] || '0';
@@ -363,12 +388,16 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
   const deepcacheVal = settings['image.deepcache'] || '0';
   const tomeRatioVal = settings['image.tome_ratio'] || '';
   const gpuBackendVal = settings['image.gpu_backend'] || 'auto';
+  const temporalCacheThreshVal = settings['image.temporal_cache_threshold'] || '';
+  const temporalCacheModeVal = settings['image.temporal_cache_mode'] || 'aaa';
   const hasExoticAccel =
-    (weightQuantVal !== 'bf16' && weightQuantVal !== 'none')
+    temporalCacheThreshVal !== ''
+    || (weightQuantVal !== 'bf16' && weightQuantVal !== 'none')
     || (wyRankVal !== '0' && wyRankVal !== '')
     || (textEncoderQuantVal !== 'none' && textEncoderQuantVal !== '')
     || (exoticAttnVal !== 'none' && exoticAttnVal !== '')
     || (amgDenoiseVal !== 'none' && amgDenoiseVal !== '')
+    || waveletSmoothVal !== ''
     || (deepcacheVal !== '0' && deepcacheVal !== '')
     || tomeRatioVal !== ''
     || (gpuBackendVal !== 'auto' && gpuBackendVal !== '');
@@ -871,6 +900,34 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
           <div className="space-y-2 pl-2 border-l border-gray-800">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div className="flex items-center gap-2">
+                <label className="text-xs text-gray-300 w-36 shrink-0">Temporal step cache</label>
+                <select
+                  value={temporalCacheThreshVal}
+                  onChange={(e) => onSet('image.temporal_cache_threshold', e.target.value)}
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                  title="Accelerates HiDream, Flux, and Krea 2 denoising steps without reloading weights"
+                >
+                  <option value="">Off (exact)</option>
+                  <option value="0.15">Conservative (0.15, ~1.6×)</option>
+                  <option value="0.25">Fast (0.25, ~2.2×)</option>
+                  <option value="0.35">Aggressive (0.35, ~2.8×)</option>
+                </select>
+              </div>
+              {temporalCacheThreshVal !== '' && (
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-gray-300 w-36 shrink-0">Cache extrapolator</label>
+                  <select
+                    value={temporalCacheModeVal}
+                    onChange={(e) => onSet('image.temporal_cache_mode', e.target.value)}
+                    className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                  >
+                    <option value="aaa">AAA Rational (recommended)</option>
+                    <option value="loewner">Loewner Rational</option>
+                    <option value="taylor">TaylorSeer (2nd-order poly)</option>
+                  </select>
+                </div>
+              )}
+              <div className="flex items-center gap-2">
                 <label className="text-xs text-gray-300 w-36 shrink-0">GPU backend</label>
                 <select
                   value={gpuBackendVal}
@@ -984,6 +1041,57 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
                 </select>
               </div>
               <div className="flex items-center gap-2">
+                <label
+                  className="text-xs text-gray-300 w-36 shrink-0"
+                  title="System S Chebyshev band-selective wavelet shrinkage: stabilizes DeepCache and low-band noise while preserving high-frequency texture unlike raw AMG smoothing"
+                >
+                  Wavelet shrinkage (S)
+                </label>
+                <select
+                  value={waveletCustomMode ? '__custom__' : (waveletPresetSet.has(waveletSmoothVal) ? waveletSmoothVal : '__custom__')}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === '__custom__') {
+                      setWaveletCustomMode(true);
+                    } else {
+                      setWaveletCustomMode(false);
+                      onSet('image.wavelet_smooth', v);
+                    }
+                  }}
+                  title="Recommended: Gentle Shrinkage (3:16:0:1.0:0.005) stabilizes DeepCache while preserving high-frequency texture unlike raw AMG smoothing"
+                  className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                >
+                  <option value="">Off</option>
+                  <option value="3:16:0:1.0:0.005">Gentle Shrinkage — DeepCache Stabilizer (3:16:0:1.0:0.005)</option>
+                  <option value="3:16:0:1.0:0.01">Medium Shrinkage (3:16:0:1.0:0.01)</option>
+                  <option value="__custom__">Custom…</option>
+                </select>
+              </div>
+              {waveletCustomMode && (
+                <div className="flex items-center gap-2">
+                  <label className="text-xs text-gray-300 w-36 shrink-0">Wavelet spec</label>
+                  <input
+                    value={waveletCustomDraft}
+                    placeholder="<scales:order:cutoff:gain[:tau[:end_frac]]>"
+                    title="Format: scales:order:cutoff:gain[:tau[:end_frac]] (e.g. 3:16:0:1.0:0.005)"
+                    onChange={(e) => setWaveletCustomDraft(e.target.value)}
+                    onBlur={() => {
+                      const trimmed = waveletCustomDraft.trim();
+                      if (trimmed !== (settings['image.wavelet_smooth'] || '').trim()) {
+                        onSet('image.wavelet_smooth', trimmed);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        onSet('image.wavelet_smooth', waveletCustomDraft.trim());
+                      }
+                    }}
+                    className="flex-1 min-w-0 bg-gray-800 border border-gray-700 rounded px-2 py-1 text-xs text-gray-100"
+                  />
+                </div>
+              )}
+              <div className="flex items-center gap-2">
                 <label className="text-xs text-gray-300 w-36 shrink-0">SD DeepCache</label>
                 <select
                   value={deepcacheVal}
@@ -1009,7 +1117,7 @@ function SettingsBlock({ settings, checkpointInfo, onSet, onSetMany, onClose }: 
               </div>
             </div>
             <div className="text-[11px] text-gray-500">
-              GPU backend, weight, WY, and text-encoder quantization reload cached weights on next generate; attention, AMG, DeepCache, and ToMe apply immediately.
+              GPU backend, weight, WY, and text-encoder quantization reload cached weights on next generate; temporal step cache (HiDream/Flux/Krea 2), attention, AMG, System S wavelet shrinkage, DeepCache, and ToMe apply immediately.
             </div>
           </div>
         )}

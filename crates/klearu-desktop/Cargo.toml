@@ -12,8 +12,9 @@ path = "src/lib.rs"
 
 [features]
 default = []
-cuda = ["klearu-llm/cuda", "klearu-diffusion/cuda", "klearu-vision/cuda"]
-hip = ["klearu-llm/hip", "klearu-diffusion/hip", "klearu-vision/hip"]
+cuda = ["klearu-accel/cuda", "klearu-llm/cuda", "klearu-diffusion/cuda", "klearu-vision/cuda", "klearu-audio/cuda"]
+hip = ["klearu-accel/hip", "klearu-llm/hip", "klearu-diffusion/hip", "klearu-vision/hip", "klearu-audio/hip"]
+metal = ["klearu-accel/metal", "klearu-llm/metal", "klearu-diffusion/metal", "klearu-audio/metal"]
 
 [dependencies]
 tauri = { workspace = true }
@@ -25,6 +26,9 @@ tauri-plugin-shell = { workspace = true }
 klearu-llm = { workspace = true }
 klearu-vision = { workspace = true }
 klearu-diffusion = { workspace = true, features = ["image-io"] }
+klearu-audio = { workspace = true }
+klearu-accel = { workspace = true }
+klearu-image = { workspace = true }
 image = "0.25"
 # base64 for embedding generated PNGs as `data:` URIs when incognito is
 # active (no disk path available).
@@ -38,8 +42,11 @@ base64 = "0.22"
 # `accelerate` routes the CPU matmul path (T5/CLIP text encoders, VAE attn)
 # through Apple's AMX-backed cblas_sgemm — without it those fall to the slow
 # pure-Rust matrixmultiply backend (e.g. T5-XXL encode was ~12 min). `metal`
-# handles the GPU-resident Flux/HiDream transformers + VAE.
+# handles GPU-resident LLMs (DeepSeek-V4.1 / Qwen / Llama) + Flux/HiDream + VAE.
+klearu-accel = { workspace = true, features = ["metal"] }
+klearu-llm = { workspace = true, features = ["metal"] }
 klearu-diffusion = { workspace = true, features = ["metal", "image-io", "accelerate"] }
+klearu-audio = { workspace = true, features = ["metal"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

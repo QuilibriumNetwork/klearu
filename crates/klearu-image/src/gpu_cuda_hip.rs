@@ -33,6 +33,7 @@ use crate::flow::sample::{flow_time_schedule, FlowSampleConfig, OdeSolver};
 use crate::model::{
     ImageBlock, ImageTransformer, ImageTransformerConfig, LinearNoBias, RopeState,
 };
+use crate::port_hamiltonian::PortHamiltonianStack;
 use crate::sample::{build_prefix, sample_from_logits, SampleConfig, SplitMix64};
 use crate::sparse_attention::build_tropical_keep_list;
 
@@ -1300,6 +1301,7 @@ enum CudaHipFlowMlp {
     },
     Etf(CudaHipEtfMlp),
     Symplectic(CudaHipSymplecticStack),
+    PortHamiltonian(PortHamiltonianStack),
 }
 
 struct CudaHipFlowBlock {
@@ -1332,6 +1334,8 @@ impl CudaHipFlowBlock {
             CudaHipFlowMlp::Etf(CudaHipEtfMlp::from_etf(dev, etf)?)
         } else if let Some(ref symp) = blk.symplectic {
             CudaHipFlowMlp::Symplectic(CudaHipSymplecticStack::from_stack(dev, symp)?)
+        } else if let Some(ref ph) = blk.ph_mlp {
+            CudaHipFlowMlp::PortHamiltonian(ph.clone())
         } else {
             CudaHipFlowMlp::SwiGlu {
                 gu: CudaHipLinear::from_flow_linear(dev, &blk.mlp_gu)?,
@@ -1859,6 +1863,11 @@ impl CudaHipFlowTransformer {
                 }
                 CudaHipFlowMlp::Etf(etf) => etf.apply(dev, &h_buf, bs)?,
                 CudaHipFlowMlp::Symplectic(symp) => symp.apply(dev, &h_buf, bs)?,
+                CudaHipFlowMlp::PortHamiltonian(ph) => {
+                    let h_cpu = dev.download_bf16_as_f32(&h_buf, bs * d)?;
+                    let (out_cpu, _) = ph.forward_batch(&h_cpu, None, bs);
+                    dev.upload_f32_as_bf16(&out_cpu)?
+                }
             };
             scratch.gate_add(dev, &x, &mlp_out, &mod_l, 6 * d, 5 * d, batch, s, d)?;
         }

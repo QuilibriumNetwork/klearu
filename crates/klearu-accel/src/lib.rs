@@ -11,14 +11,37 @@
 //! - **memory**: Cache-line-aligned contiguous weight storage for vectorized
 //!   access patterns.
 
+pub mod balanced_truncation;
 pub mod bf16;
+pub mod birkhoff;
 pub mod blas;
+pub mod bregman;
+pub mod carleman;
 pub mod e8;
 pub mod etf;
+pub mod fp8_mxfp4;
+pub mod fractional_ssm;
 pub mod gpu;
+pub mod grassmann;
+pub mod gromov_wasserstein;
+pub mod hodge;
+pub mod hutchinson;
 pub mod ldr;
 pub mod leech;
+pub mod lorentz;
 pub mod memory;
+pub mod moe_compress;
+pub mod perron_frobenius;
+pub mod pga;
+pub mod randomized_la;
+pub mod riccati;
+pub mod rkhs_cme;
+pub mod schur_ssm;
+pub mod signature;
 pub mod simd;
+pub mod sylvester;
+pub mod tensor_train;
 pub mod tropical;
+pub mod wavelet;
 pub mod wy;
+pub mod zolotarev;

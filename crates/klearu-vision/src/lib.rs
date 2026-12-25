@@ -21,4 +21,12 @@ pub use model::convnext::ConvNextModel;
 pub use model::swin::SwinModel;
 pub use model::hiera::HieraModel;
 pub use model::eva02::EVA02Model;
+pub use model::jepa::{
+    IJepaConfig, IJepaModel, JepaConfig, JepaLinear, JepaModel, LeJepaConfig, LeJepaModel,
+    MixedLeechStats, QuantizationReport, Rope3d, Rope3dConvention, SigRegProjector, VJepa2Config,
+    VJepa2Model, VJepa2Predictor,
+};
+pub use weight::{
+    load_ijepa_model, load_jepa_from_dir, load_lejepa_model, load_vjepa2_model,
+};
 pub use preprocess::PreprocessConfig;

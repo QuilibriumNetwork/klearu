@@ -63,12 +63,15 @@ impl MotionModules {
         Self { down, mid, up }
     }
 
-    /// Build for SD 1.5 layout.
+    /// Build for SD 1.5 AnimateDiff motion adapter layout (v1.5 v2 / v3).
     ///
-    /// SD 1.5 block layout:
-    ///   down: [320(2,no-attn), 640(2,attn), 1280(2,attn), 1280(2,no-attn)]
-    ///   mid: 1280 (1 attn)
-    ///   up: [1280(3,no-attn), 1280(3,attn), 640(3,attn), 320(3,no-attn)]
+    /// Actual adapter layout (verified against `guoyww/animatediff-motion-adapter-v1-5-3`
+    /// `diffusion_pytorch_model.safetensors`, 540 tensors across 20 motion modules):
+    ///   down_blocks: [320×2, 640×2, 1280×2, 1280×2] — motion modules at ALL 4 blocks
+    ///   mid_block:   NONE in v3 (adapters with `mid_block.motion_modules.*` are
+    ///                allocated on demand by `load_motion_adapter` so unloaded mid
+    ///                modules never inject spurious identity residuals)
+    ///   up_blocks:   [1280×3, 1280×3, 640×3, 320×3] — motion modules at ALL 4 blocks
     pub fn sd15_default(max_frames: usize) -> Self {
         let num_heads = 8;
         let num_layers = 1;
@@ -83,19 +86,30 @@ impl MotionModules {
         };
 
         let down = vec![
-            vec![],          // block 0: 320, no attn
-            make(640, 2),    // block 1: 640, attn
-            make(1280, 2),   // block 2: 1280, attn
-            vec![],          // block 3: 1280, no attn
+            make(320, 2),   // block 0: 320
+            make(640, 2),   // block 1: 640
+            make(1280, 2),  // block 2: 1280
+            make(1280, 2),  // block 3: 1280
         ];
-        let mid = make(1280, 1);
+        // No mid-block motion module in AnimateDiff v1.5 v3 (leaving an unloaded
+        // identity-initialized TemporalTransformer in `mid` would double activations).
+        // `load_motion_adapter` allocates `mid` dynamically if the file contains
+        // `mid_block.motion_modules.*` weights (e.g. AnimateDiff v2).
+        let mid = vec![];
         let up = vec![
-            vec![],          // block 0: 1280, no attn
-            make(1280, 3),   // block 1: 1280, attn
-            make(640, 3),    // block 2: 640, attn
-            vec![],          // block 3: 320, no attn
+            make(1280, 3),  // block 0: 1280
+            make(1280, 3),  // block 1: 1280
+            make(640, 3),   // block 2: 640
+            make(320, 3),   // block 3: 320
         ];
 
         Self { down, mid, up }
+    }
+
+    /// Total number of injected [`TemporalTransformer`] modules across down, mid, and up blocks.
+    pub fn module_count(&self) -> usize {
+        self.down.iter().map(Vec::len).sum::<usize>()
+            + self.mid.len()
+            + self.up.iter().map(Vec::len).sum::<usize>()
     }
 }

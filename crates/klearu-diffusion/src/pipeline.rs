@@ -760,6 +760,10 @@ pub fn generate(
     //    native), naive img2img / inpaint (x0 + per-step blend), and
     //    native-inpaint (9-channel UNet feed + no per-step blend).
     let amg_cfg = crate::exotic_attn::AmgDenoiseConfig::from_env();
+    let wavelet_cfg = WaveletSmoothConfig::from_env();
+    let wavelet_denoiser = wavelet_cfg
+        .as_ref()
+        .and_then(|cfg| cfg.build_denoiser().ok());
     residents.unet.reset_deepcache();
     let timesteps: Vec<i64> = scheduler.timesteps().to_vec();
     for (step_idx, &_t) in timesteps.iter().enumerate() {
@@ -949,6 +953,11 @@ pub fn generate(
                 );
             }
         }
+        if let (Some(ref w_cfg), Some(ref w_den)) = (&wavelet_cfg, &wavelet_denoiser) {
+            if w_cfg.should_apply(step_idx, total_steps) {
+                apply_wavelet_smooth_chw(&mut latent, latent_c, latent_h, latent_w, w_den);
+            }
+        }
 
         // ===== Per-step blend (naive img2img / inpaint only) =====
         // Replace the unmasked region with q_sample(init_latent_x0, t_next)
@@ -1049,174 +1058,225 @@ pub struct VideoRequest {
     pub cond_bias: Option<Vec<f32>>,
 }
 
-/// Generate a video clip using AnimateDiff temporal attention.
+/// Generate a video clip using AnimateDiff temporal attention (SD 1.5 or SDXL).
 ///
-/// The SDXL UNet processes all frames simultaneously:
+/// The UNet processes all frames simultaneously:
 /// `[batch * num_frames, C, H, W]` for the latent, with temporal
 /// attention attending across the frame axis at each spatial position.
 /// Returns one `GeneratedImage` per frame.
 ///
-/// **Metal**: the spatial UNet blocks (resnet + spatial attention) run
-/// on CPU in this path. A follow-up `generate_video_gpu` variant will
-/// pipe spatial blocks through the existing Metal kernels with CPU
-/// temporal attention in between.
+/// Uses DPM++ 2M Karras by default on SD 1.5 (sharp anatomy & motion with
+/// AnimateDiff v3) and DDIM on SDXL; call [`generate_video_with_sampler`] to
+/// select any sampler/Karras combination explicitly.
 pub fn generate_video(
     residents: &mut SdResidents,
     motion: &crate::animatediff::MotionModules,
     req: &VideoRequest,
+    on_progress: impl FnMut(GenerateProgress),
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<GeneratedVideo> {
+    let (sampler, karras) = match residents.variant {
+        SDVariant::Sdxl => (crate::scheduler::SamplerKind::Ddim, false),
+        _ => (crate::scheduler::SamplerKind::DpmPP2M, true),
+    };
+    generate_video_with_sampler(residents, motion, req, sampler, karras, on_progress, abort)
+}
+
+/// Generate an AnimateDiff video clip (SD 1.5 or SDXL) using an explicit
+/// [`crate::scheduler::SamplerKind`] and Karras sigma flag.
+pub fn generate_video_with_sampler(
+    residents: &mut SdResidents,
+    motion: &crate::animatediff::MotionModules,
+    req: &VideoRequest,
+    sampler: crate::scheduler::SamplerKind,
+    karras: bool,
     mut on_progress: impl FnMut(GenerateProgress),
     abort: &std::sync::atomic::AtomicBool,
 ) -> Result<GeneratedVideo> {
-    use std::sync::atomic::Ordering;
-
     let t_start = std::time::Instant::now();
     let cad = residents.cfg.unet.cross_attention_dim;
     let latent_h = residents.cfg.unet.sample_size;
     let latent_w = latent_h;
     let latent_c = residents.cfg.vae.latent_channels;
     let vae_scale = residents.cfg.vae.scaling_factor;
+    let vae_shift = residents.cfg.vae.shift_factor;
     let img_h = latent_h * 8;
     let img_w = latent_w * 8;
-    let nf = req.num_frames;
+    let nf = req.num_frames.max(1);
     let fps = req.fps.max(1);
+    let is_sdxl = residents.variant == SDVariant::Sdxl;
 
     // 1. CLIP encode (same as image path — prompt is shared across frames).
-    let chunks_l = residents.tok_l.encode_chunks(&req.prompt)
+    let chunks_l = residents
+        .tok_l
+        .encode_chunks(&req.prompt)
         .map_err(|e| DiffusionError::Unsupported(format!("CLIP-L encode: {e}")))?;
     let n_chunks = chunks_l.len();
-    let chunks_g = match residents.tok_g.as_ref() {
-        Some(t) => match t.encode_chunks_with(&req.prompt, 0) {
-            Ok(c) if c.len() == n_chunks => c,
-            _ => chunks_l.clone(),
-        },
-        None => chunks_l.clone(),
-    };
-    let d = residents.dual.as_ref()
-        .ok_or_else(|| DiffusionError::Unsupported("AnimateDiff SDXL requires dual encoder".into()))?;
-    let do_cfg = req.cfg_scale > 1.0 + 1e-6;
-    let (mut text_emb, pooled, neg_pair) = if do_cfg {
-        let mut neg_cl = residents.tok_l.encode_chunks(&req.negative_prompt)
-            .unwrap_or_default();
-        let empty_l = residents.tok_l.encode_chunks("").unwrap_or_default();
-        while neg_cl.len() < n_chunks { neg_cl.push(empty_l[0].clone()); }
-        neg_cl.truncate(n_chunks);
-        let neg_cg = match residents.tok_g.as_ref() {
-            Some(t) => {
-                let mut c = t.encode_chunks_with(&req.negative_prompt, 0)
-                    .unwrap_or_else(|_| neg_cl.clone());
-                let eg = t.encode_chunks_with("", 0).unwrap_or_default();
-                while c.len() < n_chunks && !eg.is_empty() { c.push(eg[0].clone()); }
-                c.truncate(n_chunks);
-                if c.len() != n_chunks { neg_cl.clone() } else { c }
-            }
-            None => neg_cl.clone(),
-        };
-        let ((emb, p), (neg_emb, neg_pooled)) = d
-            .forward_chunked_pair(&chunks_l, &chunks_g, &neg_cl, &neg_cg)
-            .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
-        (emb, p, Some((neg_emb, neg_pooled)))
+    let chunks_g: Vec<Vec<u32>> = if is_sdxl {
+        match residents.tok_g.as_ref() {
+            Some(t) => match t.encode_chunks_with(&req.prompt, 0) {
+                Ok(c) if c.len() == n_chunks => c,
+                _ => chunks_l.clone(),
+            },
+            None => chunks_l.clone(),
+        }
     } else {
-        let (emb, p) = d.forward_chunked(&chunks_l, &chunks_g)
+        chunks_l.clone()
+    };
+
+    let do_cfg = req.cfg_scale > 1.0 + 1e-6;
+    let (mut text_emb, pooled_g, text_emb_uncond, pooled_g_uncond) = if do_cfg {
+        let mut neg_cl = residents
+            .tok_l
+            .encode_chunks(&req.negative_prompt)
+            .map_err(|e| DiffusionError::Unsupported(format!("CLIP-L neg: {e}")))?;
+        let empty_l = residents.tok_l.encode_chunks("").unwrap_or_default();
+        while neg_cl.len() < n_chunks && !empty_l.is_empty() {
+            neg_cl.push(empty_l[0].clone());
+        }
+        neg_cl.truncate(n_chunks);
+        if is_sdxl {
+            let neg_cg = match residents.tok_g.as_ref() {
+                Some(t) => {
+                    let mut c = t
+                        .encode_chunks_with(&req.negative_prompt, 0)
+                        .unwrap_or_else(|_| neg_cl.clone());
+                    let eg = t.encode_chunks_with("", 0).unwrap_or_default();
+                    while c.len() < n_chunks && !eg.is_empty() {
+                        c.push(eg[0].clone());
+                    }
+                    c.truncate(n_chunks);
+                    if c.len() != n_chunks {
+                        neg_cl.clone()
+                    } else {
+                        c
+                    }
+                }
+                None => neg_cl.clone(),
+            };
+            let d = residents.dual.as_ref().ok_or_else(|| {
+                DiffusionError::Unsupported("AnimateDiff SDXL requires dual encoder".into())
+            })?;
+            let ((emb, p), (u_emb, u_p)) = d
+                .forward_chunked_pair(&chunks_l, &chunks_g, &neg_cl, &neg_cg)
+                .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+            (emb, Some(p), Some(u_emb), Some(u_p))
+        } else {
+            let (emb, u_emb) = residents
+                .text_l
+                .forward_chunked_pair(&chunks_l, &neg_cl, None)
+                .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+            (emb, None, Some(u_emb), None)
+        }
+    } else if is_sdxl {
+        let d = residents.dual.as_ref().ok_or_else(|| {
+            DiffusionError::Unsupported("AnimateDiff SDXL requires dual encoder".into())
+        })?;
+        let (emb, p) = d
+            .forward_chunked(&chunks_l, &chunks_g)
             .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
-        (emb, p, None)
+        (emb, Some(p), None, None)
+    } else {
+        let emb = residents
+            .text_l
+            .forward_chunked(&chunks_l, None)
+            .map_err(|e| DiffusionError::Unsupported(format!("text encode: {e}")))?;
+        (emb, None, None, None)
     };
 
     // Cond bias (applied to cond only so CFG preserves the signal).
     if let Some(bias) = &req.cond_bias {
-        if bias.len() == cad {
-            let positions = text_emb.len() / cad;
-            for i in 0..positions {
-                let row = &mut text_emb[i * cad..(i + 1) * cad];
-                for (h, b) in row.iter_mut().zip(bias.iter()) { *h += *b; }
+        if bias.len() != cad {
+            return Err(DiffusionError::Unsupported(format!(
+                "cond_bias length {} != cross_attention_dim {}",
+                bias.len(),
+                cad
+            )));
+        }
+        let positions = text_emb.len() / cad;
+        for i in 0..positions {
+            let row = &mut text_emb[i * cad..(i + 1) * cad];
+            for (h, b) in row.iter_mut().zip(bias.iter()) {
+                *h += *b;
             }
         }
     }
 
-    // For video CFG, we replicate embeddings across `batch * num_frames`.
-    // The UNet sees n = cfg_batch * num_frames total samples.
-    // batch=1 for both cond and uncond → cfg_batch=2, n = 2 * nf.
-    let (text_emb_run, pooled_run, neg_emb_opt, n_unet) = if let Some((neg_emb, neg_pooled)) = neg_pair {
-        let single_emb_len = text_emb.len();
-        let mut run = Vec::with_capacity(single_emb_len * 2 * nf);
-        for _ in 0..nf { run.extend_from_slice(&neg_emb); }
-        for _ in 0..nf { run.extend_from_slice(&text_emb); }
-        let mut pr = Vec::with_capacity(neg_pooled.len() + pooled.len());
-        pr.extend_from_slice(&neg_pooled);
-        pr.extend_from_slice(&pooled);
-        (run, pr, Some(neg_emb), 2 * nf)
+    // Build [cfg_batch * nf, text_seq, cad] text embeddings (uncond × nf, then cond × nf)
+    // and matching SDXL pooled embeddings (empty for SD 1.5).
+    let text_seq = text_emb.len() / cad;
+    let cfg_batch = if do_cfg { 2 } else { 1 };
+    let text_emb_full: Vec<f32> = if let Some(ref neg_emb) = text_emb_uncond {
+        let mut full = Vec::with_capacity((neg_emb.len() + text_emb.len()) * nf);
+        for _ in 0..nf {
+            full.extend_from_slice(neg_emb);
+        }
+        for _ in 0..nf {
+            full.extend_from_slice(&text_emb);
+        }
+        full
     } else {
-        let mut run = Vec::with_capacity(text_emb.len() * nf);
-        for _ in 0..nf { run.extend_from_slice(&text_emb); }
-        (run, pooled.clone(), None, nf)
+        let mut full = Vec::with_capacity(text_emb.len() * nf);
+        for _ in 0..nf {
+            full.extend_from_slice(&text_emb);
+        }
+        full
     };
-    let _ = &text_emb_run;
+    let pooled_full: Vec<f32> = match (&pooled_g_uncond, &pooled_g) {
+        (Some(u), Some(c)) => {
+            let mut full = Vec::with_capacity((u.len() + c.len()) * nf);
+            for _ in 0..nf {
+                full.extend_from_slice(u);
+            }
+            for _ in 0..nf {
+                full.extend_from_slice(c);
+            }
+            full
+        }
+        (None, Some(c)) => {
+            let mut full = Vec::with_capacity(c.len() * nf);
+            for _ in 0..nf {
+                full.extend_from_slice(c);
+            }
+            full
+        }
+        _ => Vec::new(),
+    };
+    let _ = cfg_batch;
 
-    // 2. Scheduler. Video keeps DDIM for now (AnimateDiff was tuned on it).
+    // 2. Scheduler — supports DDIM and multistep DPM++ 2M Karras across all frames cleanly.
+    // AnimateDiff v1.5 motion adapters (v1/v2/v3) are trained on a linear beta schedule
+    // (`beta_start=0.00085, beta_end=0.012, beta_schedule="linear"`), matching Diffusers
+    // `AnimateDiffPipeline`.
+    let mut sched_cfg = residents.cfg.scheduler.clone();
+    if !is_sdxl {
+        sched_cfg.beta_schedule = "linear".to_string();
+    }
     let mut scheduler = crate::scheduler::build_sd_scheduler(
-        crate::scheduler::SamplerKind::Ddim, false, &residents.cfg.scheduler,
+        sampler,
+        karras,
+        &sched_cfg,
     );
-    scheduler.set_timesteps(req.steps);
+    scheduler.set_timesteps(req.steps.max(1));
     let total_steps = scheduler.timesteps().len();
 
-    // 3. Initial noise: [cfg_batch * nf, latent_c, latent_h, latent_w].
-    // For CFG: first nf frames = uncond noise, second nf = cond noise.
-    // Both halves use the same noise (CFG convention).
+    // 3. Initial independent per-frame Gaussian noise: [nf, latent_c, latent_h, latent_w].
     let single_frame_floats = latent_c * latent_h * latent_w;
-    let noise_frames: Vec<Vec<f32>> = (0..nf)
-        .map(|f| deterministic_noise(single_frame_floats, req.seed.wrapping_add(f as u64)))
-        .collect();
-    let mut latent = Vec::with_capacity(n_unet * single_frame_floats);
-    if do_cfg {
-        // uncond half = same noise
-        for f in &noise_frames { latent.extend_from_slice(f); }
-        // cond half = same noise
-        for f in &noise_frames { latent.extend_from_slice(f); }
-    } else {
-        for f in &noise_frames { latent.extend_from_slice(f); }
+    let mut latent = Vec::with_capacity(nf * single_frame_floats);
+    for f in 0..nf {
+        let noise_f = deterministic_noise(single_frame_floats, req.seed.wrapping_add(f as u64));
+        latent.extend_from_slice(&noise_f);
     }
 
-    // 4. Precompute KV cache (reuses neg_emb from step 1 instead of re-encoding!).
-    let text_seq = text_emb.len() / cad;
-    let text_per_frame: Vec<f32> = if let Some(neg_emb) = neg_emb_opt {
-        let mut pf = Vec::with_capacity(neg_emb.len() + text_emb.len());
-        pf.extend_from_slice(&neg_emb);
-        pf.extend_from_slice(&text_emb);
-        pf
-    } else {
-        text_emb.clone()
-    };
-    let cfg_batch = if do_cfg { 2 } else { 1 };
-    // Build the full bf-sized text embedding for the CPU path (which
-    // processes all frames simultaneously) AND the per-frame slice for
-    // the GPU path (which processes one frame at a time).
-    let text_emb_full: Vec<f32> = {
-        let mut full = Vec::with_capacity(text_per_frame.len() * nf);
-        // text_per_frame is [cfg_batch, text_seq, cad]. Replicate each
-        // cfg-half nf times: [uncond × nf, cond × nf].
-        let per_cfg = text_per_frame.len() / cfg_batch;
-        for cb in 0..cfg_batch {
-            for _ in 0..nf {
-                full.extend_from_slice(&text_per_frame[cb * per_cfg..(cb + 1) * per_cfg]);
-            }
-        }
-        full
-    };
-    let pooled_full: Vec<f32> = {
-        let per_cfg = pooled_run.len() / cfg_batch;
-        let mut full = Vec::with_capacity(pooled_run.len() * nf);
-        for cb in 0..cfg_batch {
-            for _ in 0..nf {
-                full.extend_from_slice(&pooled_run[cb * per_cfg..(cb + 1) * per_cfg]);
-            }
-        }
-        full
-    };
-
-    // KV cache: GPU unified path processes n = cfg_batch * nf samples
-    // simultaneously, so precompute only the active backend's cache.
+    // 4. Precompute cross-attention KV cache for the active backend.
+    // Note: when `gpu_residence && do_cfg`, we split uncond (`n=nf`) and cond (`n=nf`)
+    // into two independent GPU passes below, so skip the mismatched `2*nf` precompute.
+    residents.unet.reset_deepcache();
     #[cfg(feature = "metal")]
     if residents.gpu_residence {
-        residents.unet.precompute_text_kv_gpu(&text_emb_full, text_seq);
+        if !do_cfg {
+            residents.unet.precompute_text_kv_gpu(&text_emb_full, text_seq);
+        }
         if crate::unet::transformer_2d::disable_gpu_transformer() {
             residents.unet.precompute_text_kv(&text_emb_full, text_seq);
         }
@@ -1228,100 +1288,135 @@ pub fn generate_video(
         residents.unet.precompute_text_kv(&text_emb_full, text_seq);
     }
 
-    // 5. Denoise loop.
-    //
-    // `latent` is maintained as [nf, latent_c, latent_h, latent_w] — the
-    // cond-only working state. At each step we duplicate it for CFG
-    // (building [uncond_nf, cond_nf] = [2*nf, ...]), run the UNet, CFG-
-    // combine back to [nf, ...], and scheduler-step.
-    //
-    // Strip the initial latent down to cond-only (second half for CFG).
-    if do_cfg {
-        let half = nf * single_frame_floats;
-        latent = latent[half..].to_vec(); // keep cond half only
-    }
+    // 5. Denoise loop — sync UNet sample_size to residents.cfg.unet.sample_size
+    //    (e.g. 48 -> 384×384 or 64 -> 512×512) and always restore it on exit.
+    let prev_unet_sample_size = residents.unet.config.sample_size;
+    residents.unet.config.sample_size = latent_h;
 
-    let timesteps: Vec<i64> = scheduler.timesteps().to_vec();
-    for (step_idx, &_t) in timesteps.iter().enumerate() {
-        if abort.load(Ordering::SeqCst) {
-            return Err(DiffusionError::Unsupported("aborted".into()));
-        }
-        let t_f = scheduler.timestep_f32(step_idx);
+    let denoise_res: Result<()> = (|| {
+        let timesteps: Vec<i64> = scheduler.timesteps().to_vec();
+        for (step_idx, &_t) in timesteps.iter().enumerate() {
+            if abort.load(Ordering::SeqCst) {
+                return Err(DiffusionError::Unsupported("aborted".into()));
+            }
+            let t_f = scheduler.timestep_f32(step_idx);
 
-        // Duplicate latent for CFG: [uncond=latent, cond=latent].
-        let latent_input = if do_cfg {
-            let mut doubled = Vec::with_capacity(latent.len() * 2);
-            doubled.extend_from_slice(&latent); // uncond half
-            doubled.extend_from_slice(&latent); // cond half
-            doubled
-        } else {
-            latent.clone()
-        };
+            // Duplicate latent for CFG: [uncond_nf, cond_nf].
+            let latent_input = if do_cfg {
+                let mut doubled = Vec::with_capacity(latent.len() * 2);
+                doubled.extend_from_slice(&latent);
+                doubled.extend_from_slice(&latent);
+                doubled
+            } else {
+                latent.clone()
+            };
 
-        let eps_batched = {
-            #[cfg(feature = "metal")]
-            {
-                if residents.gpu_residence {
-                    residents.unet.forward_video_sdxl_gpu(
-                        &latent_input, t_f, &text_emb_full, &pooled_full,
-                        crate::unet::SDXLAdditionalConditioning::default_1024(),
-                        motion, nf,
-                    )?
-                } else {
+            // Both `forward_video_sdxl_gpu` and `forward_video_sdxl` gate SDXL
+            // TextTimeEmbedding on `self.text_time_embedding.is_some()`, so SD 1.5
+            // cleanly skips SDXL added_cond_kwargs while running full multi-frame
+            // spatial + AnimateDiff temporal attention across all `nf` frames.
+            let eps_batched = {
+                #[cfg(feature = "metal")]
+                {
+                    if residents.gpu_residence {
+                        if do_cfg {
+                            // Split uncond and cond into two independent GPU batches (cfg_batch = 1 each)
+                            // so macOS's Metal watchdog (`Impacting Interactivity`) is never tripped on
+                            // 6–16 frame 512×512 AnimateDiff clips, while cutting peak VRAM in half.
+                            let half_txt = text_emb_full.len() / 2;
+                            let (txt_u, txt_c) = text_emb_full.split_at(half_txt);
+                            let half_pool = pooled_full.len() / 2;
+                            let (pool_u, pool_c) = pooled_full.split_at(half_pool);
+                            let add = crate::unet::SDXLAdditionalConditioning::default_1024();
+                            let eps_u = residents.unet.forward_video_sdxl_gpu(
+                                &latent, t_f, txt_u, pool_u, add.clone(), motion, nf,
+                            )?;
+                            let eps_c = residents.unet.forward_video_sdxl_gpu(
+                                &latent, t_f, txt_c, pool_c, add, motion, nf,
+                            )?;
+                            let mut combined = Vec::with_capacity(eps_u.len() + eps_c.len());
+                            combined.extend_from_slice(&eps_u);
+                            combined.extend_from_slice(&eps_c);
+                            combined
+                        } else {
+                            residents.unet.forward_video_sdxl_gpu(
+                                &latent_input,
+                                t_f,
+                                &text_emb_full,
+                                &pooled_full,
+                                crate::unet::SDXLAdditionalConditioning::default_1024(),
+                                motion,
+                                nf,
+                            )?
+                        }
+                    } else {
+                        residents.unet.forward_video_sdxl(
+                            &latent_input,
+                            t_f,
+                            &text_emb_full,
+                            &pooled_full,
+                            crate::unet::SDXLAdditionalConditioning::default_1024(),
+                            motion,
+                            nf,
+                        )?
+                    }
+                }
+                #[cfg(not(feature = "metal"))]
+                {
                     residents.unet.forward_video_sdxl(
-                        &latent_input, t_f, &text_emb_full, &pooled_full,
+                        &latent_input,
+                        t_f,
+                        &text_emb_full,
+                        &pooled_full,
                         crate::unet::SDXLAdditionalConditioning::default_1024(),
-                        motion, nf,
+                        motion,
+                        nf,
                     )?
                 }
-            }
-            #[cfg(not(feature = "metal"))]
-            {
-                residents.unet.forward_video_sdxl(
-                    &latent_input, t_f, &text_emb_full, &pooled_full,
-                    crate::unet::SDXLAdditionalConditioning::default_1024(),
-                    motion, nf,
-                )?
-            }
-        };
-
-        // CFG combine: [uncond_nf | cond_nf] → [nf].
-        let eps: Vec<f32> = if do_cfg {
-            let half = nf * single_frame_floats;
-            let (eps_u, eps_c) = eps_batched.split_at(half);
-            eps_u.iter().zip(eps_c.iter())
-                .map(|(u, c)| u + req.cfg_scale * (c - u))
-                .collect()
-        } else {
-            eps_batched
-        };
-
-        // Scheduler step per frame.
-        let mut new_latent = Vec::with_capacity(nf * single_frame_floats);
-        for f in 0..nf {
-            let off = f * single_frame_floats;
-            let frame_eps = &eps[off..off + single_frame_floats];
-            let frame_lat = &latent[off..off + single_frame_floats];
-            let stepped = if scheduler.needs_noise() {
-                let noise = deterministic_noise(frame_lat.len(), req.seed.wrapping_add((step_idx * nf + f) as u64 + 1));
-                scheduler.step_with_noise(frame_eps, step_idx, frame_lat, &noise)
-            } else {
-                scheduler.step(frame_eps, step_idx, frame_lat)
             };
-            new_latent.extend_from_slice(&stepped);
+
+            // CFG combine: [uncond_nf | cond_nf] → [nf].
+            let eps: Vec<f32> = if do_cfg {
+                let half = nf * single_frame_floats;
+                let (eps_u, eps_c) = eps_batched.split_at(half);
+                eps_u
+                    .iter()
+                    .zip(eps_c.iter())
+                    .map(|(u, c)| u + req.cfg_scale * (c - u))
+                    .collect()
+            } else {
+                eps_batched
+            };
+
+            // Step all `nf` frames together in a single scheduler call so stateful
+            // multistep samplers (DPM++ 2M Karras) maintain exact per-frame history.
+            latent = if scheduler.needs_noise() {
+                let mut noise = Vec::with_capacity(nf * single_frame_floats);
+                for f in 0..nf {
+                    let nf_noise = deterministic_noise(
+                        single_frame_floats,
+                        req.seed.wrapping_add((step_idx * nf + f) as u64 + 1),
+                    );
+                    noise.extend_from_slice(&nf_noise);
+                }
+                scheduler.step_with_noise(&eps, step_idx, &latent, &noise)
+            } else {
+                scheduler.step(&eps, step_idx, &latent)
+            };
+
+            on_progress(GenerateProgress {
+                step: step_idx + 1,
+                total: total_steps + nf, // include VAE decode in total
+                elapsed_s: t_start.elapsed().as_secs_f32(),
+            });
         }
-        latent = new_latent;
+        Ok(())
+    })();
 
-        on_progress(GenerateProgress {
-            step: step_idx + 1,
-            total: total_steps + nf, // include VAE decode in total
-            elapsed_s: t_start.elapsed().as_secs_f32(),
-        });
-    }
+    residents.unet.config.sample_size = prev_unet_sample_size;
+    denoise_res?;
 
-    // 6. VAE decode each frame. This is the second-heaviest phase
-    //    (after the denoise loop). Report progress so the UI shows
-    //    "decoding frame N/F" instead of hanging silently.
+    // 6. VAE decode each frame.
     let mut frames = Vec::with_capacity(nf);
     for f in 0..nf {
         if abort.load(Ordering::SeqCst) {
@@ -1330,7 +1425,9 @@ pub fn generate_video(
         let off = f * single_frame_floats;
         let mut frame_lat = latent[off..off + single_frame_floats].to_vec();
         if vae_scale != 0.0 {
-            for v in frame_lat.iter_mut() { *v /= vae_scale; }
+            for v in frame_lat.iter_mut() {
+                *v = *v / vae_scale + vae_shift;
+            }
         }
         let rgb = {
             #[cfg(feature = "metal")]
@@ -1351,9 +1448,6 @@ pub fn generate_video(
             height: img_h,
             width: img_w,
         });
-        // Progress: denoise steps are 1..total_steps, VAE decode is
-        // total_steps+1..total_steps+nf. The UI shows "step N / total"
-        // which naturally extends past the denoise count.
         on_progress(GenerateProgress {
             step: total_steps + f + 1,
             total: total_steps + nf,
@@ -1475,6 +1569,173 @@ pub fn apply_amg_denoise_chw(
     }
 }
 
+/// Configuration for opt-in System S Chebyshev band-selective wavelet latent
+/// smoothing (`KLEARU_WAVELET_SMOOTH=<scales:order:cutoff:gain[:tau[:end_frac]]>`).
+///
+/// Damps only low spectral bands (`j <= low_band_cutoff`) by `low_band_gain`
+/// while preserving high-frequency texture bands (`j > low_band_cutoff`), with
+/// optional high-band soft-thresholding `tau` and optional step-fraction cutoff
+/// `end_frac` in `(0, 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaveletSmoothConfig {
+    pub denoiser: klearu_accel::wavelet::BandSelectiveDenoiserConfig,
+    /// Apply only when `step_idx / total_steps < end_frac` (and `step_idx + 1 < total_steps`).
+    /// Defaults to `1.0` (all intermediate steps).
+    pub end_frac: f32,
+}
+
+impl WaveletSmoothConfig {
+    /// Parse a spec string matching `KLEARU_WAVELET_SMOOTH` / `--wavelet-smooth`:
+    /// - `"0"` / `"off"` / `"none"` / `"false"` -> `None`
+    /// - `"<scales>:<order>:<cutoff>:<gain>"` (e.g. `"3:16:0:0.85"`)
+    /// - `"<scales>:<order>:<cutoff>:<gain>:<tau>"` (adds high-band soft threshold `tau >= 0`)
+    /// - `"<scales>:<order>:<cutoff>:<gain>:<tau>:<end_frac>"` (restricts to `frac < end_frac`)
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() || matches!(s.as_str(), "0" | "off" | "none" | "false") {
+            return None;
+        }
+        let parts: Vec<&str> = s.split(':').map(str::trim).collect();
+        let num_scales = parts.first()?.parse::<usize>().ok()?;
+        if num_scales == 0 {
+            return None;
+        }
+        let poly_order = match parts.get(1) {
+            Some(v) if !v.is_empty() => v.parse::<usize>().ok()?,
+            _ => 16,
+        };
+        let low_band_cutoff = match parts.get(2) {
+            Some(v) if !v.is_empty() => v.parse::<usize>().ok()?,
+            _ => 0,
+        };
+        let low_band_gain = match parts.get(3) {
+            Some(v) if !v.is_empty() => v.parse::<f32>().ok()?,
+            _ => 0.85,
+        };
+        let high_band_soft_threshold = match parts.get(4) {
+            Some(v) if !v.is_empty() => v.parse::<f32>().ok()?,
+            _ => 0.0,
+        };
+        let end_frac = match parts.get(5) {
+            Some(v) if !v.is_empty() => v.parse::<f32>().ok()?,
+            _ => 1.0,
+        };
+        if !end_frac.is_finite() || end_frac <= 0.0 {
+            return None;
+        }
+        let denoiser = klearu_accel::wavelet::BandSelectiveDenoiserConfig {
+            num_scales,
+            poly_order,
+            low_band_cutoff,
+            low_band_gain,
+            high_band_soft_threshold,
+        };
+        // Validate against System S constructor invariants immediately.
+        klearu_accel::wavelet::BandSelectiveDenoiser::new(denoiser.clone()).ok()?;
+        Some(Self {
+            denoiser,
+            end_frac: end_frac.min(1.0),
+        })
+    }
+
+    /// Read `KLEARU_WAVELET_SMOOTH` (`"3:16:0:0.85"`, etc.).
+    pub fn from_env() -> Option<Self> {
+        let raw = std::env::var("KLEARU_WAVELET_SMOOTH").ok()?;
+        Self::parse_str(&raw)
+    }
+
+    /// Construct the underlying [`klearu_accel::wavelet::BandSelectiveDenoiser`].
+    pub fn build_denoiser(
+        &self,
+    ) -> std::result::Result<klearu_accel::wavelet::BandSelectiveDenoiser, String> {
+        klearu_accel::wavelet::BandSelectiveDenoiser::new(self.denoiser.clone())
+    }
+
+    /// Whether smoothing should run after `step_idx` out of `total_steps`.
+    /// Never runs after the final step (unless `total_steps <= 1`) and respects `end_frac`.
+    #[inline]
+    pub fn should_apply(&self, step_idx: usize, total_steps: usize) -> bool {
+        if total_steps <= 1 {
+            return self.end_frac > 0.0;
+        }
+        if step_idx + 1 >= total_steps {
+            return false;
+        }
+        let frac = (step_idx as f32) / (total_steps as f32);
+        frac < self.end_frac
+    }
+}
+
+/// Apply System S Chebyshev band-selective wavelet denoising in place to a
+/// planar `[channels, height, width]` latent tensor (routes through zero-readback
+/// batched Metal GPU Chebyshev recurrence when `feature = "metal"` is enabled,
+/// with exact CPU fallback).
+pub fn apply_wavelet_smooth_chw(
+    latent: &mut [f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+    denoiser: &klearu_accel::wavelet::BandSelectiveDenoiser,
+) {
+    let total = channels.saturating_mul(height).saturating_mul(width);
+    if total == 0 || latent.len() != total {
+        return;
+    }
+    #[cfg(feature = "metal")]
+    {
+        if let Ok(filtered) = crate::metal_backend::band_selective_wavelet_denoise_metal(
+            latent, channels, height, width, denoiser,
+        ) {
+            if filtered.len() == total && filtered.iter().all(|v| v.is_finite()) {
+                latent.copy_from_slice(&filtered);
+                return;
+            }
+        }
+    }
+    if let Ok(filtered) = denoiser.denoise_chw(latent, channels, height, width) {
+        for (dst, &v) in latent.iter_mut().zip(filtered.iter()) {
+            if v.is_finite() {
+                *dst = v;
+            }
+        }
+    }
+}
+
+/// Zero-readback GPU-resident System S Chebyshev band-selective wavelet denoiser
+/// operating directly on a planar `[channels, height, width]` Metal `GpuTensor`.
+#[cfg(feature = "metal")]
+pub fn apply_wavelet_smooth_chw_gpu(
+    latent: &crate::metal_backend::GpuTensor,
+    channels: usize,
+    height: usize,
+    width: usize,
+    denoiser: &klearu_accel::wavelet::BandSelectiveDenoiser,
+) -> crate::metal_backend::GpuTensor {
+    crate::metal_backend::band_selective_wavelet_denoise_gpu(
+        latent, channels, height, width, denoiser,
+    )
+}
+
+/// Mean normalized 2D grid Laplacian RMS across all channels of a planar
+/// `[channels, height, width]` tensor, measuring high-frequency spatial texture.
+pub fn latent_laplacian_rms_chw(
+    tensor: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> f32 {
+    let hw = height.saturating_mul(width);
+    if channels == 0 || hw == 0 || tensor.len() != channels.saturating_mul(hw) {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for ch in 0..channels {
+        let slice = &tensor[ch * hw..(ch + 1) * hw];
+        sum += klearu_accel::wavelet::laplacian_rms_2d(slice, height, width) as f64;
+    }
+    (sum / (channels as f64)) as f32
+}
+
 /// Same Gaussian PRNG `sd_generate` uses (SplitMix64 → Box-Muller). The
 /// CLI binary has the same function in its own scope; sharing it here so
 /// the library and the binary produce byte-identical noise from the same
@@ -1581,6 +1842,58 @@ mod tests {
         assert!(
             norm_after < norm_before * 0.9,
             "AMG CPU failed to damp high-frequency noise: before={norm_before}, after={norm_after}"
+        );
+    }
+
+    #[test]
+    fn wavelet_smooth_config_parse_and_chw_texture_preservation() {
+        assert!(WaveletSmoothConfig::parse_str("off").is_none());
+        assert!(WaveletSmoothConfig::parse_str("0").is_none());
+        assert!(WaveletSmoothConfig::parse_str("3:1:0:0.85").is_none()); // poly_order < 2
+        assert!(WaveletSmoothConfig::parse_str("3:16:4:0.85").is_none()); // cutoff > scales
+
+        let cfg4 = WaveletSmoothConfig::parse_str("3:16:0:0.85").expect("parse 4-field spec");
+        assert_eq!(cfg4.denoiser.num_scales, 3);
+        assert_eq!(cfg4.denoiser.poly_order, 16);
+        assert_eq!(cfg4.denoiser.low_band_cutoff, 0);
+        assert!((cfg4.denoiser.low_band_gain - 0.85).abs() < 1e-6);
+        assert_eq!(cfg4.denoiser.high_band_soft_threshold, 0.0);
+        assert_eq!(cfg4.end_frac, 1.0);
+        assert!(cfg4.should_apply(0, 12));
+        assert!(cfg4.should_apply(10, 12));
+        assert!(!cfg4.should_apply(11, 12));
+
+        let cfg6 = WaveletSmoothConfig::parse_str("3:32:0:0.70:0.02:0.5").expect("parse 6-field spec");
+        assert_eq!(cfg6.denoiser.poly_order, 32);
+        assert!((cfg6.denoiser.high_band_soft_threshold - 0.02).abs() < 1e-6);
+        assert!((cfg6.end_frac - 0.5).abs() < 1e-6);
+        assert!(cfg6.should_apply(5, 12));
+        assert!(!cfg6.should_apply(6, 12));
+
+        // Verify System S CHW smoother preserves high-frequency Laplacian RMS while damping low band.
+        let (c, h, w) = (4usize, 32usize, 32usize);
+        let mut lat = vec![0.0_f32; c * h * w];
+        for ch in 0..c {
+            for y in 0..h {
+                for x in 0..w {
+                    let low = (2.0 * std::f32::consts::PI * (y as f32) / (h as f32)).sin()
+                        + (ch as f32 + 1.0) * 0.5;
+                    let high = if (y + x) % 2 == 0 { 0.5 } else { -0.5 };
+                    lat[ch * h * w + y * w + x] = low + high;
+                }
+            }
+        }
+        let rms_before = latent_laplacian_rms_chw(&lat, c, h, w);
+        let denoiser = WaveletSmoothConfig::parse_str("3:48:0:0.25")
+            .unwrap()
+            .build_denoiser()
+            .unwrap();
+        apply_wavelet_smooth_chw(&mut lat, c, h, w, &denoiser);
+        let rms_after = latent_laplacian_rms_chw(&lat, c, h, w);
+        assert!(lat.iter().all(|v| v.is_finite()));
+        assert!(
+            rms_after / rms_before > 0.90,
+            "System S wavelet smoother collapsed high-frequency texture: before={rms_before}, after={rms_after}"
         );
     }
 }

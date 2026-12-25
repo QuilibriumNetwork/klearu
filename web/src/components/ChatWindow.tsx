@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { ChatMessage } from '../protocol/types';
 import MessageBubble from './MessageBubble';
+import MarkdownContent from './MarkdownContent';
 import { stripThinkBlocks } from '../protocol/thinkFilter';
 
 interface Props {
@@ -86,14 +87,9 @@ export default function ChatWindow({ messages, streamingText, generating, showTh
 
       {generating && displayText && (
         <div className="flex justify-start mb-4">
-          <div className="max-w-[80%] rounded-2xl px-4 py-3 bg-gray-700 text-gray-100">
-            <p
-              className="whitespace-pre-wrap break-words text-sm leading-relaxed"
-              data-streaming
-            >
-              {displayText}
-              <span className="inline-block w-2 h-4 bg-gray-400 animate-pulse ml-0.5" />
-            </p>
+          <div className="max-w-[80%] min-w-0 rounded-2xl px-4 py-3 bg-gray-700 text-gray-100" data-streaming>
+            <MarkdownContent text={displayText} />
+            <span className="inline-block w-2 h-4 bg-gray-400 animate-pulse mt-0.5" />
           </div>
         </div>
       )}

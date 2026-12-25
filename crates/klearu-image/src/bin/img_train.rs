@@ -6,7 +6,7 @@ use klearu_image::{
     conditioning::{self, Conditioning},
     grad::Gradients,
     model::{ExoticMlpType, ImageTransformer, ImageTransformerConfig},
-    optim::{AdamW, AdamWConfig, LrSchedule},
+    optim::{AdamW, AdamWConfig, LrSchedule, OptimizerKind},
     train::{assemble_batch, cross_entropy_loss, hflip_token_grid, read_manifest, TrainExample},
     ImageGenError, Result,
 };
@@ -79,6 +79,9 @@ struct Args {
     /// Learning rate schedule: constant (default) or cosine (linear warmup + cosine decay).
     #[arg(long, default_value = "constant", value_parser = ["constant", "cosine"])]
     lr_schedule: String,
+    /// Optimizer family: adamw (default), muon (Newton-Schulz), or zolotarev-muon (exact 2-iter Zolotarev polar factor).
+    #[arg(long, default_value = "adamw", value_parser = ["adamw", "muon", "zolotarev-muon"])]
+    optimizer: String,
     /// Linear warmup steps (used with --lr-schedule cosine).
     #[arg(long, default_value_t = 0)]
     warmup_steps: u64,
@@ -322,17 +325,23 @@ fn run(args: Args) -> Result<()> {
         } else {
             LrSchedule::Constant
         };
-        let o = AdamW::with_schedule(
+        let opt_kind = OptimizerKind::from_cli(&args.optimizer)
+            .ok_or_else(|| error(format!("unsupported --optimizer {:?}", args.optimizer)))?;
+        let o = AdamW::with_schedule_and_kind(
             &m,
             AdamWConfig {
                 lr: base_lr,
                 ..Default::default()
             },
             schedule,
+            opt_kind,
         );
         (m, o, tok)
     };
     if args.resume.is_some() {
+        let opt_kind = OptimizerKind::from_cli(&args.optimizer)
+            .ok_or_else(|| error(format!("unsupported --optimizer {:?}", args.optimizer)))?;
+        opt.kind = opt_kind;
         if let Some(lr) = args.lr {
             opt.config.lr = lr;
             if let LrSchedule::Cosine { ref mut base_lr, .. } = opt.schedule {
@@ -391,10 +400,11 @@ fn run(args: Args) -> Result<()> {
         .transpose()?;
     let exact_hflip_count = data.iter().filter(|d| d.image_tokens_hflip.is_some()).count();
     eprintln!(
-        "[img_train] params={} examples={} accumulate={} rope_2d={} mlp={:?} cayley={} ldr={} wy={} tropical_topk={} cfg_drop={:.2} hflip={:.2} (exact={}/{}) parameter/gradient/Adam={:.2} GiB",
+        "[img_train] params={} examples={} accumulate={} optimizer={:?} rope_2d={} mlp={:?} cayley={} ldr={} wy={} tropical_topk={} cfg_drop={:.2} hflip={:.2} (exact={}/{}) parameter/gradient/Adam={:.2} GiB",
         model.param_count(),
         data.len(),
         args.accumulate,
+        opt.kind,
         model.config.use_rope_2d,
         model.config.mlp_type,
         model.config.cayley_rotor_rank,

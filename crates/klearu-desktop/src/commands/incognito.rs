@@ -1,25 +1,18 @@
-//! Incognito session lifecycle.
+//! Incognito / copy-on-write sandbox session lifecycle.
 //!
-//! On start: open a fresh `:memory:` SQLite + secure_delete pragma, swap
-//! the [`MemoryStore`]'s connection to it, record the start time.
+//! On start:
+//! 1. Copy-on-write clone the entire golden SQLite database into a fresh
+//!    `:memory:` SQLite connection (`PRAGMA secure_delete = ON`) and close the
+//!    golden disk DB immediately so ZERO writes can ever touch it.
+//!    All existing memories, settings, model paths, and steering vectors remain
+//!    readable right away!
+//! 2. Flip `llm_incognito` so `.kdskv` prefix snapshots never touch disk.
 //!
-//! On stop: drop the [`IncognitoSession`] and swap the persistent disk
-//! connection back in. The in-memory SQLite arena is freed back to the
-//! system allocator when the connection drops; no file artifacts ever
-//! existed.
-//!
-//! **There is no scratch directory.** Features that fundamentally need a
-//! filesystem path — distillation (writes a whole dataset), image training
-//! (writes checkpoints and logs) — are refused while incognito is active.
-//!
-//! Image and video generation are not among them any more: both run in-process
-//! and take their inputs as byte buffers, so a whole generation completes
-//! without a filesystem path existing. Results come back as `data:` URIs and no
-//! gallery row is written. See `commands::image::deliver_video`, which is the
-//! single place that decision is made for video — deliberately shared by the
-//! Tauri command and the LAN route, because two copies is how one of them ends
-//! up writing to disk after somebody edits the other.
+//! On stop (or reset):
+//! - Drop the `:memory:` SQLite DB, reopen the untouched golden disk DB,
+//!   and reload golden diffusion settings.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -33,29 +26,24 @@ pub struct IncognitoStatus {
     pub active: bool,
     pub started_at: Option<i64>,
     /// Free-form notes the UI surfaces alongside the toggle so the user
-    /// knows exactly what's NOT being persisted, and what's unavailable.
+    /// knows exactly what's sandboxed in RAM vs unavailable.
     pub disabled_features: Vec<&'static str>,
     pub blocked_features: Vec<&'static str>,
 }
 
 const INCOGNITO_NON_PERSISTED: &[&str] = &[
-    "conversation + message history (in-memory only)",
-    "memory entries (in-memory only)",
-    "feedback ratings + steering vectors (in-memory only)",
-    "settings writes (in-memory only)",
-    "image generation — txt2img, img2img, inpaint, native-inpaint, reference editing (in-process)",
-    "image gallery rows + PNGs (in-memory; PNGs delivered as data: URIs)",
-    "video generation — Wan 2.2 text-to-video and start/end frame conditioning \
-     (in-process; conditioning images are read as bytes, MP4s delivered as data: URIs)",
+    "copy-on-write snapshot of golden SQLite DB (all existing models, memories & vectors stay readable; new edits stay in RAM only)",
+    "conversation + message history, feedback ratings, steering vectors & settings writes (in-memory only)",
+    "LLM KV prefix snapshots (no disk writes)",
+    "image & video generation — HiDream-O1, Wan 2.2, SD 1.5 (in-process; delivered as data: URIs, zero disk artifacts)",
 ];
 
 const INCOGNITO_BLOCKED: &[&str] = &[
     "distillation jobs (entire pipeline is file-handoff to encode_images.py)",
-    "image training jobs (writes checkpoint + log files)",
+    "offline training & audio synthesis jobs (writes checkpoint / WAV / log files)",
 ];
 
-#[tauri::command]
-pub fn incognito_status(workspace: State<'_, Arc<Workspace>>) -> IncognitoStatus {
+pub fn incognito_status_for_workspace(workspace: &Workspace) -> IncognitoStatus {
     let guard = workspace.incognito.read();
     match guard.as_ref() {
         Some(s) => IncognitoStatus {
@@ -73,18 +61,19 @@ pub fn incognito_status(workspace: State<'_, Arc<Workspace>>) -> IncognitoStatus
     }
 }
 
-#[tauri::command]
-pub fn incognito_start(workspace: State<'_, Arc<Workspace>>) -> Result<IncognitoStatus> {
+/// Shared incognito start implementation used by both Tauri IPC and LAN HTTP.
+pub fn start_incognito_workspace(workspace: &Workspace) -> Result<IncognitoStatus> {
     if workspace.is_incognito() {
-        return Ok(incognito_status(workspace));
+        return Ok(incognito_status_for_workspace(workspace));
     }
-    // Abort any in-flight diffusion job before swapping — once we flip
-    // the flag the next image_generate call would refuse anyway, but a
-    // job already mid-flight needs to be killed so its child doesn't
-    // keep writing to the regular data dir.
+    // Abort any in-flight diffusion job before swapping so nothing mid-flight
+    // writes to the regular data dir.
     workspace.diffusion.abort();
 
+    // Copy-on-write clone the entire golden SQLite DB into `:memory:` and close
+    // the golden disk connection.
     workspace.memory.enter_incognito()?;
+    workspace.llm_incognito.store(true, Ordering::SeqCst);
 
     let started_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -93,26 +82,64 @@ pub fn incognito_start(workspace: State<'_, Arc<Workspace>>) -> Result<Incognito
     let session = Arc::new(IncognitoSession { started_at });
     *workspace.incognito.write() = Some(session);
 
-    tracing::info!("incognito session started (in-memory DB, disk writes refused)");
-    Ok(incognito_status(workspace))
+    tracing::info!(
+        "incognito sandbox started (CoW :memory: DB cloned from golden, zero disk writes)"
+    );
+    Ok(incognito_status_for_workspace(workspace))
 }
 
-#[tauri::command]
-pub fn incognito_stop(workspace: State<'_, Arc<Workspace>>) -> Result<IncognitoStatus> {
+/// Shared incognito stop implementation used by both Tauri IPC and LAN HTTP.
+pub fn stop_incognito_workspace(workspace: &Workspace) -> Result<IncognitoStatus> {
     if !workspace.is_incognito() {
-        return Ok(incognito_status(workspace));
+        return Ok(incognito_status_for_workspace(workspace));
     }
     workspace.diffusion.abort();
+    workspace.llm_incognito.store(false, Ordering::SeqCst);
 
     let session = workspace.incognito.write().take();
     drop(session);
 
-    // Swap MemoryStore back to the persistent disk connection. The
-    // in-memory SQLite connection drops here → its arena (which held
-    // every conversation, memory entry, feedback row, and steering
-    // vector accumulated during the session) is freed to the allocator.
+    // Swap MemoryStore back to the untouched golden disk DB. The `:memory:`
+    // arena (with every experimental conversation, memory, vector, and setting)
+    // is freed back to the system allocator.
     workspace.memory.exit_incognito()?;
 
-    tracing::info!("incognito session stopped");
-    Ok(incognito_status(workspace))
+    // Re-hydrate golden diffusion settings.
+    workspace
+        .diffusion
+        .set_config(crate::engine::diffusion::DiffusionConfig::from_memory(
+            &workspace.memory,
+        ));
+
+    tracing::info!("incognito sandbox stopped — golden storage restored");
+    Ok(incognito_status_for_workspace(workspace))
+}
+
+/// Discard all in-memory experimental mutations and immediately re-fork a clean
+/// incognito sandbox from the golden storage.
+pub fn reset_incognito_workspace(workspace: &Workspace) -> Result<IncognitoStatus> {
+    if workspace.is_incognito() {
+        stop_incognito_workspace(workspace)?;
+    }
+    start_incognito_workspace(workspace)
+}
+
+#[tauri::command]
+pub fn incognito_status(workspace: State<'_, Arc<Workspace>>) -> IncognitoStatus {
+    incognito_status_for_workspace(&workspace)
+}
+
+#[tauri::command]
+pub fn incognito_start(workspace: State<'_, Arc<Workspace>>) -> Result<IncognitoStatus> {
+    start_incognito_workspace(&workspace)
+}
+
+#[tauri::command]
+pub fn incognito_stop(workspace: State<'_, Arc<Workspace>>) -> Result<IncognitoStatus> {
+    stop_incognito_workspace(&workspace)
+}
+
+#[tauri::command]
+pub fn incognito_reset(workspace: State<'_, Arc<Workspace>>) -> Result<IncognitoStatus> {
+    reset_incognito_workspace(&workspace)
 }

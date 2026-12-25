@@ -93,6 +93,27 @@ impl TransformerBlock {
                             config.rms_norm_eps,
                         ))
                     }
+                } else if config.is_qwen3() || config.is_qwen35() {
+                    let one_plus = config.qk_norm_one_plus();
+                    if placeholder {
+                        AttentionLayer::Standard(Attention::new_with_qk_norm_placeholder(
+                            config.hidden_size,
+                            config.num_heads,
+                            config.num_kv_heads,
+                            config.head_dim,
+                            config.rms_norm_eps,
+                            one_plus,
+                        ))
+                    } else {
+                        AttentionLayer::Standard(Attention::new_with_qk_norm(
+                            config.hidden_size,
+                            config.num_heads,
+                            config.num_kv_heads,
+                            config.head_dim,
+                            config.rms_norm_eps,
+                            one_plus,
+                        ))
+                    }
                 } else if placeholder {
                     AttentionLayer::Standard(Attention::new_placeholder(
                         config.hidden_size,
@@ -150,5 +171,41 @@ mod tests {
         }
         assert_eq!(block.mlp.gate_proj.in_features(), 32);
         assert_eq!(block.mlp.gate_proj.out_features(), 64);
+    }
+
+    #[test]
+    fn test_qwen3_block_creation_non_square_qk_norm() {
+        let config = LlmConfig {
+            model_type: Some("qwen3".to_string()),
+            hidden_size: 32,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 16, // q_dim = 64 != hidden_size (32)
+            intermediate_size: 64,
+            rms_norm_eps: 1e-6,
+            ..LlmConfig::default()
+        };
+        let block = TransformerBlock::new(&config);
+        assert!(!block.attn_norm.is_one_plus_weight());
+        assert!(!block.mlp_norm.is_one_plus_weight());
+        match &block.attention {
+            AttentionLayer::Standard(attn) => {
+                assert_eq!(attn.q_proj.in_features(), 32);
+                assert_eq!(attn.q_proj.out_features(), 64);
+                assert_eq!(attn.k_proj.out_features(), 32);
+                assert_eq!(attn.v_proj.out_features(), 32);
+                assert_eq!(attn.o_proj.in_features(), 64);
+                assert_eq!(attn.o_proj.out_features(), 32);
+                assert!(!attn.output_gate);
+                assert!(!attn.qk_norm_one_plus);
+                assert_eq!(attn.q_norm_weight.as_ref().map(Vec::len), Some(16));
+                assert_eq!(attn.k_norm_weight.as_ref().map(Vec::len), Some(16));
+                assert!(attn.q_bias.is_none());
+                assert!(attn.k_bias.is_none());
+                assert!(attn.v_bias.is_none());
+                assert!(attn.o_bias.is_none());
+            }
+            AttentionLayer::GatedDeltaNet(_) => panic!("Expected Standard attention"),
+        }
     }
 }

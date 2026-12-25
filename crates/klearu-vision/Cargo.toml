@@ -36,6 +36,18 @@ name = "davit-infer"
 path = "src/bin/davit_infer.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "jepa_eval"
+path = "src/bin/jepa_eval.rs"
+
+[[bin]]
+name = "mv_jepa_eval"
+path = "src/bin/mv_jepa_eval.rs"
+
+[[bin]]
+name = "waf_jepa_eval"
+path = "src/bin/waf_jepa_eval.rs"
+
 [dev-dependencies]
 rand = { workspace = true }
 rand_distr = { workspace = true }

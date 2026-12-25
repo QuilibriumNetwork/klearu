@@ -11,17 +11,26 @@
 use crate::gpu::{GpuError, CUDA_COMMON_CUH, HIP_COMMON_HPP};
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
-use crate::gpu::{checked_u32, GpuBackendKind};
-#[cfg(any(feature = "cuda", feature = "hip"))]
+use crate::gpu::checked_u32;
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
+use crate::gpu::GpuBackendKind;
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use crate::ldr::LdrOperator;
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 use crate::leech::LeechBits;
 
 #[cfg(feature = "cuda")]
 use crate::gpu::cuda::{CuFunction, CudaBuffer, CudaContext, CudaExoticKernels, CudaModule};
+#[cfg(feature = "cuda")]
+use crate::gpu::deepseek_v41::CudaDeepseekV41Kernels;
 
 #[cfg(feature = "hip")]
+use crate::gpu::deepseek_v41::HipDeepseekV41Kernels;
+#[cfg(feature = "hip")]
 use crate::gpu::hip::{HipBuffer, HipContext, HipExoticKernels, HipFunction, HipModuleHandle};
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+use crate::gpu::metal::{MetalBuffer, MetalComputeDevice};
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use std::ffi::c_void;
@@ -151,7 +160,7 @@ pub fn conv2d_output_hw(
     Ok(((hp - kh) / stride_h + 1, (wp - kw) / stride_w + 1))
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 #[inline]
 fn checked_mul_usize(a: usize, b: usize, label: &str) -> Result<usize, GpuError> {
     a.checked_mul(b)
@@ -2502,20 +2511,23 @@ impl HipNnKernels {
 }
 
 // ============================================================================
-// Unified Enum-Dispatched CUDA + AMD HIP Runtime (`ComputeDevice`, `ComputeBuffer`)
+// Unified Enum-Dispatched CUDA + AMD HIP + Apple Metal Runtime
 // ============================================================================
 
-/// Unified device buffer wrapping either an NVIDIA [`CudaBuffer`] or an AMD [`HipBuffer`].
-#[cfg(any(feature = "cuda", feature = "hip"))]
+/// Unified device buffer wrapping an NVIDIA [`CudaBuffer`], AMD [`HipBuffer`],
+/// or Apple [`MetalBuffer`].
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 #[derive(Debug)]
 pub enum ComputeBuffer {
     #[cfg(feature = "cuda")]
     Cuda(CudaBuffer),
     #[cfg(feature = "hip")]
     Hip(HipBuffer),
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal(MetalBuffer),
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 impl ComputeBuffer {
     /// Logical byte length of this device buffer.
     #[inline]
@@ -2525,6 +2537,8 @@ impl ComputeBuffer {
             ComputeBuffer::Cuda(b) => b.len_bytes(),
             #[cfg(feature = "hip")]
             ComputeBuffer::Hip(b) => b.len_bytes(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeBuffer::Metal(b) => b.len_bytes(),
         }
     }
 
@@ -2542,6 +2556,8 @@ impl ComputeBuffer {
             ComputeBuffer::Cuda(b) => b.ptr(),
             #[cfg(feature = "hip")]
             ComputeBuffer::Hip(b) => b.ptr(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeBuffer::Metal(b) => b.ptr(),
         }
     }
 
@@ -2553,6 +2569,34 @@ impl ComputeBuffer {
             ComputeBuffer::Cuda(_) => GpuBackendKind::Cuda,
             #[cfg(feature = "hip")]
             ComputeBuffer::Hip(_) => GpuBackendKind::Hip,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeBuffer::Metal(_) => GpuBackendKind::Metal,
+        }
+    }
+
+    /// Raw unified-memory host pointer when backed by Apple Metal `StorageModeShared` (`None` on discrete GPUs).
+    #[inline]
+    pub fn unified_host_ptr(&self) -> Option<*mut u8> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeBuffer::Metal(b) => Some(b.host_ptr()),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => None,
+        }
+    }
+
+    /// Zero-copy sub-buffer view on Apple Metal (`Err` on backends without sub-offset views).
+    pub fn slice_view(&self, offset: usize, len: usize) -> Result<ComputeBuffer, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeBuffer::Metal(b) => Ok(ComputeBuffer::Metal(b.slice_view(offset, len)?)),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = (offset, len);
+                Err(GpuError::InvalidArgument(
+                    "slice_view is only supported on unified-memory Metal buffers".into(),
+                ))
+            }
         }
     }
 }
@@ -2562,9 +2606,10 @@ impl ComputeBuffer {
 fn as_cuda<'a>(buf: &'a ComputeBuffer, _label: &str) -> Result<&'a CudaBuffer, GpuError> {
     match buf {
         ComputeBuffer::Cuda(b) => Ok(b),
-        #[cfg(feature = "hip")]
-        ComputeBuffer::Hip(_) => Err(GpuError::InvalidArgument(format!(
-            "buffer `{_label}` belongs to HIP backend, expected CUDA"
+        #[allow(unreachable_patterns)]
+        _ => Err(GpuError::InvalidArgument(format!(
+            "buffer `{_label}` belongs to {:?} backend, expected CUDA",
+            buf.backend_kind()
         ))),
     }
 }
@@ -2574,30 +2619,48 @@ fn as_cuda<'a>(buf: &'a ComputeBuffer, _label: &str) -> Result<&'a CudaBuffer, G
 fn as_hip<'a>(buf: &'a ComputeBuffer, _label: &str) -> Result<&'a HipBuffer, GpuError> {
     match buf {
         ComputeBuffer::Hip(b) => Ok(b),
-        #[cfg(feature = "cuda")]
-        ComputeBuffer::Cuda(_) => Err(GpuError::InvalidArgument(format!(
-            "buffer `{_label}` belongs to CUDA backend, expected HIP"
+        #[allow(unreachable_patterns)]
+        _ => Err(GpuError::InvalidArgument(format!(
+            "buffer `{_label}` belongs to {:?} backend, expected HIP",
+            buf.backend_kind()
         ))),
     }
 }
 
-/// Unified enum-dispatched GPU compute device combining all 27 exotic/quantized kernels
-/// and all 29 core NN/Transformer/FlashAttention/CNN kernels across NVIDIA CUDA and AMD HIP.
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[inline]
+fn as_metal<'a>(buf: &'a ComputeBuffer, _label: &str) -> Result<&'a MetalBuffer, GpuError> {
+    match buf {
+        ComputeBuffer::Metal(b) => Ok(b),
+        #[allow(unreachable_patterns)]
+        _ => Err(GpuError::InvalidArgument(format!(
+            "buffer `{_label}` belongs to {:?} backend, expected Metal",
+            buf.backend_kind()
+        ))),
+    }
+}
+
+/// Unified enum-dispatched GPU compute device across NVIDIA CUDA, AMD ROCm HIP,
+/// and Apple Metal.
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 pub enum ComputeDevice {
     #[cfg(feature = "cuda")]
     Cuda {
         exotic: CudaExoticKernels,
         nn: CudaNnKernels,
+        ds41: CudaDeepseekV41Kernels,
     },
     #[cfg(feature = "hip")]
     Hip {
         exotic: HipExoticKernels,
         nn: HipNnKernels,
+        ds41: HipDeepseekV41Kernels,
     },
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal(MetalComputeDevice),
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
 impl std::fmt::Debug for ComputeDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2611,19 +2674,38 @@ impl std::fmt::Debug for ComputeDevice {
                 .debug_struct("ComputeDevice::Hip")
                 .field("ctx", exotic.ctx())
                 .finish(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            ComputeDevice::Metal(dev) => f
+                .debug_struct("ComputeDevice::Metal")
+                .field("device", dev)
+                .finish(),
         }
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", all(feature = "metal", target_os = "macos")))]
+#[allow(unused_variables)]
 impl ComputeDevice {
     /// Auto-detect and initialize an available GPU compute backend on `device_ordinal`.
     ///
-    /// Honors optional `KLEARU_GPU_BACKEND` (`"cuda"` or `"hip"`). Otherwise tries
-    /// NVIDIA CUDA first (when enabled), then AMD ROCm HIP (when enabled).
+    /// Honors optional `KLEARU_GPU_BACKEND` (`"metal"`, `"cuda"`, `"hip"` / `"rocm"`).
+    /// Otherwise tries Apple Metal first on macOS, then NVIDIA CUDA, then AMD ROCm HIP.
     pub fn auto_detect(device_ordinal: i32) -> Result<Self, GpuError> {
         if let Ok(pref) = std::env::var("KLEARU_GPU_BACKEND") {
             match pref.trim().to_ascii_lowercase().as_str() {
+                "metal" => {
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    {
+                        return Self::new_metal(device_ordinal);
+                    }
+                    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                    {
+                        return Err(GpuError::LibraryNotFound(
+                            "KLEARU_GPU_BACKEND=metal requested but `metal` feature is unavailable on this target"
+                                .into(),
+                        ));
+                    }
+                }
                 "cuda" => {
                     #[cfg(feature = "cuda")]
                     {
@@ -2655,6 +2737,15 @@ impl ComputeDevice {
         }
 
         let mut last_err: Option<GpuError> = None;
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            match Self::new_metal(device_ordinal) {
+                Ok(dev) => return Ok(dev),
+                Err(e) => {
+                    let _ = last_err.replace(e);
+                }
+            }
+        }
         #[cfg(feature = "cuda")]
         {
             match Self::new_cuda(device_ordinal) {
@@ -2678,25 +2769,33 @@ impl ComputeDevice {
         }))
     }
 
-    /// Initialize an NVIDIA CUDA device on `device_ordinal` and JIT-compile all 56 kernels.
+    /// Initialize an Apple Metal GPU device on `device_ordinal` and compile all MSL kernels.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn new_metal(device_ordinal: i32) -> Result<Self, GpuError> {
+        Ok(Self::Metal(MetalComputeDevice::new(device_ordinal)?))
+    }
+
+    /// Initialize an NVIDIA CUDA device on `device_ordinal` and JIT-compile all kernels.
     #[cfg(feature = "cuda")]
     pub fn new_cuda(device_ordinal: i32) -> Result<Self, GpuError> {
         let ctx = Arc::new(CudaContext::new(device_ordinal)?);
         let exotic = CudaExoticKernels::compile(Arc::clone(&ctx))?;
-        let nn = CudaNnKernels::compile(ctx)?;
-        Ok(Self::Cuda { exotic, nn })
+        let nn = CudaNnKernels::compile(Arc::clone(&ctx))?;
+        let ds41 = CudaDeepseekV41Kernels::compile(ctx)?;
+        Ok(Self::Cuda { exotic, nn, ds41 })
     }
 
-    /// Initialize an AMD ROCm HIP device on `device_ordinal` and JIT-compile all 56 kernels.
+    /// Initialize an AMD ROCm HIP device on `device_ordinal` and JIT-compile all kernels.
     #[cfg(feature = "hip")]
     pub fn new_hip(device_ordinal: i32) -> Result<Self, GpuError> {
         let ctx = Arc::new(HipContext::new(device_ordinal)?);
         let exotic = HipExoticKernels::compile(Arc::clone(&ctx))?;
-        let nn = HipNnKernels::compile(ctx)?;
-        Ok(Self::Hip { exotic, nn })
+        let nn = HipNnKernels::compile(Arc::clone(&ctx))?;
+        let ds41 = HipDeepseekV41Kernels::compile(ctx)?;
+        Ok(Self::Hip { exotic, nn, ds41 })
     }
 
-    /// Active backend kind (`GpuBackendKind::Cuda` or `GpuBackendKind::Hip`).
+    /// Active backend kind (`Metal`, `Cuda`, or `Hip`).
     #[inline]
     pub fn backend_kind(&self) -> GpuBackendKind {
         match self {
@@ -2704,6 +2803,8 @@ impl ComputeDevice {
             Self::Cuda { .. } => GpuBackendKind::Cuda,
             #[cfg(feature = "hip")]
             Self::Hip { .. } => GpuBackendKind::Hip,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => GpuBackendKind::Metal,
         }
     }
 
@@ -2715,6 +2816,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().device_ordinal(),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().device_ordinal(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.device_ordinal(),
         }
     }
 
@@ -2726,6 +2829,35 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().device_name(),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().device_name(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.device_name(),
+        }
+    }
+
+    /// Recommended maximum GPU working-set size in bytes (`MTLDevice::recommendedMaxWorkingSetSize`
+    /// on Apple Metal; `0` when unknown/unreported on other backends).
+    #[inline]
+    pub fn recommended_max_working_set_size(&self) -> u64 {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { .. } => 0,
+            #[cfg(feature = "hip")]
+            Self::Hip { .. } => 0,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.recommended_max_working_set_size(),
+        }
+    }
+
+    /// Maximum single GPU buffer length in bytes (`MTLDevice::maxBufferLength` on Metal; `0` otherwise).
+    #[inline]
+    pub fn max_buffer_length(&self) -> u64 {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { .. } => 0,
+            #[cfg(feature = "hip")]
+            Self::Hip { .. } => 0,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.max_buffer_length(),
         }
     }
 
@@ -2736,6 +2868,86 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().synchronize(),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().synchronize(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.synchronize(),
+        }
+    }
+
+    /// Flush queued GPU commands asynchronously without blocking the CPU so GPU execution
+    /// overlaps with parallel CPU / NVMe I/O work.
+    #[inline]
+    pub fn flush_async(&self) {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.flush_async(),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when device buffers live in unified CPU/GPU shared memory (`StorageModeShared`).
+    #[inline]
+    pub fn has_unified_host_memory(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.has_unified_memory(),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => false,
+        }
+    }
+
+    /// Wrap one page-aligned read-only mmap window into multiple zero-copy sub-buffer views
+    /// sharing a single `MTLBuffer` (zero `memcpy`, zero anonymous RAM, direct GPU access
+    /// to OS Unified Buffer Cache pages at 400 GB/s on Apple Silicon!).
+    ///
+    /// # Safety
+    /// `[aligned_ptr, aligned_ptr + aligned_len)` must remain mapped and valid while `owner` is alive.
+    pub unsafe fn wrap_page_aligned_no_copy_multi(
+        &self,
+        aligned_ptr: *const u8,
+        aligned_len: usize,
+        slices: &[(usize, usize)],
+        owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Vec<ComputeBuffer>, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let bufs = dev.wrap_page_aligned_no_copy_multi(
+                    aligned_ptr,
+                    aligned_len,
+                    slices,
+                    owner,
+                )?;
+                Ok(bufs.into_iter().map(ComputeBuffer::Metal).collect())
+            }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = (aligned_ptr, aligned_len, slices, owner);
+                Err(GpuError::InvalidArgument(
+                    "wrap_page_aligned_no_copy_multi is only supported on unified-memory Metal".into(),
+                ))
+            }
+        }
+    }
+
+    /// Synchronize ONLY if any buffer in `bufs` is still referenced by open or in-flight GPU work.
+    pub fn ensure_buffers_idle(&self, bufs: &[&ComputeBuffer]) -> Result<(), GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let mut mbufs = Vec::with_capacity(bufs.len());
+                for b in bufs {
+                    mbufs.push(as_metal(b, "idle_buf")?);
+                }
+                dev.ensure_buffers_idle(&mbufs)
+            }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                if !bufs.is_empty() {
+                    self.synchronize()?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2750,6 +2962,77 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => Ok(ComputeBuffer::Cuda(exotic.ctx().alloc(bytes)?)),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.ctx().alloc(bytes)?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.alloc(bytes)?)),
+        }
+    }
+
+    /// Allocate `bytes` of permanently wired device memory (via Apple Metal 3.2+ `MTLResidencySet`
+    /// so macOS never compresses active weight/expert slabs).
+    pub fn alloc_wired(&self, bytes: usize) -> Result<ComputeBuffer, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.alloc_wired(bytes)?)),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => self.alloc(bytes),
+        }
+    }
+
+    /// Returns `true` when Apple Metal 3.2+ `MTLResidencySet` wired memory is supported & active.
+    #[inline]
+    pub fn supports_wired_residency(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.supports_wired_residency(),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => false,
+        }
+    }
+
+    /// Current bytes wired in the device's `MTLResidencySet` (`0` on non-Metal backends).
+    #[inline]
+    pub fn wired_memory_bytes(&self) -> usize {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.wired_memory_bytes(),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => 0,
+        }
+    }
+
+    /// Maximum wired memory budget configured for the device (`0` on non-Metal backends).
+    #[inline]
+    pub fn max_wired_memory_bytes(&self) -> usize {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.max_wired_memory_bytes(),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => 0,
+        }
+    }
+
+    /// Toggle automatic wiring of subsequent `alloc()` / `upload_*()` calls into the device's
+    /// wired residency set (no-op on CUDA/HIP).
+    #[inline]
+    pub fn set_auto_wire(&self, enabled: bool) {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.set_auto_wire(enabled),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = enabled;
+            }
+        }
+    }
+
+    /// Commit any pending wired residency additions/removals and request physical residency.
+    #[inline]
+    pub fn commit_wired_residency(&self) {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.commit_wired_residency(),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {}
         }
     }
 
@@ -2760,6 +3043,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => Ok(ComputeBuffer::Cuda(exotic.ctx().upload_bytes(data)?)),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.ctx().upload_bytes(data)?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.upload_bytes(data)?)),
         }
     }
 
@@ -2774,6 +3059,8 @@ impl ComputeDevice {
             Self::Hip { exotic, .. } => {
                 Ok(ComputeBuffer::Hip(exotic.ctx().upload_f32_as_bf16(data)?))
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.upload_f32_as_bf16(data)?)),
         }
     }
 
@@ -2784,6 +3071,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => Ok(ComputeBuffer::Cuda(exotic.ctx().upload_f32(data)?)),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.ctx().upload_f32(data)?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.upload_f32(data)?)),
         }
     }
 
@@ -2794,6 +3083,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => Ok(ComputeBuffer::Cuda(exotic.ctx().upload_u32(data)?)),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.ctx().upload_u32(data)?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.upload_u32(data)?)),
         }
     }
 
@@ -2804,6 +3095,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => Ok(ComputeBuffer::Cuda(exotic.ctx().upload_i8(data)?)),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.ctx().upload_i8(data)?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.upload_i8(data)?)),
         }
     }
 
@@ -2814,6 +3107,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().download_bytes(as_cuda(buf, "buf")?, bytes),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().download_bytes(as_hip(buf, "buf")?, bytes),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.download_bytes(as_metal(buf, "buf")?, bytes),
         }
     }
 
@@ -2832,6 +3127,8 @@ impl ComputeDevice {
             Self::Hip { exotic, .. } => {
                 exotic.ctx().download_bf16_as_f32(as_hip(buf, "buf")?, count)
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.download_bf16_as_f32(as_metal(buf, "buf")?, count),
         }
     }
 
@@ -2842,6 +3139,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().download_f32(as_cuda(buf, "buf")?, count),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().download_f32(as_hip(buf, "buf")?, count),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.download_f32(as_metal(buf, "buf")?, count),
         }
     }
 
@@ -2852,6 +3151,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().download_i16(as_cuda(buf, "buf")?, count),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().download_i16(as_hip(buf, "buf")?, count),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.download_i16(as_metal(buf, "buf")?, count),
         }
     }
 
@@ -2862,6 +3163,8 @@ impl ComputeDevice {
             Self::Cuda { exotic, .. } => exotic.ctx().memset_zero(as_cuda(buf, "buf")?, bytes),
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => exotic.ctx().memset_zero(as_hip(buf, "buf")?, bytes),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.memset_zero(as_metal(buf, "buf")?, bytes),
         }
     }
 
@@ -2891,6 +3194,14 @@ impl ComputeDevice {
                 src_byte_off,
                 bytes,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.copy_d2d(
+                as_metal(dst, "dst")?,
+                dst_byte_off,
+                as_metal(src, "src")?,
+                src_byte_off,
+                bytes,
+            ),
         }
     }
 
@@ -2905,6 +3216,8 @@ impl ComputeDevice {
             Self::Hip { exotic, .. } => {
                 Ok(ComputeBuffer::Hip(exotic.ctx().clone_buffer(as_hip(src, "src")?)?))
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.clone_buffer(as_metal(src, "src")?)?)),
         }
     }
 
@@ -2931,6 +3244,13 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.fwht_block_bf16(
                 as_hip(input, "input")?,
+                m,
+                k,
+                block_size,
+            )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.fwht_block_bf16(
+                as_metal(input, "input")?,
                 m,
                 k,
                 block_size,
@@ -2980,6 +3300,19 @@ impl ComputeDevice {
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
                 add_c,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.gemv_leech_bf16(
+                as_metal(a, "a")?,
+                as_metal(b_codes, "b_codes")?,
+                as_metal(b_scales, "b_scales")?,
+                as_metal(out, "out")?,
+                m,
+                n,
+                k,
+                bits,
+                bias.map(|b| as_metal(b, "bias")).transpose()?,
+                add_c,
+            ),
         }
     }
 
@@ -3023,6 +3356,19 @@ impl ComputeDevice {
                 k,
                 bits,
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
+                add_c,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.gemv_leech_bf16(
+                as_metal(a, "a")?,
+                as_metal(b_codes, "b_codes")?,
+                as_metal(b_scales, "b_scales")?,
+                as_metal(out, "out")?,
+                m,
+                n,
+                k,
+                bits,
+                bias.map(|b| as_metal(b, "bias")).transpose()?,
                 add_c,
             ),
         }
@@ -3100,6 +3446,32 @@ impl ComputeDevice {
                     add_c,
                 )
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let wy_m = match wy {
+                    Some((y, t, wk)) => Some((as_metal(y, "wy.y")?, as_metal(t, "wy.t")?, wk)),
+                    None => None,
+                };
+                let svd_m = match svd_uv {
+                    Some((u, v, r)) => Some((as_metal(u, "svd.u")?, as_metal(v, "svd.v")?, r)),
+                    None => None,
+                };
+                dev.linear_leech_bf16(
+                    as_metal(a, "a")?,
+                    as_metal(b_codes, "b_codes")?,
+                    as_metal(b_scales, "b_scales")?,
+                    as_metal(out, "out")?,
+                    m,
+                    n,
+                    k,
+                    bits,
+                    fwht_block,
+                    wy_m,
+                    svd_m,
+                    bias.map(|b| as_metal(b, "bias")).transpose()?,
+                    add_c,
+                )
+            }
         }
     }
 
@@ -3142,6 +3514,8 @@ impl ComputeDevice {
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
                 add_c,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("gemv_q8_0_nt_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3184,6 +3558,8 @@ impl ComputeDevice {
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
                 add_c,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("sgemm_q8_0_nt_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3255,6 +3631,8 @@ impl ComputeDevice {
                     add_c,
                 )
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("linear_q8_0_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3297,6 +3675,8 @@ impl ComputeDevice {
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
                 add_c,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("gemv_q4_0_nt_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3339,6 +3719,8 @@ impl ComputeDevice {
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
                 add_c,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("sgemm_q4_0_nt_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3410,6 +3792,8 @@ impl ComputeDevice {
                     add_c,
                 )
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("linear_q4_0_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3447,6 +3831,17 @@ impl ComputeDevice {
                 n,
                 k,
                 bias.map(|x| as_hip(x, "bias")).transpose()?,
+                add_c,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.sgemm_bf16_nt(
+                as_metal(a, "a")?,
+                as_metal(b, "b")?,
+                as_metal(c, "c")?,
+                m,
+                n,
+                k,
+                bias.map(|x| as_metal(x, "bias")).transpose()?,
                 add_c,
             ),
         }
@@ -3488,6 +3883,17 @@ impl ComputeDevice {
                 bias.map(|x| as_hip(x, "bias")).transpose()?,
                 add_c,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.sgemm_bf16_nn(
+                as_metal(a, "a")?,
+                as_metal(b, "b")?,
+                as_metal(c, "c")?,
+                m,
+                n,
+                k,
+                bias.map(|x| as_metal(x, "bias")).transpose()?,
+                add_c,
+            ),
         }
     }
 
@@ -3507,6 +3913,10 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => {
                 exotic.eadd_scaled_bf16(as_hip(dst, "dst")?, as_hip(src, "src")?, scale, total)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.eadd_scaled_bf16(as_metal(dst, "dst")?, as_metal(src, "src")?, scale, total)
             }
         }
     }
@@ -3532,6 +3942,14 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => Ok(ComputeBuffer::Hip(exotic.slice_cols_bf16(
                 as_hip(src, "src")?,
+                rows,
+                src_cols,
+                col_off,
+                dst_cols,
+            )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.slice_cols_bf16(
+                as_metal(src, "src")?,
                 rows,
                 src_cols,
                 col_off,
@@ -3566,6 +3984,20 @@ impl ComputeDevice {
                 cols_a,
                 cols_b,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let dst = dev.alloc(rows * (cols_a + cols_b) * 2)?;
+                let a_m = as_metal(a, "a")?;
+                let b_m = as_metal(b, "b")?;
+                let row_dst = (cols_a + cols_b) * 2;
+                let row_a = cols_a * 2;
+                let row_b = cols_b * 2;
+                for r in 0..rows {
+                    dev.copy_d2d(&dst, r * row_dst, a_m, r * row_a, row_a)?;
+                    dev.copy_d2d(&dst, r * row_dst + row_a, b_m, r * row_b, row_b)?;
+                }
+                Ok(ComputeBuffer::Metal(dst))
+            }
         }
     }
 
@@ -3585,6 +4017,10 @@ impl ComputeDevice {
             Self::Hip { exotic, .. } => {
                 exotic.bf16_to_f32(as_hip(src, "src")?, as_hip(dst, "dst")?, total)
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.bf16_to_f32(as_metal(src, "src")?, as_metal(dst, "dst")?, total)
+            }
         }
     }
 
@@ -3603,6 +4039,10 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { exotic, .. } => {
                 exotic.f32_to_bf16(as_hip(src, "src")?, as_hip(dst, "dst")?, total)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.f32_to_bf16(as_metal(src, "src")?, as_metal(dst, "dst")?, total)
             }
         }
     }
@@ -3632,6 +4072,15 @@ impl ComputeDevice {
                 as_hip(a, "a")?,
                 as_hip(y, "y")?,
                 as_hip(t, "t")?,
+                m,
+                d,
+                k,
+            )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.compact_wy_apply_bf16(
+                as_metal(a, "a")?,
+                as_metal(y, "y")?,
+                as_metal(t, "t")?,
                 m,
                 d,
                 k,
@@ -3672,6 +4121,15 @@ impl ComputeDevice {
                     k,
                 )?))
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => Ok(ComputeBuffer::Metal(dev.compact_wy_apply_inverse_bf16(
+                as_metal(a, "a")?,
+                as_metal(y, "y")?,
+                as_metal(t, "t")?,
+                m,
+                d,
+                k,
+            )?)),
         }
     }
 
@@ -3714,6 +4172,8 @@ impl ComputeDevice {
                 num_bases,
                 top_k,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("etf_mlp_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3733,6 +4193,8 @@ impl ComputeDevice {
                 let (g, h, t) = exotic.upload_ldr_operator(op)?;
                 Ok((ComputeBuffer::Hip(g), ComputeBuffer::Hip(h), ComputeBuffer::Hip(t)))
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("upload_ldr_operator not implemented on Metal".into())),
         }
     }
 
@@ -3769,6 +4231,8 @@ impl ComputeDevice {
                 n,
                 alpha,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("ldr_apply_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3801,6 +4265,8 @@ impl ComputeDevice {
                 d,
                 k2,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("cayley_rotor_apply_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3849,6 +4315,8 @@ impl ComputeDevice {
                 dt,
                 act_kind,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("symplectic_block_forward_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -3899,6 +4367,8 @@ impl ComputeDevice {
                 n,
                 k,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("tropical_matmul_nt_f32 not implemented on Metal".into())),
         }
     }
 
@@ -3928,6 +4398,8 @@ impl ComputeDevice {
                 n,
                 k,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("tropical_matmul_nt_i8 not implemented on Metal".into())),
         }
     }
 
@@ -3955,6 +4427,15 @@ impl ComputeDevice {
             Self::Hip { exotic, .. } => exotic.tropical_attention_candidates_bf16(
                 as_hip(q, "q")?,
                 as_hip(k, "k")?,
+                seq_q,
+                seq_k,
+                head_dim,
+                top_k,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.tropical_attention_candidates_bf16(
+                as_metal(q, "q")?,
+                as_metal(k, "k")?,
                 seq_q,
                 seq_k,
                 head_dim,
@@ -3999,6 +4480,8 @@ impl ComputeDevice {
                 pre_smooth,
                 post_smooth,
             )?)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("amg_vcycle_denoise_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4025,6 +4508,14 @@ impl ComputeDevice {
                 as_hip(src, "src")?,
                 as_hip(indices_u32, "indices_u32")?,
                 as_hip(dst, "dst")?,
+                n_rows,
+                d,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.embedding_lookup_bf16(
+                as_metal(src, "src")?,
+                as_metal(indices_u32, "indices_u32")?,
+                as_metal(dst, "dst")?,
                 n_rows,
                 d,
             ),
@@ -4070,6 +4561,8 @@ impl ComputeDevice {
                 scale,
                 normalize,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("row_exp_shift_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4112,6 +4605,8 @@ impl ComputeDevice {
                 n_rows,
                 d,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("fmm_far_accumulate_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4148,6 +4643,15 @@ impl ComputeDevice {
                 dim,
                 eps,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.rms_norm_bf16(
+                as_metal(x, "x")?,
+                weight.map(|b| as_metal(b, "weight")).transpose()?,
+                as_metal(out, "out")?,
+                rows,
+                dim,
+                eps,
+            ),
         }
     }
 
@@ -4176,6 +4680,15 @@ impl ComputeDevice {
                 as_hip(x, "x")?,
                 weight_f32.map(|b| as_hip(b, "weight_f32")).transpose()?,
                 as_hip(out, "out")?,
+                rows,
+                dim,
+                eps,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.rms_norm_wf32_bf16(
+                as_metal(x, "x")?,
+                weight_f32.map(|b| as_metal(b, "weight_f32")).transpose()?,
+                as_metal(out, "out")?,
                 rows,
                 dim,
                 eps,
@@ -4212,6 +4725,16 @@ impl ComputeDevice {
                 weight.map(|b| as_hip(b, "weight")).transpose()?,
                 bias.map(|b| as_hip(b, "bias")).transpose()?,
                 as_hip(out, "out")?,
+                rows,
+                dim,
+                eps,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.layer_norm_bf16(
+                as_metal(x, "x")?,
+                weight.map(|b| as_metal(b, "weight")).transpose()?,
+                bias.map(|b| as_metal(b, "bias")).transpose()?,
+                as_metal(out, "out")?,
                 rows,
                 dim,
                 eps,
@@ -4261,6 +4784,8 @@ impl ComputeDevice {
                 eps,
                 apply_silu,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("group_norm_silu_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4271,6 +4796,8 @@ impl ComputeDevice {
             Self::Cuda { nn, .. } => nn.silu_bf16(as_cuda(x, "x")?, total),
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => nn.silu_bf16(as_hip(x, "x")?, total),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.silu_bf16(as_metal(x, "x")?, total),
         }
     }
 
@@ -4281,6 +4808,8 @@ impl ComputeDevice {
             Self::Cuda { nn, .. } => nn.gelu_bf16(as_cuda(x, "x")?, total),
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => nn.gelu_bf16(as_hip(x, "x")?, total),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.gelu_bf16(as_metal(x, "x")?, total),
         }
     }
 
@@ -4291,6 +4820,8 @@ impl ComputeDevice {
             Self::Cuda { nn, .. } => nn.quick_gelu_bf16(as_cuda(x, "x")?, total),
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => nn.quick_gelu_bf16(as_hip(x, "x")?, total),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.quick_gelu_bf16(as_metal(x, "x")?, total),
         }
     }
 
@@ -4317,6 +4848,13 @@ impl ComputeDevice {
                 as_hip(out, "out")?,
                 total,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.swiglu_bf16(
+                as_metal(gate, "gate")?,
+                as_metal(up, "up")?,
+                as_metal(out, "out")?,
+                total,
+            ),
         }
     }
 
@@ -4337,6 +4875,12 @@ impl ComputeDevice {
             Self::Hip { nn, .. } => {
                 nn.swiglu_split_bf16(as_hip(gate_up, "gate_up")?, as_hip(out, "out")?, rows, inter)
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let g = dev.slice_cols_bf16(as_metal(gate_up, "gate_up")?, rows, inter * 2, 0, inter)?;
+                let u = dev.slice_cols_bf16(as_metal(gate_up, "gate_up")?, rows, inter * 2, inter, inter)?;
+                dev.swiglu_bf16(&g, &u, as_metal(out, "out")?, rows * inter)
+            }
         }
     }
 
@@ -4356,6 +4900,13 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => {
                 nn.geglu_split_bf16(as_hip(x_gate, "x_gate")?, as_hip(out, "out")?, rows, inter)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let x = dev.slice_cols_bf16(as_metal(x_gate, "x_gate")?, rows, inter * 2, 0, inter)?;
+                let g = dev.slice_cols_bf16(as_metal(x_gate, "x_gate")?, rows, inter * 2, inter, inter)?;
+                dev.gelu_bf16(&g, rows * inter)?;
+                dev.emul_bf16(&x, &g, as_metal(out, "out")?, rows * inter)
             }
         }
     }
@@ -4381,6 +4932,13 @@ impl ComputeDevice {
                 as_hip(x, "x")?,
                 as_hip(gate, "gate")?,
                 as_hip(out, "out")?,
+                total,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.sigmoid_gate_bf16(
+                as_metal(x, "x")?,
+                as_metal(gate, "gate")?,
+                as_metal(out, "out")?,
                 total,
             ),
         }
@@ -4422,6 +4980,17 @@ impl ComputeDevice {
                 pos_offset,
                 interleaved,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.rope_1d_bf16(
+                as_metal(x, "x")?,
+                as_metal(cos_tab, "cos_tab")?,
+                as_metal(sin_tab, "sin_tab")?,
+                seq,
+                n_heads,
+                head_dim,
+                pos_offset,
+                interleaved,
+            ),
         }
     }
 
@@ -4455,6 +5024,8 @@ impl ComputeDevice {
                 head_dim,
                 layout,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("rope_2d_pairs_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4506,6 +5077,21 @@ impl ComputeDevice {
                 mask_mode,
                 causal_offset,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.flash_attention_gqa_bf16(
+                as_metal(q, "q")?,
+                as_metal(k, "k")?,
+                as_metal(v, "v")?,
+                as_metal(o, "o")?,
+                l_q,
+                l_kv,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+                mask_mode,
+                causal_offset,
+            ),
         }
     }
 
@@ -4525,6 +5111,10 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => {
                 nn.softmax_rows_scaled_bf16(as_hip(x, "x")?, rows, cols, scale)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.softmax_rows_scaled_bf16(as_metal(x, "x")?, rows, cols, scale)
             }
         }
     }
@@ -4562,6 +5152,8 @@ impl ComputeDevice {
                 dim,
                 broadcast_row,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("modulate_rows_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4594,6 +5186,8 @@ impl ComputeDevice {
                 dim,
                 broadcast_row,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("gate_rows_add_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4623,6 +5217,14 @@ impl ComputeDevice {
                 n_heads,
                 head_dim,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.permute_lh_to_hl_bf16(
+                as_metal(src, "src")?,
+                as_metal(dst, "dst")?,
+                seq,
+                n_heads,
+                head_dim,
+            ),
         }
     }
 
@@ -4648,6 +5250,14 @@ impl ComputeDevice {
             Self::Hip { nn, .. } => nn.permute_hl_to_lh_bf16(
                 as_hip(src, "src")?,
                 as_hip(dst, "dst")?,
+                seq,
+                n_heads,
+                head_dim,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.permute_hl_to_lh_bf16(
+                as_metal(src, "src")?,
+                as_metal(dst, "dst")?,
                 seq,
                 n_heads,
                 head_dim,
@@ -4691,6 +5301,16 @@ impl ComputeDevice {
                 db,
                 dc,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                let total_cols = da + db + dc;
+                let sa = dev.slice_cols_bf16(as_metal(src, "src")?, rows, total_cols, 0, da)?;
+                let sb = dev.slice_cols_bf16(as_metal(src, "src")?, rows, total_cols, da, db)?;
+                let sc = dev.slice_cols_bf16(as_metal(src, "src")?, rows, total_cols, da + db, dc)?;
+                dev.copy_d2d(as_metal(a, "a")?, 0, &sa, 0, rows * da * 2)?;
+                dev.copy_d2d(as_metal(b, "b")?, 0, &sb, 0, rows * db * 2)?;
+                dev.copy_d2d(as_metal(c, "c")?, 0, &sc, 0, rows * dc * 2)
+            }
         }
     }
 
@@ -4711,6 +5331,10 @@ impl ComputeDevice {
             Self::Hip { nn, .. } => {
                 nn.add_bias_rows_bf16(as_hip(x, "x")?, as_hip(bias, "bias")?, rows, dim)
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.add_bias_rows_bf16(as_metal(x, "x")?, as_metal(bias, "bias")?, rows, dim)
+            }
         }
     }
 
@@ -4726,6 +5350,8 @@ impl ComputeDevice {
             Self::Cuda { nn, .. } => nn.eadd_bf16(as_cuda(dst, "dst")?, as_cuda(src, "src")?, total),
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => nn.eadd_bf16(as_hip(dst, "dst")?, as_hip(src, "src")?, total),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.eadd_bf16(as_metal(dst, "dst")?, as_metal(src, "src")?, total),
         }
     }
 
@@ -4745,6 +5371,10 @@ impl ComputeDevice {
             #[cfg(feature = "hip")]
             Self::Hip { nn, .. } => {
                 nn.emul_bf16(as_hip(a, "a")?, as_hip(b, "b")?, as_hip(out, "out")?, total)
+            }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.emul_bf16(as_metal(a, "a")?, as_metal(b, "b")?, as_metal(out, "out")?, total)
             }
         }
     }
@@ -4772,6 +5402,14 @@ impl ComputeDevice {
                 as_hip(table, "table")?,
                 as_hip(token_ids, "token_ids")?,
                 as_hip(out, "out")?,
+                seq,
+                dim,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.embedding_lookup_bf16(
+                as_metal(table, "table")?,
+                as_metal(token_ids, "token_ids")?,
+                as_metal(out, "out")?,
                 seq,
                 dim,
             ),
@@ -4805,6 +5443,16 @@ impl ComputeDevice {
             Self::Hip { nn, .. } => nn.kv_cache_append_bf16(
                 as_hip(src_hl, "src_hl")?,
                 as_hip(cache_hl, "cache_hl")?,
+                n_kv_heads,
+                src_len,
+                cache_max_seq,
+                cache_offset,
+                head_dim,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.kv_cache_append_bf16(
+                as_metal(src_hl, "src_hl")?,
+                as_metal(cache_hl, "cache_hl")?,
                 n_kv_heads,
                 src_len,
                 cache_max_seq,
@@ -4868,6 +5516,8 @@ impl ComputeDevice {
                 out_h,
                 out_w,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("im2col_nhwc_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -4967,6 +5617,8 @@ impl ComputeDevice {
             Self::Hip { nn, .. } => {
                 nn.nearest_upsample_2x_bf16(as_hip(src, "src")?, as_hip(dst, "dst")?, n, c, h, w)
             }
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("nearest_upsample_2x_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -5003,6 +5655,8 @@ impl ComputeDevice {
                 w,
                 to_nhwc,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("nchw_nhwc_convert_bf16 not implemented on Metal".into())),
         }
     }
 
@@ -5039,6 +5693,985 @@ impl ComputeDevice {
                 c_b,
                 hw,
             ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(_) => Err(GpuError::InvalidArgument("cat_channels_nchw_bf16 not implemented on Metal".into())),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // DeepSeek-V4.1-Flash Operations (Exact Parity Across Metal, CUDA, HIP)
+    // ------------------------------------------------------------------------
+
+    /// Block-scaled OCP FP8 (`E4M3FN`, `[block_r, block_c]` with `UE8M0` or `F32` scales)
+    /// linear projection (`Y[m, n] = [Y +] A[m, k] @ W_fp8[n, k]^T`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_block_bf16(
+        &self,
+        a: &ComputeBuffer,
+        w_fp8: &ComputeBuffer,
+        scales: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        block_r: usize,
+        block_c: usize,
+        scale_is_ue8m0: bool,
+        add_c: bool,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.linear_fp8_block_bf16(
+                as_cuda(a, "a")?,
+                as_cuda(w_fp8, "w_fp8")?,
+                as_cuda(scales, "scales")?,
+                as_cuda(out, "out")?,
+                m,
+                n,
+                k,
+                block_r,
+                block_c,
+                scale_is_ue8m0,
+                add_c,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.linear_fp8_block_bf16(
+                as_hip(a, "a")?,
+                as_hip(w_fp8, "w_fp8")?,
+                as_hip(scales, "scales")?,
+                as_hip(out, "out")?,
+                m,
+                n,
+                k,
+                block_r,
+                block_c,
+                scale_is_ue8m0,
+                add_c,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.linear_fp8_block_bf16(
+                as_metal(a, "a")?,
+                as_metal(w_fp8, "w_fp8")?,
+                as_metal(scales, "scales")?,
+                as_metal(out, "out")?,
+                m,
+                n,
+                k,
+                block_r,
+                block_c,
+                scale_is_ue8m0,
+                add_c,
+            ),
+        }
+    }
+
+    /// OCP MXFP4 (`E2M1` packed 2/byte + block-32 `UE8M0` scales) linear projection
+    /// (`Y[m, n] = [Y +] A[m, k] @ W_mxfp4[n, k]^T`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_mxfp4_bf16(
+        &self,
+        a: &ComputeBuffer,
+        w_packed: &ComputeBuffer,
+        scales_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        add_c: bool,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.linear_mxfp4_bf16(
+                as_cuda(a, "a")?,
+                as_cuda(w_packed, "w_packed")?,
+                as_cuda(scales_ue8m0, "scales_ue8m0")?,
+                as_cuda(out, "out")?,
+                m,
+                n,
+                k,
+                add_c,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.linear_mxfp4_bf16(
+                as_hip(a, "a")?,
+                as_hip(w_packed, "w_packed")?,
+                as_hip(scales_ue8m0, "scales_ue8m0")?,
+                as_hip(out, "out")?,
+                m,
+                n,
+                k,
+                add_c,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.linear_mxfp4_bf16(
+                as_metal(a, "a")?,
+                as_metal(w_packed, "w_packed")?,
+                as_metal(scales_ue8m0, "scales_ue8m0")?,
+                as_metal(out, "out")?,
+                m,
+                n,
+                k,
+                add_c,
+            ),
+        }
+    }
+
+    /// OCP MXFP4 linear projection with optional fused output scale + residual accumulation
+    /// (`out += out_scale * (a @ W^T)` on Metal; returns `Ok(false)` if fused scale unsupported).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_mxfp4_bf16_scaled(
+        &self,
+        a: &ComputeBuffer,
+        w_packed: &ComputeBuffer,
+        scales_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        add_c: bool,
+        out_scale: f32,
+    ) -> Result<bool, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.linear_mxfp4_bf16_scaled(
+                    as_metal(a, "a")?,
+                    as_metal(w_packed, "w_packed")?,
+                    as_metal(scales_ue8m0, "scales_ue8m0")?,
+                    as_metal(out, "out")?,
+                    m,
+                    n,
+                    k,
+                    add_c,
+                    out_scale,
+                )?;
+                Ok(true)
+            }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = (a, w_packed, scales_ue8m0, out, m, n, k, add_c, out_scale);
+                Ok(false)
+            }
+        }
+    }
+
+    /// 1-launch fused MXFP4 `gate + up + clamped SwiGLU` on Metal (`1 <= m <= 8`); returns `Ok(false)`
+    /// on backends without the fused kernel so callers fall back to separate launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_mxfp4_gate_up_swiglu_bf16(
+        &self,
+        a: &ComputeBuffer,
+        wg_packed: &ComputeBuffer,
+        sg_ue8m0: &ComputeBuffer,
+        wu_packed: &ComputeBuffer,
+        su_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        limit: f32,
+    ) -> Result<bool, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) if m <= 8 => {
+                dev.linear_mxfp4_gate_up_swiglu_bf16(
+                    as_metal(a, "a")?,
+                    as_metal(wg_packed, "wg_packed")?,
+                    as_metal(sg_ue8m0, "sg_ue8m0")?,
+                    as_metal(wu_packed, "wu_packed")?,
+                    as_metal(su_ue8m0, "su_ue8m0")?,
+                    as_metal(out, "out")?,
+                    m,
+                    n,
+                    k,
+                    limit,
+                )?;
+                Ok(true)
+            }
+            _ => {
+                let _ = (a, wg_packed, sg_ue8m0, wu_packed, su_ue8m0, out, m, n, k, limit);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Peak-bandwidth 2.25-bpw `Q2_UE8M0` linear projection with fused `out_scale` + `add_c` (Metal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_q2_ue8m0_bf16_scaled(
+        &self,
+        a: &ComputeBuffer,
+        w_q2: &ComputeBuffer,
+        scales_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        add_c: bool,
+        out_scale: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.linear_q2_ue8m0_bf16_scaled(
+                as_metal(a, "a")?,
+                as_metal(w_q2, "w_q2")?,
+                as_metal(scales_ue8m0, "scales_ue8m0")?,
+                as_metal(out, "out")?,
+                m,
+                n,
+                k,
+                add_c,
+                out_scale,
+            ),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = (a, w_q2, scales_ue8m0, out, m, n, k, add_c, out_scale);
+                Err(GpuError::InvalidArgument(
+                    "linear_q2_ue8m0_bf16_scaled is only supported on Metal".into(),
+                ))
+            }
+        }
+    }
+
+    /// 1-launch fused 2.25-bpw `Q2_UE8M0` `gate + up + clamped SwiGLU` for `1 <= m <= 8` (Metal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_q2_ue8m0_gate_up_swiglu_bf16(
+        &self,
+        a: &ComputeBuffer,
+        wg_q2: &ComputeBuffer,
+        sg_ue8m0: &ComputeBuffer,
+        wu_q2: &ComputeBuffer,
+        su_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        limit: f32,
+    ) -> Result<bool, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) if m <= 8 => {
+                dev.linear_q2_ue8m0_gate_up_swiglu_bf16(
+                    as_metal(a, "a")?,
+                    as_metal(wg_q2, "wg_q2")?,
+                    as_metal(sg_ue8m0, "sg_ue8m0")?,
+                    as_metal(wu_q2, "wu_q2")?,
+                    as_metal(su_ue8m0, "su_ue8m0")?,
+                    as_metal(out, "out")?,
+                    m,
+                    n,
+                    k,
+                    limit,
+                )?;
+                Ok(true)
+            }
+            _ => {
+                let _ = (a, wg_q2, sg_ue8m0, wu_q2, su_ue8m0, out, m, n, k, limit);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Peak-bandwidth 1.85-bpw 1.58-bit ternary `T158_UE8M0` linear projection with fused `out_scale` + `add_c` (Metal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_t158_ue8m0_bf16_scaled(
+        &self,
+        a: &ComputeBuffer,
+        w_t158: &ComputeBuffer,
+        scales_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        add_c: bool,
+        out_scale: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.linear_t158_ue8m0_bf16_scaled(
+                as_metal(a, "a")?,
+                as_metal(w_t158, "w_t158")?,
+                as_metal(scales_ue8m0, "scales_ue8m0")?,
+                as_metal(out, "out")?,
+                m,
+                n,
+                k,
+                add_c,
+                out_scale,
+            ),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = (a, w_t158, scales_ue8m0, out, m, n, k, add_c, out_scale);
+                Err(GpuError::InvalidArgument(
+                    "linear_t158_ue8m0_bf16_scaled is only supported on Metal".into(),
+                ))
+            }
+        }
+    }
+
+    /// 1-launch fused 1.85-bpw `T158_UE8M0` `gate + up + clamped SwiGLU` for `1 <= m <= 8` (Metal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_t158_ue8m0_gate_up_swiglu_bf16(
+        &self,
+        a: &ComputeBuffer,
+        wg_t158: &ComputeBuffer,
+        sg_ue8m0: &ComputeBuffer,
+        wu_t158: &ComputeBuffer,
+        su_ue8m0: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        limit: f32,
+    ) -> Result<bool, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) if m <= 8 => {
+                dev.linear_t158_ue8m0_gate_up_swiglu_bf16(
+                    as_metal(a, "a")?,
+                    as_metal(wg_t158, "wg_t158")?,
+                    as_metal(sg_ue8m0, "sg_ue8m0")?,
+                    as_metal(wu_t158, "wu_t158")?,
+                    as_metal(su_ue8m0, "su_ue8m0")?,
+                    as_metal(out, "out")?,
+                    m,
+                    n,
+                    k,
+                    limit,
+                )?;
+                Ok(true)
+            }
+            _ => {
+                let _ = (a, wg_t158, sg_ue8m0, wu_t158, su_ue8m0, out, m, n, k, limit);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Clamped SwiGLU (`out[i] = silu(min(gate[i], limit)) * clamp(up[i], -limit, limit)`).
+    pub fn swiglu_clamped_bf16(
+        &self,
+        gate: &ComputeBuffer,
+        up: &ComputeBuffer,
+        out: &ComputeBuffer,
+        total: usize,
+        limit: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.swiglu_clamped_bf16(
+                as_cuda(gate, "gate")?,
+                as_cuda(up, "up")?,
+                as_cuda(out, "out")?,
+                total,
+                limit,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.swiglu_clamped_bf16(
+                as_hip(gate, "gate")?,
+                as_hip(up, "up")?,
+                as_hip(out, "out")?,
+                total,
+                limit,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.swiglu_clamped_bf16(
+                as_metal(gate, "gate")?,
+                as_metal(up, "up")?,
+                as_metal(out, "out")?,
+                total,
+                limit,
+            ),
+        }
+    }
+
+    /// mHC Sinkhorn-Knopp Birkhoff projection + multi-stream pre-read (`h_in = H_pre @ streams`).
+    ///
+    /// When `h_pre_in` is `Some`, collapses `streams` with `h_pre_in` (DeepSeek-V4.1 shifted
+    /// `pre_mix` pipeline) while writing the newly computed `pre` into `h_pre_out` (if `Some`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_sinkhorn_read_bf16(
+        &self,
+        streams: &ComputeBuffer,
+        raw_mix: &ComputeBuffer,
+        h_pre_in: Option<&ComputeBuffer>,
+        h_in_out: &ComputeBuffer,
+        h_pre_out: Option<&ComputeBuffer>,
+        h_post_out: &ComputeBuffer,
+        h_res_out: &ComputeBuffer,
+        seq: usize,
+        hc_mult: usize,
+        dim: usize,
+        sinkhorn_iters: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.mhc_sinkhorn_read_bf16(
+                as_cuda(streams, "streams")?,
+                as_cuda(raw_mix, "raw_mix")?,
+                h_pre_in.map(|b| as_cuda(b, "h_pre_in")).transpose()?,
+                as_cuda(h_in_out, "h_in_out")?,
+                h_pre_out.map(|b| as_cuda(b, "h_pre_out")).transpose()?,
+                as_cuda(h_post_out, "h_post_out")?,
+                as_cuda(h_res_out, "h_res_out")?,
+                seq,
+                hc_mult,
+                dim,
+                sinkhorn_iters,
+                eps,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.mhc_sinkhorn_read_bf16(
+                as_hip(streams, "streams")?,
+                as_hip(raw_mix, "raw_mix")?,
+                h_pre_in.map(|b| as_hip(b, "h_pre_in")).transpose()?,
+                as_hip(h_in_out, "h_in_out")?,
+                h_pre_out.map(|b| as_hip(b, "h_pre_out")).transpose()?,
+                as_hip(h_post_out, "h_post_out")?,
+                as_hip(h_res_out, "h_res_out")?,
+                seq,
+                hc_mult,
+                dim,
+                sinkhorn_iters,
+                eps,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.mhc_sinkhorn_read_bf16(
+                as_metal(streams, "streams")?,
+                as_metal(raw_mix, "raw_mix")?,
+                h_pre_in.map(|b| as_metal(b, "h_pre_in")).transpose()?,
+                as_metal(h_in_out, "h_in_out")?,
+                h_pre_out.map(|b| as_metal(b, "h_pre_out")).transpose()?,
+                as_metal(h_post_out, "h_post_out")?,
+                as_metal(h_res_out, "h_res_out")?,
+                seq,
+                hc_mult,
+                dim,
+                sinkhorn_iters,
+                eps,
+            ),
+        }
+    }
+
+    /// mHC Birkhoff residual stream mixing & sublayer write-back:
+    /// `streams_out[s_out] = h_post[s_out] * sublayer_y + sum_{s_in} h_res[s_in, s_out] * streams_in[s_in]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_write_back_bf16(
+        &self,
+        streams_in: &ComputeBuffer,
+        sublayer_y: &ComputeBuffer,
+        h_post: &ComputeBuffer,
+        h_res: &ComputeBuffer,
+        streams_out: &ComputeBuffer,
+        seq: usize,
+        hc_mult: usize,
+        dim: usize,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.mhc_write_back_bf16(
+                as_cuda(streams_in, "streams_in")?,
+                as_cuda(sublayer_y, "sublayer_y")?,
+                as_cuda(h_post, "h_post")?,
+                as_cuda(h_res, "h_res")?,
+                as_cuda(streams_out, "streams_out")?,
+                seq,
+                hc_mult,
+                dim,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.mhc_write_back_bf16(
+                as_hip(streams_in, "streams_in")?,
+                as_hip(sublayer_y, "sublayer_y")?,
+                as_hip(h_post, "h_post")?,
+                as_hip(h_res, "h_res")?,
+                as_hip(streams_out, "streams_out")?,
+                seq,
+                hc_mult,
+                dim,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.mhc_write_back_bf16(
+                as_metal(streams_in, "streams_in")?,
+                as_metal(sublayer_y, "sublayer_y")?,
+                as_metal(h_post, "h_post")?,
+                as_metal(h_res, "h_res")?,
+                as_metal(streams_out, "streams_out")?,
+                seq,
+                hc_mult,
+                dim,
+            ),
+        }
+    }
+
+    /// CSA2 dual-source sliding-window + compressed sparse shared-latent attention with `attn_sink`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn csa2_sparse_attention_bf16(
+        &self,
+        q: &ComputeBuffer,
+        kv_cache: &ComputeBuffer,
+        compress_kv: Option<&ComputeBuffer>,
+        sparse_indices: Option<&ComputeBuffer>,
+        attn_sink: Option<&ComputeBuffer>,
+        out: &ComputeBuffer,
+        l_q: usize,
+        l_kv: usize,
+        l_compress: usize,
+        num_heads: usize,
+        head_dim: usize,
+        v_dim: usize,
+        causal_offset: usize,
+        window_size: usize,
+        topk_len: usize,
+        scale: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.csa2_sparse_attention_bf16(
+                as_cuda(q, "q")?,
+                as_cuda(kv_cache, "kv_cache")?,
+                compress_kv.map(|b| as_cuda(b, "compress_kv")).transpose()?,
+                sparse_indices.map(|b| as_cuda(b, "sparse_indices")).transpose()?,
+                attn_sink.map(|b| as_cuda(b, "attn_sink")).transpose()?,
+                as_cuda(out, "out")?,
+                l_q,
+                l_kv,
+                l_compress,
+                num_heads,
+                head_dim,
+                v_dim,
+                causal_offset,
+                window_size,
+                topk_len,
+                scale,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.csa2_sparse_attention_bf16(
+                as_hip(q, "q")?,
+                as_hip(kv_cache, "kv_cache")?,
+                compress_kv.map(|b| as_hip(b, "compress_kv")).transpose()?,
+                sparse_indices.map(|b| as_hip(b, "sparse_indices")).transpose()?,
+                attn_sink.map(|b| as_hip(b, "attn_sink")).transpose()?,
+                as_hip(out, "out")?,
+                l_q,
+                l_kv,
+                l_compress,
+                num_heads,
+                head_dim,
+                v_dim,
+                causal_offset,
+                window_size,
+                topk_len,
+                scale,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.csa2_sparse_attention_bf16(
+                as_metal(q, "q")?,
+                as_metal(kv_cache, "kv_cache")?,
+                compress_kv.map(|b| as_metal(b, "compress_kv")).transpose()?,
+                sparse_indices.map(|b| as_metal(b, "sparse_indices")).transpose()?,
+                attn_sink.map(|b| as_metal(b, "attn_sink")).transpose()?,
+                as_metal(out, "out")?,
+                l_q,
+                l_kv,
+                l_compress,
+                num_heads,
+                head_dim,
+                v_dim,
+                causal_offset,
+                window_size,
+                topk_len,
+                scale,
+            ),
+        }
+    }
+
+    /// Zero-sync fused mHC control projection scale + FP32 static bias conversion (`BF16 -> F32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_scale_bias_bf16_to_f32(
+        &self,
+        raw_bf16: Option<&ComputeBuffer>,
+        scale: Option<&ComputeBuffer>,
+        base: Option<&ComputeBuffer>,
+        out_f32: &ComputeBuffer,
+        seq: usize,
+        hc_mult: usize,
+        scale_mode: u32,
+        base_len: usize,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.mhc_scale_bias_bf16_to_f32(
+                raw_bf16.map(|b| as_cuda(b, "raw_bf16")).transpose()?,
+                scale.map(|b| as_cuda(b, "scale")).transpose()?,
+                base.map(|b| as_cuda(b, "base")).transpose()?,
+                as_cuda(out_f32, "out_f32")?,
+                seq,
+                hc_mult,
+                scale_mode,
+                base_len,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.mhc_scale_bias_bf16_to_f32(
+                raw_bf16.map(|b| as_hip(b, "raw_bf16")).transpose()?,
+                scale.map(|b| as_hip(b, "scale")).transpose()?,
+                base.map(|b| as_hip(b, "base")).transpose()?,
+                as_hip(out_f32, "out_f32")?,
+                seq,
+                hc_mult,
+                scale_mode,
+                base_len,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.mhc_scale_bias_bf16_to_f32(
+                raw_bf16.map(|b| as_metal(b, "raw_bf16")).transpose()?,
+                scale.map(|b| as_metal(b, "scale")).transpose()?,
+                base.map(|b| as_metal(b, "base")).transpose()?,
+                as_metal(out_f32, "out_f32")?,
+                seq,
+                hc_mult,
+                scale_mode,
+                base_len,
+            ),
+        }
+    }
+
+    /// 1-launch mHC stream ops BF16:
+    /// `mode`: `0=expand(vec->streams)`, `1=collapse_mean(streams->vec)`,
+    /// `2=bcast_add_per_tok(streams+=scale*vec[t,d])`, `3=bcast_add_shared(streams+=scale*vec[d])`,
+    /// `4=collapse_weighted(vec[t,d]=sum_s weights[t,s]*streams[t,s,d])`,
+    /// `5=gated_add_per_stream(streams[t,s,d]+=weights[t,s]*vec[t,d])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_stream_ops_bf16(
+        &self,
+        streams: &ComputeBuffer,
+        vec: &ComputeBuffer,
+        weights: Option<&ComputeBuffer>,
+        seq: usize,
+        hc_mult: usize,
+        dim: usize,
+        mode: u32,
+        scale: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.mhc_stream_ops_bf16(
+                as_cuda(streams, "streams")?,
+                as_cuda(vec, "vec")?,
+                weights.map(|b| as_cuda(b, "weights")).transpose()?,
+                seq,
+                hc_mult,
+                dim,
+                mode,
+                scale,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.mhc_stream_ops_bf16(
+                as_hip(streams, "streams")?,
+                as_hip(vec, "vec")?,
+                weights.map(|b| as_hip(b, "weights")).transpose()?,
+                seq,
+                hc_mult,
+                dim,
+                mode,
+                scale,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.mhc_stream_ops_bf16(
+                as_metal(streams, "streams")?,
+                as_metal(vec, "vec")?,
+                weights.map(|b| as_metal(b, "weights")).transpose()?,
+                seq,
+                hc_mult,
+                dim,
+                mode,
+                scale,
+            ),
+        }
+    }
+
+    /// Zero-alloc in-place trailing 1D RoPE on `x[seq, n_heads, head_dim]`.
+    /// `flags`: bit 0 = interleaved adjacent pairs (DeepSeek-V4.1), bit 1 = inverse (`-sin`).
+    /// `pos_step`: position stride per token (`0` treated as `1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_1d_tail_bf16(
+        &self,
+        x: &ComputeBuffer,
+        cos_tab: &ComputeBuffer,
+        sin_tab: &ComputeBuffer,
+        seq: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        flags: u32,
+        pos_step: usize,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.rope_1d_tail_bf16(
+                as_cuda(x, "x")?,
+                as_cuda(cos_tab, "cos_tab")?,
+                as_cuda(sin_tab, "sin_tab")?,
+                seq,
+                n_heads,
+                head_dim,
+                rotary_dim,
+                pos_offset,
+                flags,
+                pos_step,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.rope_1d_tail_bf16(
+                as_hip(x, "x")?,
+                as_hip(cos_tab, "cos_tab")?,
+                as_hip(sin_tab, "sin_tab")?,
+                seq,
+                n_heads,
+                head_dim,
+                rotary_dim,
+                pos_offset,
+                flags,
+                pos_step,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.rope_1d_tail_bf16(
+                as_metal(x, "x")?,
+                as_metal(cos_tab, "cos_tab")?,
+                as_metal(sin_tab, "sin_tab")?,
+                seq,
+                n_heads,
+                head_dim,
+                rotary_dim,
+                pos_offset,
+                flags,
+                pos_step,
+            ),
+        }
+    }
+
+    /// Fused split + clamped SwiGLU: `gate_up[rows, 2*inter] -> out[rows, inter]`.
+    pub fn swiglu_clamped_split_bf16(
+        &self,
+        gate_up: &ComputeBuffer,
+        out: &ComputeBuffer,
+        rows: usize,
+        inter: usize,
+        limit: f32,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { ds41, .. } => ds41.swiglu_clamped_split_bf16(
+                as_cuda(gate_up, "gate_up")?,
+                as_cuda(out, "out")?,
+                rows,
+                inter,
+                limit,
+            ),
+            #[cfg(feature = "hip")]
+            Self::Hip { ds41, .. } => ds41.swiglu_clamped_split_bf16(
+                as_hip(gate_up, "gate_up")?,
+                as_hip(out, "out")?,
+                rows,
+                inter,
+                limit,
+            ),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.swiglu_clamped_split_bf16(
+                as_metal(gate_up, "gate_up")?,
+                as_metal(out, "out")?,
+                rows,
+                inter,
+                limit,
+            ),
+        }
+    }
+
+    /// 1-launch grouped block-diagonal FP8 `E4M3FN` linear projection (`wo_a` on Apple Metal;
+    /// falls back cleanly to per-group slice + FP8 linear on CUDA/HIP).
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_block_grouped_bf16(
+        &self,
+        a: &ComputeBuffer,
+        w_fp8: &ComputeBuffer,
+        scales: &ComputeBuffer,
+        out: &ComputeBuffer,
+        m: usize,
+        o_groups: usize,
+        g_out: usize,
+        g_in: usize,
+        block_r: usize,
+        block_c: usize,
+        scale_is_ue8m0: bool,
+        add_c: bool,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.linear_fp8_block_grouped_bf16(
+                as_metal(a, "a")?,
+                as_metal(w_fp8, "w_fp8")?,
+                as_metal(scales, "scales")?,
+                as_metal(out, "out")?,
+                m,
+                o_groups,
+                g_out,
+                g_in,
+                block_r,
+                block_c,
+                scale_is_ue8m0,
+                add_c,
+            ),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                // Fallback for CUDA/HIP: run each group sequentially via slice + FP8 linear.
+                let total_in = o_groups * g_in;
+                let total_out = o_groups * g_out;
+                let br = block_r.max(1);
+                let bc = block_c.max(1);
+                let scale_cols = g_in.div_ceil(bc);
+                let scale_elem_b = if scale_is_ue8m0 { 1usize } else { 4usize };
+                let full_w_row_b = g_in;
+                let mut acc_opt: Option<ComputeBuffer> = None;
+                for g in 0..o_groups {
+                    let gx = self.slice_cols_bf16(a, m, total_in, g * g_in, g_in)?;
+                    let w_g = self.alloc(g_out * full_w_row_b)?;
+                    self.copy_d2d(&w_g, 0, w_fp8, g * g_out * full_w_row_b, g_out * full_w_row_b)?;
+                    let s_rows = g_out.div_ceil(br);
+                    let s_g = self.alloc(s_rows * scale_cols * scale_elem_b)?;
+                    self.copy_d2d(
+                        &s_g,
+                        0,
+                        scales,
+                        (g * g_out / br) * scale_cols * scale_elem_b,
+                        s_rows * scale_cols * scale_elem_b,
+                    )?;
+                    let gy = self.alloc(m * g_out * 2)?;
+                    self.linear_fp8_block_bf16(
+                        &gx,
+                        &w_g,
+                        &s_g,
+                        &gy,
+                        m,
+                        g_out,
+                        g_in,
+                        br,
+                        bc,
+                        scale_is_ue8m0,
+                        false,
+                    )?;
+                    acc_opt = Some(match acc_opt {
+                        None => gy,
+                        Some(prev) => self.concat_cols_bf16(&prev, &gy, m, g * g_out, g_out)?,
+                    });
+                }
+                if let Some(acc) = acc_opt {
+                    if add_c {
+                        self.eadd_bf16(out, &acc, m * total_out)?;
+                    } else {
+                        self.copy_d2d(out, 0, &acc, 0, m * total_out * 2)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 1-launch compute-encoder CSA2 KV cache append (`src[seq, src_dim] -> dst[dst_offset.., dst_dim]`).
+    pub fn csa2_kv_append_bf16(
+        &self,
+        src: &ComputeBuffer,
+        dst: &ComputeBuffer,
+        seq: usize,
+        src_dim: usize,
+        dst_dim: usize,
+        dst_offset: usize,
+    ) -> Result<(), GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev.csa2_kv_append_bf16(
+                as_metal(src, "src")?,
+                as_metal(dst, "dst")?,
+                seq,
+                src_dim,
+                dst_dim,
+                dst_offset,
+            ),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                if src_dim == dst_dim {
+                    self.copy_d2d(dst, dst_offset * dst_dim * 2, src, 0, seq * dst_dim * 2)
+                } else {
+                    let copy_n = src_dim.min(dst_dim);
+                    let zeros = self.alloc(dst_dim * 2)?;
+                    self.memset_zero(&zeros, dst_dim * 2)?;
+                    for t in 0..seq {
+                        let off = (dst_offset + t) * dst_dim * 2;
+                        self.copy_d2d(dst, off, &zeros, 0, dst_dim * 2)?;
+                        self.copy_d2d(dst, off, src, t * src_dim * 2, copy_n * 2)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// 1-launch zero-sync GPU Engram signed-sqrt RMSNorm gating & residual add on Metal
+    /// (returns `Ok(true)` if executed on device, `Ok(false)` if backend requires host fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_engram_gate_apply_bf16(
+        &self,
+        streams: &ComputeBuffer,
+        kv: &ComputeBuffer,
+        qk_weight: &ComputeBuffer,
+        seq: usize,
+        hc_mult: usize,
+        dim: usize,
+        clamp_val: f32,
+        eps: f32,
+    ) -> Result<bool, GpuError> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => {
+                dev.engram_gate_apply_bf16(
+                    as_metal(streams, "streams")?,
+                    as_metal(kv, "kv")?,
+                    as_metal(qk_weight, "qk_weight")?,
+                    seq,
+                    hc_mult,
+                    dim,
+                    clamp_val,
+                    eps,
+                )?;
+                Ok(true)
+            }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => Ok(false),
+        }
+    }
+
+    /// Zero-copy page-aligned mmap sub-buffer wrapper on Apple Metal (`None` on discrete GPU backends).
+    ///
+    /// # Safety
+    /// `[aligned_ptr, aligned_ptr + aligned_len)` must remain mapped and valid while `owner` is alive.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn try_wrap_page_aligned_no_copy_multi(
+        &self,
+        aligned_ptr: *const u8,
+        aligned_len: usize,
+        slices: &[(usize, usize)],
+        owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Option<Vec<ComputeBuffer>> {
+        match self {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Self::Metal(dev) => dev
+                .wrap_page_aligned_no_copy_multi(aligned_ptr, aligned_len, slices, owner)
+                .ok()
+                .map(|v| v.into_iter().map(ComputeBuffer::Metal).collect()),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            _ => {
+                let _ = (aligned_ptr, aligned_len, slices, owner);
+                None
+            }
         }
     }
 }
@@ -5127,22 +6760,758 @@ mod tests {
         assert!(conv2d_output_hw(2, 2, 5, 5, 1, 1, 0, 0).is_err());
     }
 
+    #[test]
+    fn test_all_12_deepseek_v41_cuda_and_hip_kernels_match_c_abi_exact() {
+        use crate::gpu::{
+            cuda_deepseek_v41_full_source, hip_deepseek_v41_full_source,
+            CUDA_DEEPSEEK_V41_KERNELS_CU, DEEPSEEK_V41_KERNEL_NAMES, HIP_DEEPSEEK_V41_KERNELS_HIP,
+        };
+        assert_eq!(DEEPSEEK_V41_KERNEL_NAMES.len(), 12);
+        for &name in &DEEPSEEK_V41_KERNEL_NAMES {
+            let (cuda_prefix, cuda_params) = extract_kernel_decl(CUDA_DEEPSEEK_V41_KERNELS_CU, name)
+                .unwrap_or_else(|| panic!("CUDA DeepSeek-V4.1 kernel `{name}` missing"));
+            let (hip_prefix, hip_params) = extract_kernel_decl(HIP_DEEPSEEK_V41_KERNELS_HIP, name)
+                .unwrap_or_else(|| panic!("HIP DeepSeek-V4.1 kernel `{name}` missing"));
+            assert!(cuda_prefix.contains("extern \"C\"") && cuda_prefix.contains("__global__"));
+            assert!(
+                hip_prefix.contains("__launch_bounds__(256)"),
+                "HIP DeepSeek-V4.1 kernel `{name}` must declare __launch_bounds__(256)"
+            );
+            assert_eq!(
+                cuda_params, hip_params,
+                "CUDA vs HIP ABI mismatch for DeepSeek-V4.1 kernel `{name}`"
+            );
+        }
+        assert!(cuda_deepseek_v41_full_source().contains("mhc_scale_bias_bf16_to_f32"));
+        assert!(hip_deepseek_v41_full_source().contains("subwave32_reduce_sum"));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn test_metal_compute_device_deepseek_v41_kernels_live_parity() {
+        use crate::fp8_mxfp4::{
+            mhc_constrain_coefficients, swiglu_clamped_slice, Fp8BlockWeightStore,
+            MxFp4WeightStore,
+        };
+
+        let dev = ComputeDevice::new_metal(0).expect("Metal device must initialize on macOS");
+        assert_eq!(dev.backend_kind(), GpuBackendKind::Metal);
+
+        // 1. FP8 [32, 32] UE8M0 GEMV (m=1) and tiled GEMM (m=20, non-multiple of 16) parity vs CPU
+        let (out_f, in_f) = (50, 96);
+        let w_f32: Vec<f32> = (0..out_f * in_f)
+            .map(|i| ((i as f32 * 0.13).sin()) * 1.4)
+            .collect();
+        let fp8 = Fp8BlockWeightStore::quantize_from_f32(&w_f32, out_f, in_f, 32, 32, true);
+        let w_buf = dev.upload_bytes(&fp8.data).unwrap();
+        let s_buf = dev.upload_bytes(&fp8.scales.as_le_bytes()).unwrap();
+
+        for m in [1usize, 20usize] {
+            let x: Vec<f32> = (0..m * in_f)
+                .map(|i| half::bf16::from_f32((i as f32 * 0.17).cos()).to_f32())
+                .collect();
+            let mut y_cpu = vec![0.0f32; m * out_f];
+            fp8.matmul(&x, m, &mut y_cpu, false);
+
+            let x_buf = dev.upload_f32_as_bf16(&x).unwrap();
+            let o_buf = dev.alloc(m * out_f * 2).unwrap();
+            dev.linear_fp8_block_bf16(&x_buf, &w_buf, &s_buf, &o_buf, m, out_f, in_f, 32, 32, true, false)
+                .unwrap();
+            let y_gpu = dev.download_bf16_as_f32(&o_buf, m * out_f).unwrap();
+            let max_rel = y_cpu
+                .iter()
+                .zip(y_gpu.iter())
+                .map(|(a, b)| (half::bf16::from_f32(*a).to_f32() - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(max_rel < 0.006, "Metal FP8 m={m} max_rel={max_rel}");
+        }
+
+        // 2. MXFP4 E2M1 + UE8M0 GEMV (m=1) and tiled GEMM (m=20, non-multiple of 16) parity vs CPU
+        let mxfp4 = MxFp4WeightStore::quantize_from_f32(&w_f32, out_f, in_f);
+        let p_buf = dev.upload_bytes(&mxfp4.packed).unwrap();
+        let ms_buf = dev.upload_bytes(&mxfp4.scales).unwrap();
+        for m in [1usize, 20usize] {
+            let x: Vec<f32> = (0..m * in_f)
+                .map(|i| half::bf16::from_f32((i as f32 * 0.19).sin()).to_f32())
+                .collect();
+            let mut y_cpu = vec![0.0f32; m * out_f];
+            mxfp4.matmul(&x, m, &mut y_cpu, false);
+
+            let x_buf = dev.upload_f32_as_bf16(&x).unwrap();
+            let o_buf = dev.alloc(m * out_f * 2).unwrap();
+            dev.linear_mxfp4_bf16(&x_buf, &p_buf, &ms_buf, &o_buf, m, out_f, in_f, false)
+                .unwrap();
+            let y_gpu = dev.download_bf16_as_f32(&o_buf, m * out_f).unwrap();
+            let max_rel = y_cpu
+                .iter()
+                .zip(y_gpu.iter())
+                .map(|(a, b)| (half::bf16::from_f32(*a).to_f32() - b).abs() / a.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(max_rel < 0.006, "Metal MXFP4 m={m} max_rel={max_rel}");
+        }
+
+        // 3. Clamped SwiGLU (limit = 10.0)
+        let gate = vec![20.0f32, -1.5, 5.0, 12.0];
+        let up = vec![30.0f32, -25.0, 2.0, -3.0];
+        let mut sw_cpu = vec![0.0f32; 4];
+        swiglu_clamped_slice(&gate, &up, &mut sw_cpu, 10.0);
+        let g_buf = dev.upload_f32_as_bf16(&gate).unwrap();
+        let u_buf = dev.upload_f32_as_bf16(&up).unwrap();
+        let o_buf = dev.alloc(8).unwrap();
+        dev.swiglu_clamped_bf16(&g_buf, &u_buf, &o_buf, 4, 10.0).unwrap();
+        let sw_gpu = dev.download_bf16_as_f32(&o_buf, 4).unwrap();
+        for (a, b) in sw_cpu.iter().zip(sw_gpu.iter()) {
+            assert!((a - b).abs() < 0.6, "Metal clamped SwiGLU cpu={a} gpu={b}");
+        }
+
+        // 4. mHC 4-stream Sinkhorn-Knopp read (with shifted pre_in/pre_out & hc_eps) + Birkhoff write-back
+        let (seq, hc_mult, dim) = (2usize, 4usize, 16usize);
+        let streams: Vec<f32> = (0..seq * hc_mult * dim).map(|i| (i as f32 * 0.11).sin()).collect();
+        let raw_mix: Vec<f32> = (0..seq * 24).map(|i| (i as f32 * 0.23).cos() * 0.8).collect();
+        let sub_y: Vec<f32> = (0..seq * dim).map(|i| (i as f32 * 0.31).sin() * 0.5).collect();
+        let pre_in_host: Vec<f32> = vec![1.0, 0.0, 0.0, 0.0, 0.2, 0.3, 0.4, 0.1];
+
+        let s_in = dev.upload_f32_as_bf16(&streams).unwrap();
+        let rm_b = dev.upload_f32(&raw_mix).unwrap();
+        let pre_in_b = dev.upload_f32(&pre_in_host).unwrap();
+        let pre_out_b = dev.alloc(seq * hc_mult * 4).unwrap();
+        let h_in_b = dev.alloc(seq * dim * 2).unwrap();
+        let hp_b = dev.alloc(seq * hc_mult * 4).unwrap();
+        let hr_b = dev.alloc(seq * hc_mult * hc_mult * 4).unwrap();
+        dev.mhc_sinkhorn_read_bf16(
+            &s_in,
+            &rm_b,
+            Some(&pre_in_b),
+            &h_in_b,
+            Some(&pre_out_b),
+            &hp_b,
+            &hr_b,
+            seq,
+            hc_mult,
+            dim,
+            20,
+            1e-6,
+        )
+        .unwrap();
+        let h_in_gpu = dev.download_bf16_as_f32(&h_in_b, seq * dim).unwrap();
+        let h_pre_gpu = dev.download_f32(&pre_out_b, seq * hc_mult).unwrap();
+        let hr_gpu = dev.download_f32(&hr_b, seq * 16).unwrap();
+
+        let y_b = dev.upload_f32_as_bf16(&sub_y).unwrap();
+        let s_out = dev.alloc(seq * hc_mult * dim * 2).unwrap();
+        dev.mhc_write_back_bf16(&s_in, &y_b, &hp_b, &hr_b, &s_out, seq, hc_mult, dim)
+            .unwrap();
+        let s_out_gpu = dev.download_bf16_as_f32(&s_out, seq * hc_mult * dim).unwrap();
+
+        for t in 0..seq {
+            let mut h_pre = [0.0f32; 4];
+            let mut h_post = [0.0f32; 4];
+            let mut h_res = [0.0f32; 16];
+            mhc_constrain_coefficients(&raw_mix[t * 24..(t + 1) * 24], 4, 20, &mut h_pre, &mut h_post, &mut h_res);
+            for s in 0..4 {
+                assert!((h_pre[s] - h_pre_gpu[t * 4 + s]).abs() < 1e-5);
+            }
+            for i in 0..16 {
+                assert!((h_res[i] - hr_gpu[t * 16 + i]).abs() < 1e-4);
+            }
+            for d in 0..dim {
+                let mut ref_in = 0.0f32;
+                for s in 0..4 {
+                    ref_in += pre_in_host[t * 4 + s] * streams[(t * 4 + s) * dim + d];
+                }
+                assert!((ref_in - h_in_gpu[t * dim + d]).abs() < 0.03);
+                for s_out_i in 0..4 {
+                    let mut ref_o = h_post[s_out_i] * sub_y[t * dim + d];
+                    for s_in_i in 0..4 {
+                        // Official hc_post: sum_{s_in} comb[s_in, s_out] * residual[s_in]
+                        ref_o += h_res[s_in_i * 4 + s_out_i] * streams[(t * 4 + s_in_i) * dim + d];
+                    }
+                    assert!((ref_o - s_out_gpu[(t * 4 + s_out_i) * dim + d]).abs() < 0.04);
+                }
+            }
+        }
+
+        // 5. CSA2 dual-source sliding-window + compressed sparse + attn_sink live parity
+        let (l_q, l_kv, l_comp, n_heads, hd, vd) = (3usize, 6usize, 3usize, 4usize, 32usize, 32usize);
+        let q: Vec<f32> = (0..l_q * n_heads * hd).map(|i| (i as f32 * 0.13).sin() * 0.5).collect();
+        let kv: Vec<f32> = (0..l_kv * hd).map(|i| (i as f32 * 0.17).cos() * 0.5).collect();
+        let ckv: Vec<f32> = (0..l_comp * hd).map(|i| (i as f32 * 0.29).sin() * 0.4).collect();
+        let sp_idx: Vec<i32> = vec![0, 1, 0, 1, 0, 2]; // topk_len = 2 per query
+        let sink_h: Vec<f32> = vec![0.5, -0.3, 1.2, 0.0];
+        let q_b = dev.upload_f32_as_bf16(&q).unwrap();
+        let kv_b = dev.upload_f32_as_bf16(&kv).unwrap();
+        let ckv_b = dev.upload_f32_as_bf16(&ckv).unwrap();
+        let sp_b = dev.upload_bytes(bytemuck::cast_slice(&sp_idx)).unwrap();
+        let sink_b = dev.upload_f32(&sink_h).unwrap();
+        let out_b = dev.alloc(l_q * n_heads * vd * 2).unwrap();
+        let scale = (hd as f32).sqrt().recip();
+        dev.csa2_sparse_attention_bf16(
+            &q_b,
+            &kv_b,
+            Some(&ckv_b),
+            Some(&sp_b),
+            Some(&sink_b),
+            &out_b,
+            l_q,
+            l_kv,
+            l_comp,
+            n_heads,
+            hd,
+            vd,
+            3,
+            3,
+            2,
+            scale,
+        )
+        .unwrap();
+        let o_gpu = dev.download_bf16_as_f32(&out_b, l_q * n_heads * vd).unwrap();
+        for qi in 0..l_q {
+            let max_k = (3 + qi + 1).min(l_kv);
+            let start_k = max_k.saturating_sub(3);
+            for h in 0..n_heads {
+                let qv = &q[(qi * n_heads + h) * hd..(qi * n_heads + h + 1) * hd];
+                let mut scores: Vec<(bool, usize, f32)> = Vec::new();
+                for ki in start_k..max_k {
+                    let kvv = &kv[ki * hd..(ki + 1) * hd];
+                    let dot: f32 = qv.iter().zip(kvv.iter()).map(|(a, b)| a * b).sum();
+                    scores.push((false, ki, dot * scale));
+                }
+                for step in 0..2 {
+                    let ci = sp_idx[qi * 2 + step] as usize;
+                    let kvv = &ckv[ci * hd..(ci + 1) * hd];
+                    let dot: f32 = qv.iter().zip(kvv.iter()).map(|(a, b)| a * b).sum();
+                    scores.push((true, ci, dot * scale));
+                }
+                let mx = scores
+                    .iter()
+                    .map(|s| s.2)
+                    .fold(sink_h[h], f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s.2 - mx).exp()).collect();
+                let denom: f32 = exps.iter().sum::<f32>() + (sink_h[h] - mx).exp();
+                for d in 0..vd {
+                    let mut acc = 0.0f32;
+                    for (idx, &(is_c, ki, _)) in scores.iter().enumerate() {
+                        let v = if is_c { ckv[ki * hd + d] } else { kv[ki * hd + d] };
+                        acc += (exps[idx] / denom) * v;
+                    }
+                    let got = o_gpu[(qi * n_heads + h) * vd + d];
+                    assert!((acc - got).abs() < 0.02, "CSA2 dual+sink mismatch cpu={acc} gpu={got}");
+                }
+            }
+        }
+
+        // 6. New fused kernels: mhc_scale_bias, mhc_stream_ops (modes 0..=5), rope_1d_tail (interleaved + inverse), swiglu_clamped_split
+        let raw_in: Vec<f32> = (0..seq * 24).map(|i| (i as f32 * 0.27).sin()).collect();
+        let sc3 = vec![0.2f32, 0.5, 0.8];
+        let base24: Vec<f32> = (0..24).map(|i| (i as f32) * 0.05 - 0.5).collect();
+        let raw_b = dev.upload_f32_as_bf16(&raw_in).unwrap();
+        let sc_b = dev.upload_f32(&sc3).unwrap();
+        let base_b = dev.upload_f32(&base24).unwrap();
+        let out_sb = dev.alloc(seq * 24 * 4).unwrap();
+        dev.mhc_scale_bias_bf16_to_f32(Some(&raw_b), Some(&sc_b), Some(&base_b), &out_sb, seq, 4, 2, 24)
+            .unwrap();
+        let got_sb = dev.download_f32(&out_sb, seq * 24).unwrap();
+        for t in 0..seq {
+            for c in 0..24 {
+                let s = if c < 4 { sc3[0] } else if c < 8 { sc3[1] } else { sc3[2] };
+                let r = half::bf16::from_f32(raw_in[t * 24 + c]).to_f32();
+                let exp = r * s + base24[c];
+                assert!((exp - got_sb[t * 24 + c]).abs() < 1e-4);
+            }
+        }
+
+        // mhc_stream_ops: expand -> bcast_add_per_tok -> bcast_add_shared -> gated_add_per_stream -> collapse_weighted
+        let v_in: Vec<f32> = (0..seq * dim).map(|i| (i as f32 * 0.15).cos()).collect();
+        let add_tok: Vec<f32> = (0..seq * dim).map(|i| (i as f32 * 0.21).sin() * 0.3).collect();
+        let add_sh: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.33).cos() * 0.2).collect();
+        let gates_h: Vec<f32> = vec![0.1, 0.2, 0.3, 0.4, 0.4, 0.3, 0.2, 0.1];
+        let v_b = dev.upload_f32_as_bf16(&v_in).unwrap();
+        let at_b = dev.upload_f32_as_bf16(&add_tok).unwrap();
+        let as_b = dev.upload_f32_as_bf16(&add_sh).unwrap();
+        let gates_b = dev.upload_f32(&gates_h).unwrap();
+        let st_b = dev.alloc(seq * 4 * dim * 2).unwrap();
+        let col_b = dev.alloc(seq * dim * 2).unwrap();
+        dev.mhc_stream_ops_bf16(&st_b, &v_b, None, seq, 4, dim, 0, 1.0).unwrap();
+        dev.mhc_stream_ops_bf16(&st_b, &at_b, None, seq, 4, dim, 2, 0.5).unwrap();
+        dev.mhc_stream_ops_bf16(&st_b, &as_b, None, seq, 4, dim, 3, 2.0).unwrap();
+        dev.mhc_stream_ops_bf16(&st_b, &at_b, Some(&gates_b), seq, 4, dim, 5, 1.0).unwrap();
+        dev.mhc_stream_ops_bf16(&st_b, &col_b, Some(&pre_in_b), seq, 4, dim, 4, 1.0).unwrap();
+        let got_col = dev.download_bf16_as_f32(&col_b, seq * dim).unwrap();
+        for t in 0..seq {
+            for d in 0..dim {
+                let mut exp = 0.0f32;
+                for s in 0..4 {
+                    let st = v_in[t * dim + d]
+                        + (0.5 + gates_h[t * 4 + s]) * add_tok[t * dim + d]
+                        + 2.0 * add_sh[d];
+                    exp += pre_in_host[t * 4 + s] * st;
+                }
+                assert!((exp - got_col[t * dim + d]).abs() < 0.03);
+            }
+        }
+
+        // rope_1d_tail_bf16 in-place interleaved forward + inverse roundtrip (with pos_step = 2)
+        let (r_seq, r_heads, r_hd, r_rot, r_off, r_step) = (2usize, 3usize, 16usize, 8usize, 4usize, 2usize);
+        let half_r = r_rot / 2;
+        let mut cos_t = Vec::new();
+        let mut sin_t = Vec::new();
+        for pos in 0..(r_off + r_seq * r_step) {
+            for i in 0..half_r {
+                let ang = (pos as f32) * (10000.0f32).powf(-((2 * i) as f32) / (r_rot as f32));
+                cos_t.push(ang.cos());
+                sin_t.push(ang.sin());
+            }
+        }
+        let orig_rope: Vec<f32> = (0..r_seq * r_heads * r_hd).map(|i| (i as f32 * 0.19).sin()).collect();
+        let mut x_rope = orig_rope.clone();
+        let x_rope_b = dev.upload_f32_as_bf16(&x_rope).unwrap();
+        let cos_b = dev.upload_f32(&cos_t).unwrap();
+        let sin_b = dev.upload_f32(&sin_t).unwrap();
+        dev.rope_1d_tail_bf16(&x_rope_b, &cos_b, &sin_b, r_seq, r_heads, r_hd, r_rot, r_off, 1, r_step).unwrap();
+        let got_rope = dev.download_bf16_as_f32(&x_rope_b, x_rope.len()).unwrap();
+        for t in 0..r_seq {
+            for h in 0..r_heads {
+                let base = (t * r_heads + h) * r_hd;
+                let start = base + (r_hd - r_rot);
+                for i in 0..half_r {
+                    let c = cos_t[(r_off + t * r_step) * half_r + i];
+                    let s = sin_t[(r_off + t * r_step) * half_r + i];
+                    let x0 = x_rope[start + 2 * i];
+                    let x1 = x_rope[start + 2 * i + 1];
+                    x_rope[start + 2 * i] = x0 * c - x1 * s;
+                    x_rope[start + 2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        for (a, b) in x_rope.iter().zip(got_rope.iter()) {
+            assert!((a - b).abs() < 0.02, "rope_1d_tail interleaved mismatch cpu={a} gpu={b}");
+        }
+        // Inverse interleaved RoPE recovers original vector!
+        dev.rope_1d_tail_bf16(&x_rope_b, &cos_b, &sin_b, r_seq, r_heads, r_hd, r_rot, r_off, 3, r_step).unwrap();
+        let got_inv = dev.download_bf16_as_f32(&x_rope_b, orig_rope.len()).unwrap();
+        for (a, b) in orig_rope.iter().zip(got_inv.iter()) {
+            assert!((a - b).abs() < 0.03, "rope_1d_tail inverse mismatch orig={a} inv={b}");
+        }
+
+        // swiglu_clamped_split_bf16
+        let gu_host = vec![20.0f32, -1.5, 30.0, -25.0, 5.0, 12.0, 2.0, -3.0];
+        let gu_b = dev.upload_f32_as_bf16(&gu_host).unwrap();
+        let sw_sp_b = dev.alloc(4 * 2).unwrap();
+        dev.swiglu_clamped_split_bf16(&gu_b, &sw_sp_b, 2, 2, 10.0).unwrap();
+        let got_sp = dev.download_bf16_as_f32(&sw_sp_b, 4).unwrap();
+        let mut exp_sp = vec![0.0f32; 4];
+        swiglu_clamped_slice(&[20.0, -1.5, 5.0, 12.0], &[30.0, -25.0, 2.0, -3.0], &mut exp_sp, 10.0);
+        for (a, b) in exp_sp.iter().zip(got_sp.iter()) {
+            assert!((a - b).abs() < 0.6, "swiglu_clamped_split mismatch cpu={a} gpu={b}");
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn test_metal_wired_residency_mxfp4_fused_and_q2_ue8m0_parity() {
+        use crate::fp8_mxfp4::{
+            swiglu_clamped_slice, ue8m0_to_f32, Fp8BlockWeightStore, MxFp4WeightStore,
+        };
+
+        let dev = ComputeDevice::new_metal(0).expect("open Metal device");
+
+        // 1. Verify Apple Metal 3.2+ wired `MTLResidencySet` lifecycle (alloc_wired -> commit -> drop).
+        if dev.supports_wired_residency() {
+            let base_wired = dev.wired_memory_bytes();
+            assert!(dev.max_wired_memory_bytes() > 0);
+            {
+                let wb = dev.alloc_wired(256 * 1024).unwrap();
+                dev.commit_wired_residency();
+                assert!(
+                    dev.wired_memory_bytes() >= base_wired + 256 * 1024,
+                    "alloc_wired must track wired bytes"
+                );
+                drop(wb);
+            }
+            dev.commit_wired_residency();
+            assert_eq!(
+                dev.wired_memory_bytes(),
+                base_wired,
+                "dropping wired buffer must release residency accounting cleanly"
+            );
+        }
+
+        // 2. Fused MXFP4 `gate + up + clamped SwiGLU` & scaled `down_proj` across m = 1, 2, 3, 6, 10!
+        let (n, k) = (96usize, 128usize);
+        let wg_f32: Vec<f32> = (0..n * k).map(|i| ((i * 7) as f32 * 0.031).sin() * 0.6).collect();
+        let wu_f32: Vec<f32> = (0..n * k).map(|i| ((i * 11) as f32 * 0.029).cos() * 0.6).collect();
+        let wg_mx = MxFp4WeightStore::quantize_from_f32(&wg_f32, n, k);
+        let wu_mx = MxFp4WeightStore::quantize_from_f32(&wu_f32, n, k);
+        let wg_p = dev.upload_bytes(&wg_mx.packed).unwrap();
+        let wg_s = dev.upload_bytes(&wg_mx.scales).unwrap();
+        let wu_p = dev.upload_bytes(&wu_mx.packed).unwrap();
+        let wu_s = dev.upload_bytes(&wu_mx.scales).unwrap();
+
+        for m in [1usize, 2, 3, 6, 10] {
+            let a_f32: Vec<f32> = (0..m * k).map(|i| ((i * 5 + 3) as f32 * 0.07).sin() * 0.5).collect();
+            let a_gpu = dev.upload_f32_as_bf16(&a_f32).unwrap();
+
+            // 2a. Scaled MXFP4 matmul (`add_c = false` and `add_c = true`, `out_scale = 0.75`).
+            let mut ref_g = vec![0.0f32; m * n];
+            let mut ref_u = vec![0.0f32; m * n];
+            for r in 0..m {
+                wg_mx.matvec(&a_f32[r * k..(r + 1) * k], &mut ref_g[r * n..(r + 1) * n]);
+                wu_mx.matvec(&a_f32[r * k..(r + 1) * k], &mut ref_u[r * n..(r + 1) * n]);
+            }
+            let out_gpu = dev.alloc(m * n * 2).unwrap();
+            assert!(dev
+                .try_linear_mxfp4_bf16_scaled(&a_gpu, &wg_p, &wg_s, &out_gpu, m, n, k, false, 0.75)
+                .unwrap());
+            let got = dev.download_bf16_as_f32(&out_gpu, m * n).unwrap();
+            for i in 0..m * n {
+                let exp = ref_g[i] * 0.75;
+                assert!(
+                    (got[i] - exp).abs() < 0.08,
+                    "MXFP4 scaled(add=false) m={m} idx={i}: got={} exp={}",
+                    got[i],
+                    exp
+                );
+            }
+            assert!(dev
+                .try_linear_mxfp4_bf16_scaled(&a_gpu, &wu_p, &wu_s, &out_gpu, m, n, k, true, 0.5)
+                .unwrap());
+            let got_add = dev.download_bf16_as_f32(&out_gpu, m * n).unwrap();
+            for i in 0..m * n {
+                let exp = ref_g[i] * 0.75 + ref_u[i] * 0.5;
+                assert!(
+                    (got_add[i] - exp).abs() < 0.12,
+                    "MXFP4 scaled(add=true) m={m} idx={i}: got={} exp={}",
+                    got_add[i],
+                    exp
+                );
+            }
+
+            // 2b. Fused 1-launch MXFP4 `gate + up + clamped SwiGLU` for m <= 8!
+            if m <= 8 {
+                let act_gpu = dev.alloc(m * n * 2).unwrap();
+                assert!(dev
+                    .try_linear_mxfp4_gate_up_swiglu_bf16(
+                        &a_gpu, &wg_p, &wg_s, &wu_p, &wu_s, &act_gpu, m, n, k, 10.0,
+                    )
+                    .unwrap());
+                let got_act = dev.download_bf16_as_f32(&act_gpu, m * n).unwrap();
+                let mut ref_act = vec![0.0f32; m * n];
+                swiglu_clamped_slice(&ref_g, &ref_u, &mut ref_act, 10.0);
+                for i in 0..m * n {
+                    assert!(
+                        (got_act[i] - ref_act[i]).abs() < 0.12,
+                        "MXFP4 fused gate+up+swiglu m={m} idx={i}: got={} exp={}",
+                        got_act[i],
+                        ref_act[i]
+                    );
+                }
+            }
+        }
+
+        // 3. All 4 Q2_UE8M0 kernels (`m=1`, `m=2,3,6`, `m=10`, plus fused `gate+up+SwiGLU` `m=1..6`) vs CPU!
+        const Q2_LUT: [f32; 4] = [-3.5, -1.0, 1.0, 3.5];
+        let packed_cols = k / 4;
+        let scale_cols = k / 32;
+        let q2g_codes: Vec<u8> = (0..n * packed_cols).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+        let q2u_codes: Vec<u8> = (0..n * packed_cols).map(|i| ((i * 97 + 31) & 0xFF) as u8).collect();
+        let q2g_scales: Vec<u8> = (0..n * scale_cols).map(|i| 121u8 + (i % 5) as u8).collect();
+        let q2u_scales: Vec<u8> = (0..n * scale_cols).map(|i| 120u8 + (i % 5) as u8).collect();
+
+        let q2_matvec_cpu = |codes: &[u8], scales: &[u8], x: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; n];
+            for r in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..k {
+                    let s = ue8m0_to_f32(scales[r * scale_cols + (c / 32)]);
+                    let byte = codes[r * packed_cols + (c / 4)];
+                    let code = ((byte >> ((c & 3) * 2)) & 3) as usize;
+                    acc += x[c] * Q2_LUT[code] * s;
+                }
+                out[r] = acc;
+            }
+            out
+        };
+
+        let q2g_p = dev.upload_bytes(&q2g_codes).unwrap();
+        let q2g_s = dev.upload_bytes(&q2g_scales).unwrap();
+        let q2u_p = dev.upload_bytes(&q2u_codes).unwrap();
+        let q2u_s = dev.upload_bytes(&q2u_scales).unwrap();
+
+        for m in [1usize, 2, 3, 6, 10] {
+            let a_f32: Vec<f32> = (0..m * k).map(|i| ((i * 13 + 1) as f32 * 0.05).cos() * 0.4).collect();
+            let a_gpu = dev.upload_f32_as_bf16(&a_f32).unwrap();
+            let mut ref_g = vec![0.0f32; m * n];
+            let mut ref_u = vec![0.0f32; m * n];
+            for r in 0..m {
+                let row_g = q2_matvec_cpu(&q2g_codes, &q2g_scales, &a_f32[r * k..(r + 1) * k]);
+                let row_u = q2_matvec_cpu(&q2u_codes, &q2u_scales, &a_f32[r * k..(r + 1) * k]);
+                ref_g[r * n..(r + 1) * n].copy_from_slice(&row_g);
+                ref_u[r * n..(r + 1) * n].copy_from_slice(&row_u);
+            }
+
+            let out_gpu = dev.alloc(m * n * 2).unwrap();
+            dev.linear_q2_ue8m0_bf16_scaled(&a_gpu, &q2g_p, &q2g_s, &out_gpu, m, n, k, false, 1.25)
+                .unwrap();
+            let got = dev.download_bf16_as_f32(&out_gpu, m * n).unwrap();
+            for i in 0..m * n {
+                let exp = ref_g[i] * 1.25;
+                assert!(
+                    (got[i] - exp).abs() < 0.08,
+                    "Q2_UE8M0 scaled(add=false) m={m} idx={i}: got={} exp={}",
+                    got[i],
+                    exp
+                );
+            }
+            dev.linear_q2_ue8m0_bf16_scaled(&a_gpu, &q2u_p, &q2u_s, &out_gpu, m, n, k, true, 0.5)
+                .unwrap();
+            let got_add = dev.download_bf16_as_f32(&out_gpu, m * n).unwrap();
+            for i in 0..m * n {
+                let exp = ref_g[i] * 1.25 + ref_u[i] * 0.5;
+                assert!(
+                    (got_add[i] - exp).abs() < 0.12,
+                    "Q2_UE8M0 scaled(add=true) m={m} idx={i}: got={} exp={}",
+                    got_add[i],
+                    exp
+                );
+            }
+            if m <= 8 {
+                let act_gpu = dev.alloc(m * n * 2).unwrap();
+                assert!(dev
+                    .try_linear_q2_ue8m0_gate_up_swiglu_bf16(
+                        &a_gpu, &q2g_p, &q2g_s, &q2u_p, &q2u_s, &act_gpu, m, n, k, 10.0,
+                    )
+                    .unwrap());
+                let got_act = dev.download_bf16_as_f32(&act_gpu, m * n).unwrap();
+                let mut ref_act = vec![0.0f32; m * n];
+                swiglu_clamped_slice(&ref_g, &ref_u, &mut ref_act, 10.0);
+                for i in 0..m * n {
+                    assert!(
+                        (got_act[i] - ref_act[i]).abs() < 0.12,
+                        "Q2_UE8M0 fused gate+up+swiglu m={m} idx={i}: got={} exp={}",
+                        got_act[i],
+                        ref_act[i]
+                    );
+                }
+            }
+        }
+
+        // 4. High-occupancy 8x32x32 FP8 `m = 2..8` kernel parity vs CPU across m = 1, 2, 3, 6, 10!
+        let fp8 = Fp8BlockWeightStore::quantize_from_f32(&wg_f32, n, k, 32, 32, true);
+        let fp8_w = dev.upload_bytes(&fp8.data).unwrap();
+        let fp8_s = dev.upload_bytes(&fp8.scales.as_le_bytes()).unwrap();
+        for m in [1usize, 2, 3, 6, 10] {
+            let a_f32: Vec<f32> = (0..m * k).map(|i| ((i * 9 + 2) as f32 * 0.06).sin() * 0.5).collect();
+            let a_gpu = dev.upload_f32_as_bf16(&a_f32).unwrap();
+            let out_gpu = dev.alloc(m * n * 2).unwrap();
+            dev.linear_fp8_block_bf16(&a_gpu, &fp8_w, &fp8_s, &out_gpu, m, n, k, 32, 32, true, false)
+                .unwrap();
+            let got = dev.download_bf16_as_f32(&out_gpu, m * n).unwrap();
+            for r in 0..m {
+                let mut ref_row = vec![0.0f32; n];
+                fp8.matvec(&a_f32[r * k..(r + 1) * k], &mut ref_row);
+                for j in 0..n {
+                    assert!(
+                        (got[r * n + j] - ref_row[j]).abs() < 0.08,
+                        "FP8 8x32x32 parity m={m} r={r} j={j}: got={} exp={}",
+                        got[r * n + j],
+                        ref_row[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "Metal kernel bandwidth microbenchmark for DeepSeek-V4.1 expert/backbone ops"]
+    fn bench_metal_ds41_expert_kernels() {
+        use std::time::Instant;
+        let dev = ComputeDevice::new_metal(0).expect("open Metal");
+        dev.set_auto_wire(true);
+        let (h, inter) = (5120usize, 2304usize);
+        let x6 = dev.alloc_wired(6 * h * 2).unwrap();
+        let act6 = dev.alloc_wired(6 * inter * 2).unwrap();
+        let out6 = dev.alloc_wired(6 * h * 2).unwrap();
+        let out_disjoint: Vec<ComputeBuffer> = (0..6).map(|_| dev.alloc_wired(h * 2).unwrap()).collect();
+        let act_disjoint: Vec<ComputeBuffer> = (0..6).map(|_| dev.alloc_wired(inter * 2).unwrap()).collect();
+
+        // Allocate 6 wired MXFP4 experts (6 * 18.8MB = 113MB, exceeds 48MB SLC!)
+        let mut mx_exps = Vec::new();
+        for _ in 0..6 {
+            mx_exps.push((
+                dev.alloc_wired(inter * (h / 2)).unwrap(),
+                dev.alloc_wired(inter * (h / 32)).unwrap(),
+                dev.alloc_wired(inter * (h / 2)).unwrap(),
+                dev.alloc_wired(inter * (h / 32)).unwrap(),
+                dev.alloc_wired(h * (inter / 2)).unwrap(),
+                dev.alloc_wired(h * (inter / 32)).unwrap(),
+            ));
+        }
+        // Allocate 6 wired Q2_UE8M0 experts (6 * 9.95MB = 60MB, exceeds 48MB SLC!)
+        let mut q2_exps = Vec::new();
+        for _ in 0..6 {
+            q2_exps.push((
+                dev.alloc_wired(inter * (h / 4)).unwrap(),
+                dev.alloc_wired(inter * (h / 32)).unwrap(),
+                dev.alloc_wired(inter * (h / 4)).unwrap(),
+                dev.alloc_wired(inter * (h / 32)).unwrap(),
+                dev.alloc_wired(h * (inter / 4)).unwrap(),
+                dev.alloc_wired(h * (inter / 32)).unwrap(),
+            ));
+        }
+        // FP8 5120x5120 (26.2MB)
+        let fp8_w = dev.alloc_wired(h * h).unwrap();
+        let fp8_s = dev.alloc_wired((h / 32) * (h / 32)).unwrap();
+        dev.set_auto_wire(false);
+        dev.commit_wired_residency();
+
+        let mx_bytes = (2 * inter * (h / 2 + h / 32) + h * (inter / 2 + inter / 32)) as f64;
+        let q2_bytes = (2 * inter * (h / 4 + h / 32) + h * (inter / 4 + inter / 32)) as f64;
+        let iters = 40usize;
+
+        // 1. 6 MXFP4 experts m=1, SHARED act+out (current path)
+        for _ in 0..5 {
+            for e in &mx_exps {
+                dev.try_linear_mxfp4_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, 1, inter, h, 10.0).unwrap();
+                dev.try_linear_mxfp4_bf16_scaled(&act6, &e.4, &e.5, &out6, 1, h, inter, true, 0.25).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for e in &mx_exps {
+                dev.try_linear_mxfp4_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, 1, inter, h, 10.0).unwrap();
+                dev.try_linear_mxfp4_bf16_scaled(&act6, &e.4, &e.5, &out6, 1, h, inter, true, 0.25).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let ms_mx_shared = t0.elapsed().as_secs_f64() * 1e3 / (iters * 6) as f64;
+        eprintln!("[bench] MXFP4 m=1 shared(act+out):   {ms_mx_shared:.4} ms/exp ({:.1} GB/s)", mx_bytes / (ms_mx_shared * 1e6));
+
+        // 2. 6 MXFP4 experts m=1, DISJOINT act+out (no inter-expert RAW/WAW!)
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (i, e) in mx_exps.iter().enumerate() {
+                dev.try_linear_mxfp4_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act_disjoint[i], 1, inter, h, 10.0).unwrap();
+            }
+            for (i, e) in mx_exps.iter().enumerate() {
+                dev.try_linear_mxfp4_bf16_scaled(&act_disjoint[i], &e.4, &e.5, &out_disjoint[i], 1, h, inter, false, 0.25).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let ms_mx_disj = t0.elapsed().as_secs_f64() * 1e3 / (iters * 6) as f64;
+        eprintln!("[bench] MXFP4 m=1 disjoint(act+out): {ms_mx_disj:.4} ms/exp ({:.1} GB/s)", mx_bytes / (ms_mx_disj * 1e6));
+
+        // 3. 6 Q2 experts m=1, SHARED act+out
+        for _ in 0..5 {
+            for e in &q2_exps {
+                dev.try_linear_q2_ue8m0_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, 1, inter, h, 10.0).unwrap();
+                dev.linear_q2_ue8m0_bf16_scaled(&act6, &e.4, &e.5, &out6, 1, h, inter, true, 0.25).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for e in &q2_exps {
+                dev.try_linear_q2_ue8m0_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, 1, inter, h, 10.0).unwrap();
+                dev.linear_q2_ue8m0_bf16_scaled(&act6, &e.4, &e.5, &out6, 1, h, inter, true, 0.25).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let ms_q2_shared = t0.elapsed().as_secs_f64() * 1e3 / (iters * 6) as f64;
+        eprintln!("[bench] Q2    m=1 shared(act+out):   {ms_q2_shared:.4} ms/exp ({:.1} GB/s)", q2_bytes / (ms_q2_shared * 1e6));
+
+        // 4. 6 Q2 experts m=1, DISJOINT act+out
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (i, e) in q2_exps.iter().enumerate() {
+                dev.try_linear_q2_ue8m0_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act_disjoint[i], 1, inter, h, 10.0).unwrap();
+            }
+            for (i, e) in q2_exps.iter().enumerate() {
+                dev.linear_q2_ue8m0_bf16_scaled(&act_disjoint[i], &e.4, &e.5, &out_disjoint[i], 1, h, inter, false, 0.25).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let ms_q2_disj = t0.elapsed().as_secs_f64() * 1e3 / (iters * 6) as f64;
+        eprintln!("[bench] Q2    m=1 disjoint(act+out): {ms_q2_disj:.4} ms/exp ({:.1} GB/s)", q2_bytes / (ms_q2_disj * 1e6));
+
+        // 5. Q2 m=2, m=3, m=6 (fused 2-launch!)
+        for m in [2usize, 3, 6] {
+            for _ in 0..3 {
+                for e in &q2_exps {
+                    assert!(dev.try_linear_q2_ue8m0_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, m, inter, h, 10.0).unwrap());
+                    dev.linear_q2_ue8m0_bf16_scaled(&act6, &e.4, &e.5, &out6, m, h, inter, false, 1.0).unwrap();
+                }
+            }
+            dev.synchronize().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for e in &q2_exps {
+                    assert!(dev.try_linear_q2_ue8m0_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, m, inter, h, 10.0).unwrap());
+                    dev.linear_q2_ue8m0_bf16_scaled(&act6, &e.4, &e.5, &out6, m, h, inter, false, 1.0).unwrap();
+                }
+            }
+            dev.synchronize().unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / (iters * 6) as f64;
+            eprintln!("[bench] Q2    m={m} (2-launch):       {ms:.4} ms/exp ({:.1} GB/s)", q2_bytes / (ms * 1e6));
+        }
+
+        // 6. MXFP4 m=2, m=3, m=6 (fused 2-launch!)
+        for m in [2usize, 3, 6] {
+            for _ in 0..3 {
+                for e in &mx_exps {
+                    assert!(dev.try_linear_mxfp4_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, m, inter, h, 10.0).unwrap());
+                    assert!(dev.try_linear_mxfp4_bf16_scaled(&act6, &e.4, &e.5, &out6, m, h, inter, false, 1.0).unwrap());
+                }
+            }
+            dev.synchronize().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                for e in &mx_exps {
+                    assert!(dev.try_linear_mxfp4_gate_up_swiglu_bf16(&x6, &e.0, &e.1, &e.2, &e.3, &act6, m, inter, h, 10.0).unwrap());
+                    assert!(dev.try_linear_mxfp4_bf16_scaled(&act6, &e.4, &e.5, &out6, m, h, inter, false, 1.0).unwrap());
+                }
+            }
+            dev.synchronize().unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / (iters * 6) as f64;
+            eprintln!("[bench] MXFP4 m={m} (2-launch):       {ms:.4} ms/exp ({:.1} GB/s)", mx_bytes / (ms * 1e6));
+        }
+
+        // 7. FP8 5120x5120 m=1, m=3, m=6
+        for m in [1usize, 3, 6] {
+            for _ in 0..3 {
+                dev.linear_fp8_block_bf16(&x6, &fp8_w, &fp8_s, &out6, m, h, h, 32, 32, true, false).unwrap();
+            }
+            dev.synchronize().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                dev.linear_fp8_block_bf16(&x6, &fp8_w, &fp8_s, &out6, m, h, h, 32, 32, true, false).unwrap();
+            }
+            dev.synchronize().unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            eprintln!("[bench] FP8 5120x5120 m={m}:          {ms:.4} ms ({:.1} GB/s)", (h * h) as f64 / (ms * 1e6));
+        }
+    }
+
     #[cfg(any(feature = "cuda", feature = "hip"))]
     #[test]
     fn test_compute_device_missing_driver_returns_clean_err() {
-        let res = ComputeDevice::auto_detect(0);
-        #[cfg(target_os = "macos")]
-        assert!(
-            matches!(res, Err(GpuError::LibraryNotFound(_))),
-            "expected Err(GpuError::LibraryNotFound(_)) on macOS, got {:?}",
-            res.err()
-        );
-        #[cfg(not(target_os = "macos"))]
-        if let Err(e) = res {
+        #[cfg(not(all(feature = "metal", target_os = "macos")))]
+        {
+            let res = ComputeDevice::auto_detect(0);
+            #[cfg(target_os = "macos")]
             assert!(
-                matches!(e, GpuError::LibraryNotFound(_) | GpuError::DriverError { .. }),
-                "unexpected ComputeDevice error variant: {e:?}"
+                matches!(res, Err(GpuError::LibraryNotFound(_))),
+                "expected Err(GpuError::LibraryNotFound(_)) on macOS, got {:?}",
+                res.err()
             );
+            #[cfg(not(target_os = "macos"))]
+            if let Err(e) = res {
+                assert!(
+                    matches!(e, GpuError::LibraryNotFound(_) | GpuError::DriverError { .. }),
+                    "unexpected ComputeDevice error variant: {e:?}"
+                );
+            }
         }
 
         #[cfg(feature = "cuda")]
@@ -5170,6 +7539,125 @@ mod tests {
                     e,
                     GpuError::LibraryNotFound(_) | GpuError::DriverError { .. }
                 ));
+            }
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn test_metal_t158_ue8m0_parity_all_batch_sizes() {
+        let Ok(dev) = ComputeDevice::new_metal(0) else {
+            return;
+        };
+        const T158_MAG: f32 = 2.84375;
+        let n = 48usize;
+        let k = 160usize; // exercises exact 32-lane x 5-trit bursts + block-32 boundary crossings
+        let packed_cols = k.div_ceil(5);
+        let scale_cols = k.div_ceil(32);
+
+        let mut wg_trits = vec![0i8; n * k];
+        let mut wu_trits = vec![0i8; n * k];
+        for r in 0..n {
+            for c in 0..k {
+                wg_trits[r * k + c] = (((r * 17 + c * 31) % 3) as i8) - 1;
+                wu_trits[r * k + c] = (((r * 13 + c * 29 + 1) % 3) as i8) - 1;
+            }
+        }
+        let pack_t158 = |trits: &[i8]| -> Vec<u8> {
+            let mut out = vec![0u8; n * packed_cols];
+            for r in 0..n {
+                for bi in 0..packed_cols {
+                    let c0 = bi * 5;
+                    let mut code = 0u8;
+                    let mut pow3 = 1u8;
+                    for j in 0..5 {
+                        let t = if c0 + j < k { (trits[r * k + c0 + j] + 1) as u8 } else { 1 };
+                        code += t * pow3;
+                        pow3 *= 3;
+                    }
+                    out[r * packed_cols + bi] = code;
+                }
+            }
+            out
+        };
+        let wg_bytes = pack_t158(&wg_trits);
+        let wu_bytes = pack_t158(&wu_trits);
+        let sg_bytes: Vec<u8> = (0..n * scale_cols).map(|i| 125u8 + (i % 5) as u8).collect();
+        let su_bytes: Vec<u8> = (0..n * scale_cols).map(|i| 124u8 + (i % 5) as u8).collect();
+
+        let wg_gpu = dev.upload_bytes(&wg_bytes).unwrap();
+        let wu_gpu = dev.upload_bytes(&wu_bytes).unwrap();
+        let sg_gpu = dev.upload_bytes(&sg_bytes).unwrap();
+        let su_gpu = dev.upload_bytes(&su_bytes).unwrap();
+
+        let ue8m0 = |b: u8| f32::from_bits((b as u32) << 23);
+
+        for &m in &[1usize, 3, 6, 12] {
+            let a_f32: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32 * 0.13).sin()) * 0.25)
+                .collect();
+            let a_gpu = dev.upload_f32_as_bf16(&a_f32).unwrap();
+            let out_gpu = dev.alloc(m * n * 2).unwrap();
+            let init_out = vec![0.125f32; m * n];
+            let init_bf16 = dev.upload_f32_as_bf16(&init_out).unwrap();
+            dev.copy_d2d(&out_gpu, 0, &init_bf16, 0, m * n * 2).unwrap();
+
+            let out_scale = 0.75f32;
+            dev.linear_t158_ue8m0_bf16_scaled(
+                &a_gpu, &wg_gpu, &sg_gpu, &out_gpu, m, n, k, true, out_scale,
+            )
+            .unwrap();
+            let got = dev.download_bf16_as_f32(&out_gpu, m * n).unwrap();
+
+            let mut max_err = 0.0f32;
+            for r_m in 0..m {
+                for r_n in 0..n {
+                    let mut acc = 0.0f32;
+                    for c in 0..k {
+                        let s = ue8m0(sg_bytes[r_n * scale_cols + (c >> 5)]);
+                        acc += a_f32[r_m * k + c] * (wg_trits[r_n * k + c] as f32) * T158_MAG * s;
+                    }
+                    let exp = init_out[r_m * n + r_n] + acc * out_scale;
+                    max_err = max_err.max((got[r_m * n + r_n] - exp).abs());
+                }
+            }
+            assert!(
+                max_err < 0.15,
+                "T158 linear parity failed for m={m}: max_err={max_err}"
+            );
+
+            if m <= 8 {
+                let act_gpu = dev.alloc(m * n * 2).unwrap();
+                let limit = 10.0f32;
+                assert!(
+                    dev.try_linear_t158_ue8m0_gate_up_swiglu_bf16(
+                        &a_gpu, &wg_gpu, &sg_gpu, &wu_gpu, &su_gpu, &act_gpu, m, n, k, limit,
+                    )
+                    .unwrap()
+                );
+                let got_act = dev.download_bf16_as_f32(&act_gpu, m * n).unwrap();
+                let mut max_act_err = 0.0f32;
+                for r_m in 0..m {
+                    for r_n in 0..n {
+                        let mut g = 0.0f32;
+                        let mut u = 0.0f32;
+                        for c in 0..k {
+                            let sg = ue8m0(sg_bytes[r_n * scale_cols + (c >> 5)]);
+                            let su = ue8m0(su_bytes[r_n * scale_cols + (c >> 5)]);
+                            let av = a_f32[r_m * k + c];
+                            g += av * (wg_trits[r_n * k + c] as f32) * T158_MAG * sg;
+                            u += av * (wu_trits[r_n * k + c] as f32) * T158_MAG * su;
+                        }
+                        let gc = g.min(limit);
+                        let uc = u.clamp(-limit, limit);
+                        let exp = (gc / (1.0 + (-gc).exp())) * uc;
+                        max_act_err = max_act_err.max((got_act[r_m * n + r_n] - exp).abs());
+                    }
+                }
+                assert!(
+                    max_act_err < 0.35,
+                    "T158 fused gate+up+swiglu parity failed for m={m}: max_act_err={max_act_err}"
+                );
             }
         }
     }

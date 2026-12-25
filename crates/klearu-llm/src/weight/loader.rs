@@ -34,12 +34,29 @@ pub fn load_model_with_bf16(model_dir: &Path, keep_bf16: bool) -> Result<Model> 
     let config_path = model_dir.join("config.json");
     let config = LlmConfig::from_file(&config_path)?;
 
+    if config.is_deepseek_v41() {
+        let ds = crate::model::deepseek_v41::load_deepseek_v41_from_dir(
+            model_dir, config, keep_bf16,
+        )?;
+        return Ok(Model::from_deepseek_v41(ds));
+    }
+
+    let arch_tag = if config.is_qwen35() {
+        " (Qwen3.5)"
+    } else if config.is_qwen3() {
+        " (Qwen3)"
+    } else if config.is_qwen2() {
+        " (Qwen2)"
+    } else {
+        ""
+    };
+
     tracing::info!(
         "Loading model: {} layers, hidden_size={}, vocab_size={}{}",
         config.num_layers,
         config.hidden_size,
         config.vocab_size,
-        if config.is_qwen35() { " (Qwen3.5)" } else { "" }
+        arch_tag
     );
 
     // Start with 0-byte Linear placeholders when keeping BF16 so we never peak-allocate
@@ -201,18 +218,44 @@ fn load_weight_into_model(
             load_2d_f32_into_linear(&mut attn.o_proj, data, shape)?;
         }
 
-        // Q/K RMSNorm (Qwen3.5 gated full attention)
+        // Optional attention projection biases (Qwen2 / Qwen2.5)
+        WeightTarget::LayerQBias(i) => {
+            let attn = get_standard_attn_mut(&mut model.layers[*i].attention, *i)?;
+            let mut bias = vec![0.0f32; attn.q_proj.out_features()];
+            load_1d_into_vec(&mut bias, data, shape)?;
+            attn.q_bias = Some(bias);
+        }
+        WeightTarget::LayerKBias(i) => {
+            let attn = get_standard_attn_mut(&mut model.layers[*i].attention, *i)?;
+            let mut bias = vec![0.0f32; attn.k_proj.out_features()];
+            load_1d_into_vec(&mut bias, data, shape)?;
+            attn.k_bias = Some(bias);
+        }
+        WeightTarget::LayerVBias(i) => {
+            let attn = get_standard_attn_mut(&mut model.layers[*i].attention, *i)?;
+            let mut bias = vec![0.0f32; attn.v_proj.out_features()];
+            load_1d_into_vec(&mut bias, data, shape)?;
+            attn.v_bias = Some(bias);
+        }
+        WeightTarget::LayerOBias(i) => {
+            let attn = get_standard_attn_mut(&mut model.layers[*i].attention, *i)?;
+            let mut bias = vec![0.0f32; attn.o_proj.out_features()];
+            load_1d_into_vec(&mut bias, data, shape)?;
+            attn.o_bias = Some(bias);
+        }
+
+        // Q/K RMSNorm (Qwen3 standard RMSNorm & Qwen3.5 one-plus RMSNorm)
         WeightTarget::LayerQNorm(i) => {
             let attn = get_standard_attn_mut(&mut model.layers[*i].attention, *i)?;
-            if let Some(ref mut w) = attn.q_norm_weight {
-                load_1d_into_vec(w, data, shape)?;
-            }
+            let mut w = vec![0.0f32; attn.head_dim()];
+            load_1d_into_vec(&mut w, data, shape)?;
+            attn.q_norm_weight = Some(w);
         }
         WeightTarget::LayerKNorm(i) => {
             let attn = get_standard_attn_mut(&mut model.layers[*i].attention, *i)?;
-            if let Some(ref mut w) = attn.k_norm_weight {
-                load_1d_into_vec(w, data, shape)?;
-            }
+            let mut w = vec![0.0f32; attn.head_dim()];
+            load_1d_into_vec(&mut w, data, shape)?;
+            attn.k_norm_weight = Some(w);
         }
 
         // MLP projections
@@ -435,5 +478,76 @@ mod tests {
         lin.forward(&[1.0, 1.0, 1.0], &mut out);
         assert!((out[0] - 2.5).abs() < 0.05);
         assert!((out[1] - 3.25).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_load_qwen2_biases_and_qwen3_qk_norms() {
+        let q2_cfg = LlmConfig {
+            model_type: Some("qwen2".into()),
+            vocab_size: 16,
+            hidden_size: 16,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 4,
+            intermediate_size: 32,
+            num_layers: 1,
+            max_seq_len: 16,
+            ..LlmConfig::default()
+        };
+        let mut q2_model = Model::new_for_loading(q2_cfg);
+        let q_bias = vec![0.1f32; 16];
+        let k_bias = vec![-0.2f32; 8];
+        let v_bias = vec![0.3f32; 8];
+        let o_bias = vec![0.05f32; 16];
+        load_weight_into_model(&mut q2_model, &WeightTarget::LayerQBias(0), &q_bias, &[16])
+            .unwrap();
+        load_weight_into_model(&mut q2_model, &WeightTarget::LayerKBias(0), &k_bias, &[8])
+            .unwrap();
+        load_weight_into_model(&mut q2_model, &WeightTarget::LayerVBias(0), &v_bias, &[8])
+            .unwrap();
+        load_weight_into_model(&mut q2_model, &WeightTarget::LayerOBias(0), &o_bias, &[16])
+            .unwrap();
+        // Shape mismatch should fail cleanly
+        assert!(
+            load_weight_into_model(&mut q2_model, &WeightTarget::LayerKBias(0), &q_bias, &[16])
+                .is_err()
+        );
+        if let AttentionLayer::Standard(ref attn) = q2_model.layers[0].attention {
+            assert_eq!(attn.q_bias.as_deref(), Some(q_bias.as_slice()));
+            assert_eq!(attn.k_bias.as_deref(), Some(k_bias.as_slice()));
+            assert_eq!(attn.v_bias.as_deref(), Some(v_bias.as_slice()));
+            assert_eq!(attn.o_bias.as_deref(), Some(o_bias.as_slice()));
+        } else {
+            panic!("Expected Standard attention");
+        }
+
+        // Qwen3 non-square head_dim + standard Q/K RMSNorm loading
+        let q3_cfg = LlmConfig {
+            model_type: Some("qwen3".into()),
+            vocab_size: 16,
+            hidden_size: 32,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 16,
+            intermediate_size: 64,
+            num_layers: 1,
+            max_seq_len: 16,
+            rms_norm_eps: 1e-6,
+            ..LlmConfig::default()
+        };
+        let mut q3_model = Model::new_for_loading(q3_cfg);
+        let q_norm = vec![1.25f32; 16];
+        let k_norm = vec![0.75f32; 16];
+        load_weight_into_model(&mut q3_model, &WeightTarget::LayerQNorm(0), &q_norm, &[16])
+            .unwrap();
+        load_weight_into_model(&mut q3_model, &WeightTarget::LayerKNorm(0), &k_norm, &[16])
+            .unwrap();
+        if let AttentionLayer::Standard(ref attn) = q3_model.layers[0].attention {
+            assert!(!attn.qk_norm_one_plus);
+            assert_eq!(attn.q_norm_weight.as_deref(), Some(q_norm.as_slice()));
+            assert_eq!(attn.k_norm_weight.as_deref(), Some(k_norm.as_slice()));
+        } else {
+            panic!("Expected Standard attention");
+        }
     }
 }

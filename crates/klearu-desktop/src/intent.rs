@@ -59,6 +59,32 @@ across sessions (preferences, identity, project goals). Don't save chit-chat.
 Don't continue the reply with imaginary results in the same turn.
 ";
 
+const SLIM_PERSONA: &str =
+"You are Klearu, a helpful private local assistant running on the user's own machine. Answer directly and concisely.";
+
+/// Build a compact system prompt (~25 tokens instead of ~400+ tokens) for massive
+/// 100B+ SSD-offloaded MoE models (e.g., DeepSeek-V4.1-Flash) where skipping the
+/// multi-hundred-token XML tool catalog cuts cold first-turn prefill by >10x.
+pub fn build_slim_system_prompt(
+    memories: &[MemoryEntry],
+    extra_system: Option<&str>,
+) -> String {
+    let mut s = String::with_capacity(256);
+    s.push_str(SLIM_PERSONA);
+    if !memories.is_empty() {
+        s.push_str("\nMemories:\n");
+        for m in memories {
+            s.push_str(&format!("- {}: {}\n", m.name, m.body.trim()));
+        }
+    }
+    if let Some(extra) = extra_system.filter(|x| !x.trim().is_empty()) {
+        s.push('\n');
+        s.push_str(extra.trim());
+        s.push('\n');
+    }
+    s
+}
+
 /// Build the system prompt the LLM sees.
 ///
 /// Includes the persona, the tool catalog rendered from the registry, the
@@ -220,5 +246,13 @@ mod tests {
         let text = r#"before <tool name="x">{"k":1}</tool> after"#;
         let calls = parse_tool_calls(text);
         assert_eq!(strip_tool_calls(text, &calls), "before  after");
+    }
+
+    #[test]
+    fn slim_prompt_is_compact_and_skips_tool_catalog() {
+        let full = build_system_prompt(&[], &[], None);
+        let slim = build_slim_system_prompt(&[], None);
+        assert!(!slim.contains("<tool name="));
+        assert!(slim.len() * 3 < full.len(), "slim={slim} full={full}");
     }
 }

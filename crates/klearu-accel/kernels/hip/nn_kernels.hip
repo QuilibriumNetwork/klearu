@@ -277,8 +277,31 @@ extern "C" __global__ __launch_bounds__(256) void group_norm_silu_bf16(
     }
 }
 
+// Overflow-safe sigmoid and GELU helpers matching Metal and CUDA bit-for-bit.
+__device__ __forceinline__ float klearu_sigmoid_f32(float x) {
+    if (x >= 0.0f) {
+        const float e = (x > 80.0f) ? 0.0f : expf(-x);
+        return 1.0f / (1.0f + e);
+    } else {
+        const float e = (x < -80.0f) ? 0.0f : expf(x);
+        return e / (1.0f + e);
+    }
+}
+
+__device__ __forceinline__ float klearu_gelu_f32(float v) {
+    if (v >= 10.0f) return v;
+    if (v <= -10.0f) return 0.0f;
+    const float k_sqrt_2_over_pi = 0.7978845608028654f;
+    const float arg = klearu_clamp_f32(
+        k_sqrt_2_over_pi * (v + 0.044715f * v * v * v),
+        -10.0f,
+        10.0f
+    );
+    return 0.5f * v * (1.0f + tanhf(arg));
+}
+
 // ============================================================================
-// 5. In-Place SiLU BF16 (`silu_bf16`): x = x / (1 + exp(-x))
+// 5. In-Place SiLU BF16 (`silu_bf16`): x = x * sigmoid(x)
 // ============================================================================
 extern "C" __global__ __launch_bounds__(256) void silu_bf16(
     uint16_t* x,
@@ -289,7 +312,7 @@ extern "C" __global__ __launch_bounds__(256) void silu_bf16(
     if (idx >= static_cast<uint64_t>(total)) return;
 
     const float v = klearu_bf16_to_f32(x[idx]);
-    x[idx] = klearu_f32_to_bf16(v / (1.0f + expf(-v)));
+    x[idx] = klearu_f32_to_bf16(v * klearu_sigmoid_f32(v));
 }
 
 // ============================================================================
@@ -304,13 +327,7 @@ extern "C" __global__ __launch_bounds__(256) void gelu_bf16(
     if (idx >= static_cast<uint64_t>(total)) return;
 
     const float v = klearu_bf16_to_f32(x[idx]);
-    const float k_sqrt_2_over_pi = 0.7978845608028654f;
-    const float arg = klearu_clamp_f32(
-        k_sqrt_2_over_pi * (v + 0.044715f * v * v * v),
-        -10.0f,
-        10.0f
-    );
-    x[idx] = klearu_f32_to_bf16(0.5f * v * (1.0f + tanhf(arg)));
+    x[idx] = klearu_f32_to_bf16(klearu_gelu_f32(v));
 }
 
 // ============================================================================
@@ -325,7 +342,7 @@ extern "C" __global__ __launch_bounds__(256) void quick_gelu_bf16(
     if (idx >= static_cast<uint64_t>(total)) return;
 
     const float v = klearu_bf16_to_f32(x[idx]);
-    x[idx] = klearu_f32_to_bf16(v / (1.0f + expf(-1.702f * v)));
+    x[idx] = klearu_f32_to_bf16(v * klearu_sigmoid_f32(1.702f * v));
 }
 
 // ============================================================================
@@ -343,7 +360,7 @@ extern "C" __global__ __launch_bounds__(256) void swiglu_bf16(
 
     const float g = klearu_bf16_to_f32(gate[idx]);
     const float u = klearu_bf16_to_f32(up[idx]);
-    out[idx] = klearu_f32_to_bf16((g / (1.0f + expf(-g))) * u);
+    out[idx] = klearu_f32_to_bf16((g * klearu_sigmoid_f32(g)) * u);
 }
 
 // ============================================================================
@@ -367,7 +384,7 @@ extern "C" __global__ __launch_bounds__(256) void swiglu_split_bf16(
     const uint64_t in_row = r * (static_cast<uint64_t>(inter) * 2ull);
     const float g = klearu_bf16_to_f32(gate_up[in_row + c]);
     const float u = klearu_bf16_to_f32(gate_up[in_row + static_cast<uint64_t>(inter) + c]);
-    out[idx] = klearu_f32_to_bf16((g / (1.0f + expf(-g))) * u);
+    out[idx] = klearu_f32_to_bf16((g * klearu_sigmoid_f32(g)) * u);
 }
 
 // ============================================================================
@@ -391,14 +408,7 @@ extern "C" __global__ __launch_bounds__(256) void geglu_split_bf16(
     const uint64_t in_row = r * (static_cast<uint64_t>(inter) * 2ull);
     const float a = klearu_bf16_to_f32(x_gate[in_row + c]);
     const float b = klearu_bf16_to_f32(x_gate[in_row + static_cast<uint64_t>(inter) + c]);
-    const float k_sqrt_2_over_pi = 0.7978845608028654f;
-    const float arg = klearu_clamp_f32(
-        k_sqrt_2_over_pi * (b + 0.044715f * b * b * b),
-        -10.0f,
-        10.0f
-    );
-    const float gelu_b = 0.5f * b * (1.0f + tanhf(arg));
-    out[idx] = klearu_f32_to_bf16(a * gelu_b);
+    out[idx] = klearu_f32_to_bf16(a * klearu_gelu_f32(b));
 }
 
 // ============================================================================
@@ -416,7 +426,7 @@ extern "C" __global__ __launch_bounds__(256) void sigmoid_gate_bf16(
 
     const float xv = klearu_bf16_to_f32(x[idx]);
     const float gv = klearu_bf16_to_f32(gate[idx]);
-    out[idx] = klearu_f32_to_bf16(xv / (1.0f + expf(-gv)));
+    out[idx] = klearu_f32_to_bf16(xv * klearu_sigmoid_f32(gv));
 }
 
 // ============================================================================

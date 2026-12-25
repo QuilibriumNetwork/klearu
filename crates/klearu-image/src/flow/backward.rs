@@ -13,6 +13,9 @@
 //! attention / norms / activations parallelize across `B * H` heads or rows
 //! via Rayon.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use klearu_diffusion::blas::{sgemm_a_btrans, sgemm_atrans_b, sgemm_row_major};
 use rand::Rng;
 use rayon::prelude::*;
@@ -24,10 +27,40 @@ use crate::flow::model::{
     sinusoidal_timesteps, ExoticMlpType, FlowImageTransformer, FlowLinear,
 };
 use crate::flow::optim::{FlowAdamW, FlowEma, FlowGradients, FlowLinearGrad};
+use crate::jepa::{LogSinkhornBridge, SigRegEtfConfig, SigRegEtfLoss, SinkhornConfig};
+use crate::port_hamiltonian::PortHamiltonianCache;
 use crate::sparse_attention::{
     tropical_bidirectional_attention_backward, tropical_bidirectional_attention_forward,
     TropicalBidirectionalOut,
 };
+
+/// Configuration for optional auxiliary SOTA training regularizers applied
+/// during Rectified-Flow backpropagation.
+///
+/// All fields default to disabled (`0.0` / `None`), preserving 100% identical
+/// backward-compatible behavior with standard Rectified-Flow MSE training.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FlowAuxConfig {
+    /// Weight on SIGReg-ETF isotropic Gaussianity regularization applied to
+    /// final target-token hidden states before `final_adaln` (`0.0` = disabled).
+    pub sigreg_weight: f32,
+    /// Weight on REPA (Representation Alignment) cosine-similarity loss applied
+    /// at `repa_layer` (`0.0` = disabled).
+    pub repa_weight: f32,
+    /// 0-indexed transformer block whose output target-token hidden states are
+    /// aligned against `repa_targets` (`None` defaults to `num_layers / 2`).
+    pub repa_layer: Option<usize>,
+}
+
+/// Scalar loss breakdown returned by [`flow_backward_with_aux`] and
+/// [`flow_train_step_with_aux`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FlowAuxMetrics {
+    pub mse_loss: f32,
+    pub sigreg_loss: f32,
+    pub repa_loss: f32,
+    pub total_loss: f32,
+}
 
 /// Batched inputs for one Rectified-Flow training step.
 pub struct FlowBatchInput<'a> {
@@ -67,9 +100,11 @@ pub struct FlowBlockCache {
     pub u2: Vec<f32>,           // [B*S, d]
     pub inv2: Vec<f32>,         // [B*S]
     pub h2: Vec<f32>,           // [B*S, d]
-    pub gu: Vec<f32>,           // [B*S, 2*m] (empty for ETF / Symplectic)
-    pub swiglu: Vec<f32>,       // [B*S, m] (empty for ETF / Symplectic)
+    pub gu: Vec<f32>,           // [B*S, 2*m] (empty for ETF / Symplectic / PortHamiltonian)
+    pub swiglu: Vec<f32>,       // [B*S, m] (empty for ETF / Symplectic / PortHamiltonian)
     pub mlp_out: Vec<f32>,      // [B*S, d] (also serves as final state for Symplectic O(1) backprop)
+    pub ph_caches: Option<Vec<PortHamiltonianCache>>,
+    pub x_out_img: Vec<f32>,    // [B*N_img, d] post-block target-image token hidden states (for REPA)
 }
 
 /// Full forward cache for [`FlowImageTransformer`].
@@ -89,6 +124,7 @@ pub struct FlowForwardCache {
     pub text_pre_norm: Vec<f32>,   // [B*l_text, d]
     pub text_norm_invs: Vec<f32>,  // [B*l_text]
     pub blocks: Vec<FlowBlockCache>,
+    pub x_final_img: Vec<f32>,     // [B*N_img, d] pre-final_adaln target-image hidden states (for SIGReg-ETF)
     pub u_final: Vec<f32>,         // [B*N_img, d]
     pub inv_final: Vec<f32>,       // [B*N_img]
     pub h_final: Vec<f32>,         // [B*N_img, d]
@@ -340,27 +376,37 @@ pub fn flow_forward_train(
 
         let x_mid = gated_residual_add(&x_in, &o_out, &mod_l, batch, s, d, 2 * d);
 
-        // MLP sub-block (ZeroWeightEtf, Symplectic O(1)-memory, or SwiGLU)
+        // MLP sub-block (ZeroWeightEtf, Symplectic O(1)-memory, PortHamiltonian, or SwiGLU)
         let (u2, inv2) = rms_norm_unit_forward(&x_mid, bs, d, cfg.rms_norm_eps);
         let h2 = modulate_batch(&u2, &mod_l, batch, s, d, 3 * d, 4 * d);
 
-        let (gu, swiglu, mlp_out) = if let Some(ref etf) = blk.etf_mlp {
+        let (gu, swiglu, mlp_out, ph_caches) = if let Some(ref etf) = blk.etf_mlp {
             let mut out = vec![0.0_f32; bs * d];
             etf.forward_batch(&h2, bs, &mut out);
-            (Vec::new(), Vec::new(), out)
+            (Vec::new(), Vec::new(), out, None)
         } else if let Some(ref symp) = blk.symplectic {
             let y_final = symp.forward_final_only(&h2, bs);
-            (Vec::new(), Vec::new(), y_final)
+            (Vec::new(), Vec::new(), y_final, None)
+        } else if let Some(ref ph) = blk.ph_mlp {
+            let (y_final, caches) = ph.forward_batch(&h2, None, bs);
+            (Vec::new(), Vec::new(), y_final, Some(caches))
         } else {
             let mut gu = vec![0.0_f32; bs * 2 * m];
             blk.mlp_gu.forward(&h2, bs, &mut gu);
             let swiglu = swiglu_forward(&gu, bs, m);
             let mut mlp_out = vec![0.0_f32; bs * d];
             blk.mlp_down.forward(&swiglu, bs, &mut mlp_out);
-            (gu, swiglu, mlp_out)
+            (gu, swiglu, mlp_out, None)
         };
 
         x = gated_residual_add(&x_mid, &mlp_out, &mod_l, batch, s, d, 5 * d);
+
+        let mut x_out_img = vec![0.0_f32; batch * n_img * d];
+        for b in 0..batch {
+            let src = &x[(b * s + l_text + l_ref) * d..(b + 1) * s * d];
+            let dst = &mut x_out_img[b * n_img * d..(b + 1) * n_img * d];
+            dst.copy_from_slice(src);
+        }
 
         block_caches.push(FlowBlockCache {
             u1,
@@ -384,6 +430,8 @@ pub fn flow_forward_train(
             gu,
             swiglu,
             mlp_out,
+            ph_caches,
+            x_out_img,
         });
     }
 
@@ -417,12 +465,79 @@ pub fn flow_forward_train(
         text_pre_norm,
         text_norm_invs,
         blocks: block_caches,
+        x_final_img,
         u_final,
         inv_final,
         h_final,
         final_mod,
         v_pred,
     })
+}
+
+fn cached_sigreg_etf(dim: usize) -> Arc<SigRegEtfLoss> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<SigRegEtfLoss>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(dim)
+            .or_insert_with(|| Arc::new(SigRegEtfLoss::new(SigRegEtfConfig::new(dim)))),
+    )
+}
+
+/// Compute exact REPA negative cosine-similarity alignment loss
+/// `mean_r (1 - cos_eps(P h_r, z_r))` and its exact analytical gradient w.r.t.
+/// the projected slice `P h` (`[n_tokens, teacher_dim]`), where
+/// `P: R^{hidden_dim} -> R^{teacher_dim}` is the orthogonal prefix slice projection
+/// (`1 <= teacher_dim <= hidden_dim`).
+pub fn repa_cosine_loss_and_grad(
+    hidden: &[f32],
+    teacher: &[f32],
+    n_tokens: usize,
+    hidden_dim: usize,
+    teacher_dim: usize,
+) -> (f32, Vec<f32>) {
+    debug_assert_eq!(hidden.len(), n_tokens * hidden_dim);
+    debug_assert_eq!(teacher.len(), n_tokens * teacher_dim);
+    debug_assert!(teacher_dim >= 1 && teacher_dim <= hidden_dim);
+    if n_tokens == 0 {
+        return (0.0, Vec::new());
+    }
+    const NORM_EPS: f64 = 1e-12;
+    let inv_n = 1.0 / (n_tokens as f64);
+    let mut loss_sum = 0.0_f64;
+    let mut grad = vec![0.0_f32; n_tokens * teacher_dim];
+
+    for r in 0..n_tokens {
+        let u = &hidden[r * hidden_dim..r * hidden_dim + teacher_dim];
+        let z = &teacher[r * teacher_dim..(r + 1) * teacher_dim];
+        let mut u_sq = 0.0_f64;
+        let mut z_sq = 0.0_f64;
+        let mut dot = 0.0_f64;
+        for j in 0..teacher_dim {
+            let uj = u[j] as f64;
+            let zj = z[j] as f64;
+            u_sq += uj * uj;
+            z_sq += zj * zj;
+            dot += uj * zj;
+        }
+        let norm_u = (u_sq + NORM_EPS).sqrt();
+        let norm_z = (z_sq + NORM_EPS).sqrt();
+        let inv_u = 1.0 / norm_u;
+        let inv_z = 1.0 / norm_z;
+        let cos = dot * inv_u * inv_z;
+        loss_sum += 1.0 - cos;
+
+        let g_row = &mut grad[r * teacher_dim..(r + 1) * teacher_dim];
+        let coeff_u = inv_n * cos * inv_u * inv_u;
+        let coeff_z = inv_n * inv_u * inv_z;
+        for j in 0..teacher_dim {
+            let uj = u[j] as f64;
+            let zj = z[j] as f64;
+            g_row[j] = (coeff_u * uj - coeff_z * zj) as f32;
+        }
+    }
+    ((loss_sum * inv_n) as f32, grad)
 }
 
 /// Exact analytical backward pass accumulating gradients into `grad`.
@@ -442,6 +557,48 @@ pub fn flow_backward(
     v_target: &[f32],
     grad: &mut FlowGradients,
 ) -> Result<f32> {
+    let metrics = flow_backward_with_aux(
+        model,
+        cache,
+        x_t,
+        text_cond,
+        pooled_cond,
+        drop_mask,
+        ref_latents,
+        v_target,
+        grad,
+        &FlowAuxConfig::default(),
+        None,
+    )?;
+    Ok(metrics.mse_loss)
+}
+
+/// Exact analytical backward pass with optional **SIGReg-ETF** latent Gaussianity
+/// regularization and **REPA** intermediate representation alignment.
+///
+/// - When `aux_cfg.sigreg_weight > 0.0`, applies [`SigRegEtfLoss`] to the final
+///   target-token hidden states `cache.x_final_img` (before `final_adaln`) and
+///   injects `sigreg_weight * d_sigreg` directly into `dh` before backpropagating
+///   through the transformer blocks.
+/// - When `aux_cfg.repa_weight > 0.0` and `repa_targets` (`[B * N_img, teacher_dim]`,
+///   `1 <= teacher_dim <= hidden_size`) is provided, evaluates exact negative cosine
+///   similarity `1 - cos(P h_l, z_teacher)` at block `repa_layer` (default
+///   `num_layers / 2`) and injects its exact analytical gradient into `dh` at that
+///   block during reverse propagation.
+#[allow(clippy::too_many_arguments)]
+pub fn flow_backward_with_aux(
+    model: &FlowImageTransformer,
+    cache: &FlowForwardCache,
+    x_t: &[f32],
+    text_cond: &[f32],
+    pooled_cond: &[f32],
+    drop_mask: &[bool],
+    ref_latents: Option<&[f32]>,
+    v_target: &[f32],
+    grad: &mut FlowGradients,
+    aux_cfg: &FlowAuxConfig,
+    repa_targets: Option<&[f32]>,
+) -> Result<FlowAuxMetrics> {
     let cfg = &model.config;
     let batch = cache.batch;
     let l_text = cache.l_text;
@@ -467,6 +624,49 @@ pub fn flow_backward(
             "ref_latents presence must match forward cache".into(),
         ));
     }
+    if aux_cfg.sigreg_weight < 0.0 || !aux_cfg.sigreg_weight.is_finite() {
+        return Err(ImageGenError::Config(format!(
+            "sigreg_weight must be finite and >= 0, got {}",
+            aux_cfg.sigreg_weight
+        )));
+    }
+    if aux_cfg.repa_weight < 0.0 || !aux_cfg.repa_weight.is_finite() {
+        return Err(ImageGenError::Config(format!(
+            "repa_weight must be finite and >= 0, got {}",
+            aux_cfg.repa_weight
+        )));
+    }
+
+    let repa_setup: Option<(usize, usize, &[f32])> = if aux_cfg.repa_weight > 0.0 {
+        if let Some(targets) = repa_targets {
+            let n_tokens = batch * n_img;
+            if n_tokens == 0 || targets.is_empty() || !targets.len().is_multiple_of(n_tokens) {
+                return Err(ImageGenError::ShapeMismatch {
+                    expected: format!("repa_targets: positive multiple of {n_tokens} (B * N_img)"),
+                    got: format!("{}", targets.len()),
+                });
+            }
+            let teacher_dim = targets.len() / n_tokens;
+            if teacher_dim > d {
+                return Err(ImageGenError::ShapeMismatch {
+                    expected: format!("repa teacher_dim <= hidden_size ({d})"),
+                    got: format!("{teacher_dim}"),
+                });
+            }
+            let layer_idx = aux_cfg.repa_layer.unwrap_or(cfg.num_layers / 2);
+            if layer_idx >= cfg.num_layers {
+                return Err(ImageGenError::Config(format!(
+                    "repa_layer {layer_idx} out of range for num_layers={}",
+                    cfg.num_layers
+                )));
+            }
+            Some((layer_idx, teacher_dim, targets))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // 1. MSE loss and dL / dv_pred.
     let n_elem = cache.v_pred.len();
@@ -478,7 +678,7 @@ pub fn flow_backward(
         sq_sum += (diff as f64) * (diff as f64);
         grad_v_pred[i] = diff * scale;
     }
-    let loss = (sq_sum / n_elem as f64) as f32;
+    let mse_loss = (sq_sum / n_elem as f64) as f32;
 
     // 2. Final velocity head + final AdaLN backward.
     let mut grad_h_final = vec![0.0_f32; batch * n_img * d];
@@ -509,8 +709,21 @@ pub fn flow_backward(
             }
         }
     }
-    let grad_x_final_img =
+    let mut grad_x_final_img =
         rms_norm_unit_backward(&cache.u_final, &cache.inv_final, &grad_u_final, batch * n_img, d);
+
+    // 2b. Optional SIGReg-ETF isotropic Gaussianity regularization on final target-token hidden states.
+    let sigreg_loss = if aux_cfg.sigreg_weight > 0.0 {
+        let sigreg = cached_sigreg_etf(d);
+        let (sl, d_sigreg) = sigreg.loss_and_grad(&cache.x_final_img, batch * n_img);
+        let w = aux_cfg.sigreg_weight;
+        for (g, &ds) in grad_x_final_img.iter_mut().zip(d_sigreg.iter()) {
+            *g += w * ds;
+        }
+        sl
+    } else {
+        0.0
+    };
 
     // Scatter target-image gradients into full sequence grad_x [B*S, d].
     let mut grad_x = vec![0.0_f32; bs * d];
@@ -521,6 +734,7 @@ pub fn flow_backward(
     }
 
     // 3. Reverse pass through all transformer blocks.
+    let mut repa_loss = 0.0_f32;
     let mut grad_mod_shared = vec![0.0_f32; batch * 6 * d];
     let mut mod_l = vec![0.0_f32; batch * 6 * d];
     let mut grad_mod_l = vec![0.0_f32; batch * 6 * d];
@@ -543,6 +757,32 @@ pub fn flow_backward(
         let blk = &model.blocks[l];
         let bc = &cache.blocks[l];
         let bg = &mut grad.blocks[l];
+
+        // Optional REPA alignment gradient injected into output target tokens of block `l`.
+        if let Some((repa_layer, teacher_dim, targets)) = repa_setup {
+            if l == repa_layer {
+                let (rl, d_repa) = repa_cosine_loss_and_grad(
+                    &bc.x_out_img,
+                    targets,
+                    batch * n_img,
+                    d,
+                    teacher_dim,
+                );
+                repa_loss = rl;
+                let rw = aux_cfg.repa_weight;
+                for b in 0..batch {
+                    for i in 0..n_img {
+                        let seq_row = b * s + l_text + l_ref + i;
+                        let img_row = b * n_img + i;
+                        let dst = &mut grad_x[seq_row * d..seq_row * d + teacher_dim];
+                        let src = &d_repa[img_row * teacher_dim..(img_row + 1) * teacher_dim];
+                        for j in 0..teacher_dim {
+                            dst[j] += rw * src[j];
+                        }
+                    }
+                }
+            }
+        }
 
         for b in 0..batch {
             let ms = &cache.mod_shared[b * 6 * d..(b + 1) * 6 * d];
@@ -582,6 +822,14 @@ pub fn flow_backward(
                 for (a, &b) in dst.db_v.iter_mut().zip(src.db_v.iter()) { *a += b; }
                 for (a, &b) in dst.dw_t.iter_mut().zip(src.dw_t.iter()) { *a += b; }
                 for (a, &b) in dst.db_t.iter_mut().zip(src.db_t.iter()) { *a += b; }
+            }
+        } else if let Some(ref ph) = blk.ph_mlp {
+            let ph_c = bc.ph_caches.as_ref().expect("FlowBlockCache missing ph_caches");
+            let (dx, _du, ph_grads) = ph.backward_batch(ph_c, &grad_mlp_out);
+            grad_h2.copy_from_slice(&dx);
+            let dst_ph = bg.ph_mlp.as_mut().expect("FlowBlockGrad missing ph_mlp");
+            for (dst, src) in dst_ph.iter_mut().zip(ph_grads.iter()) {
+                dst.add_assign(src);
             }
         } else {
             linear_backward(
@@ -929,7 +1177,55 @@ pub fn flow_backward(
         None,
     );
 
-    Ok(loss)
+    let total_loss =
+        mse_loss + aux_cfg.sigreg_weight * sigreg_loss + aux_cfg.repa_weight * repa_loss;
+    Ok(FlowAuxMetrics {
+        mse_loss,
+        sigreg_loss,
+        repa_loss,
+        total_loss,
+    })
+}
+
+/// Reorder Gaussian noise `x0_noise` (`[batch, per_ex]`) to match clean targets
+/// `x1_clean` (`[batch, per_ex]`) using stabilized Log-Sinkhorn Optimal Transport
+/// ([`LogSinkhornBridge`]) with entropic temperature `eps > 0.0`.
+///
+/// Leaves `x1_clean` (and all conditioning/reference/REPA tensors) in their original
+/// order and returns the optimally paired noise `x0_paired` via maximum-likelihood
+/// Hungarian assignment on the Sinkhorn transport plan — straightening rectified-flow
+/// trajectories while preserving the exact `N(0, I)` marginal distribution.
+///
+/// When `batch <= 1` or `eps <= 0.0`, returns `x0_noise.to_vec()` unchanged.
+pub fn pair_noise_sinkhorn_ot(
+    x1_clean: &[f32],
+    x0_noise: &[f32],
+    batch: usize,
+    eps: f64,
+) -> Vec<f32> {
+    debug_assert_eq!(x1_clean.len(), x0_noise.len());
+    if batch <= 1 || eps <= 0.0 || !eps.is_finite() {
+        return x0_noise.to_vec();
+    }
+    let per_ex = x1_clean.len() / batch;
+    if per_ex == 0 {
+        return x0_noise.to_vec();
+    }
+    // Normalize squared-Euclidean cost by dimension so `eps` is resolution-invariant.
+    let mut cost = LogSinkhornBridge::squared_euclidean_cost(x1_clean, x0_noise, batch, per_ex);
+    let inv_dim = 1.0 / (per_ex as f64);
+    for c in &mut cost {
+        *c *= inv_dim;
+    }
+    let bridge = LogSinkhornBridge::new(SinkhornConfig {
+        eps,
+        max_iters: 500,
+        tol: 1e-6,
+        anneal_stages: 4,
+    });
+    let sol = bridge.solve_cost(&cost, batch);
+    let perm = bridge.permutation_pairing(&sol);
+    LogSinkhornBridge::apply_permutation(x0_noise, &perm, per_ex)
 }
 
 /// Sample logit-normal timesteps `t = sigmoid(u)`, `u ~ N(0, 1)`, clamped to `[1e-4, 1 - 1e-4]`.
@@ -1003,8 +1299,44 @@ pub fn flow_train_step(
     input: &FlowBatchInput<'_>,
     rng: &mut impl Rng,
 ) -> Result<(f32, f32)> {
+    let (metrics, grad_norm) = flow_train_step_with_aux(
+        model,
+        opt,
+        ema,
+        grad,
+        input,
+        &FlowAuxConfig::default(),
+        None,
+        0.0,
+        rng,
+    )?;
+    Ok((metrics.mse_loss, grad_norm))
+}
+
+/// One full Rectified-Flow training step with optional **Log-Sinkhorn OT**
+/// mini-batch noise coupling (`sinkhorn_ot_eps > 0.0`), **SIGReg-ETF** latent
+/// Gaussianity regularization, and **REPA** intermediate representation alignment.
+///
+/// Returns `(FlowAuxMetrics, raw_grad_norm)`.
+#[allow(clippy::too_many_arguments)]
+pub fn flow_train_step_with_aux(
+    model: &mut FlowImageTransformer,
+    opt: &mut FlowAdamW,
+    ema: Option<&mut FlowEma>,
+    grad: &mut FlowGradients,
+    input: &FlowBatchInput<'_>,
+    aux_cfg: &FlowAuxConfig,
+    repa_targets: Option<&[f32]>,
+    sinkhorn_ot_eps: f32,
+    rng: &mut impl Rng,
+) -> Result<(FlowAuxMetrics, f32)> {
     let timesteps = sample_logit_normal_timesteps(input.batch, rng);
-    let x0_noise = sample_standard_normal(input.x1_clean.len(), rng);
+    let x0_raw = sample_standard_normal(input.x1_clean.len(), rng);
+    let x0_noise = if sinkhorn_ot_eps > 0.0 {
+        pair_noise_sinkhorn_ot(input.x1_clean, &x0_raw, input.batch, sinkhorn_ot_eps as f64)
+    } else {
+        x0_raw
+    };
     let (x_t, v_target) =
         build_rectified_flow_targets(input.x1_clean, &x0_noise, &timesteps, input.batch);
 
@@ -1020,7 +1352,7 @@ pub fn flow_train_step(
         input.batch,
         input.l_text,
     )?;
-    let loss = flow_backward(
+    let metrics = flow_backward_with_aux(
         model,
         &cache,
         &x_t,
@@ -1030,13 +1362,15 @@ pub fn flow_train_step(
         input.ref_latents,
         &v_target,
         grad,
+        aux_cfg,
+        repa_targets,
     )?;
     let grad_norm = grad.average_and_clip(1.0, opt.config.clip_norm);
     opt.step(model, grad);
     if let Some(e) = ema {
         e.update(model);
     }
-    Ok((loss, grad_norm))
+    Ok((metrics, grad_norm))
 }
 
 // ============================================================================

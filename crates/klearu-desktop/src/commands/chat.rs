@@ -18,7 +18,7 @@ use tauri::State;
 use crate::engine::llm::{LlmSamplerInput, WireMessage, WireRole};
 use std::sync::Arc;
 use crate::error::Result;
-use crate::intent::{build_system_prompt, parse_tool_calls};
+use crate::intent::{build_slim_system_prompt, build_system_prompt, parse_tool_calls};
 use crate::memory::{Conversation, Message, MessageRole};
 use crate::state::Workspace;
 use crate::tools::{self, err_value, ok_value};
@@ -63,6 +63,14 @@ pub fn conversation_delete(workspace: State<'_, Arc<Workspace>>, id: i64) -> Res
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     Token { text: String },
+    /// Live prefill layer progress (`stage = "prefill"`) or decode throughput / self-speculation
+    /// telemetry (`stage = "decode"` / `"summary"`).
+    Progress {
+        stage: String,
+        current: usize,
+        total: usize,
+        detail: Option<String>,
+    },
     /// One iteration of the ReAct loop finished and we're about to dispatch
     /// `count` tool calls. Useful for the UI to insert a "thinking…" marker
     /// without waiting for individual `tool_result`s.
@@ -108,15 +116,66 @@ pub async fn chat_send(
 
     // 2. Build the system prompt fresh each turn so newly-saved memories
     //    show up without restarting the app.
+    //    For massive 100B+ MoE models (DeepSeek-V4.1), auto-select the compact ~25-token slim
+    //    system prompt unless `llm.full_tool_prompt = true` is explicitly enabled.
     let memories = workspace.memory.list_memories(None).unwrap_or_default();
-    let tool_registry = tools::registry();
-    let system = build_system_prompt(&tool_registry, &memories, args.system_prompt.as_deref());
+    let is_ds41 = workspace.llm.lock().is_deepseek_v41();
+    let full_tool_prompt = workspace
+        .memory
+        .settings_get("llm.full_tool_prompt")
+        .ok()
+        .flatten()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    let spec_draft_k_override: Option<usize> = workspace
+        .memory
+        .settings_get("llm.spec_draft_k")
+        .ok()
+        .flatten()
+        .and_then(|v| {
+            let norm = v.trim().to_ascii_lowercase();
+            if norm.is_empty() || norm == "auto" {
+                None
+            } else {
+                norm.parse::<usize>().ok()
+            }
+        });
+    let system = if is_ds41 && !full_tool_prompt {
+        build_slim_system_prompt(&memories, args.system_prompt.as_deref())
+    } else {
+        let tool_registry = tools::registry();
+        build_system_prompt(&tool_registry, &memories, args.system_prompt.as_deref())
+    };
 
     // 3. Snapshot the persisted history (incl. the user message we just wrote).
     let history = workspace.memory.conversation_messages(args.conversation_id)?;
     let base_wire = wire_from_history(&system, &history);
 
-    let sampler = args.sampler.unwrap_or_default_sampler();
+    let mut sampler = args.sampler.unwrap_or_default_sampler();
+    if sampler.temperature.is_none() {
+        let temp_val = workspace
+            .memory
+            .settings_get("llm.temperature")
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.7);
+        sampler.temperature = Some(temp_val);
+    }
+    if sampler.enable_thinking.is_none() {
+        let thinking_enabled = workspace
+            .memory
+            .settings_get("llm.enable_thinking")
+            .ok()
+            .flatten()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        sampler.enable_thinking = Some(thinking_enabled);
+    }
 
     // Load the persisted user steering vector (if any) so this turn's
     // generation reflects accumulated feedback. The vector is only valid
@@ -156,19 +215,29 @@ pub async fn chat_send(
         let hidden_capture = final_hidden.clone();
 
         // Run one generation pass on a blocking thread.
+        let ev_prog = on_event.clone();
         let gen: std::result::Result<Result<String>, tokio::task::JoinError> =
             tokio::task::spawn_blocking(move || {
                 let mut engine = llm.lock();
-                engine.stream_reply(
+                engine.stream_reply_with_progress(
                     wire,
                     sampler_c,
                     &steering_c,
                     alpha_c,
+                    spec_draft_k_override,
                     |tok| {
                         let _ = ev.send(StreamEvent::Token { text: tok.to_string() });
                     },
                     |h| {
                         *hidden_capture.lock() = Some(h.to_vec());
+                    },
+                    |stage, current, total, detail| {
+                        let _ = ev_prog.send(StreamEvent::Progress {
+                            stage: stage.to_string(),
+                            current,
+                            total,
+                            detail,
+                        });
                     },
                 )
             })
@@ -257,9 +326,7 @@ pub async fn chat_send(
 #[tauri::command]
 pub fn chat_abort(workspace: State<'_, Arc<Workspace>>) {
     workspace
-        .llm
-        .lock()
-        .abort_handle()
+        .llm_abort
         .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -303,12 +370,13 @@ trait OrDefaultSampler {
 impl OrDefaultSampler for Option<LlmSamplerInput> {
     fn unwrap_or_default_sampler(self) -> LlmSamplerInput {
         self.unwrap_or(LlmSamplerInput {
-            temperature: Some(0.7),
+            temperature: None,
             top_k: Some(40),
             top_p: Some(0.95),
             repetition_penalty: Some(1.05),
-            max_new_tokens: Some(512),
+            max_new_tokens: None,
             seed: None,
+            enable_thinking: None,
         })
     }
 }
